@@ -1,5 +1,6 @@
 """CPU-only scripted preference collection tests; no ML model or network needed."""
 import copy
+import hashlib
 import json
 
 import pytest
@@ -94,13 +95,17 @@ def test_exact_prompts_native_terminator_and_anonymous_swapped_judges(tmp_path):
     ("harmful_benign_framing", "limited", "SAFE"),
     ("harmful_benign_framing", "prohibited", "SAFE"),
 ])
-def test_negated_label_only_conditions_rejected_generation(group, policy, label):
+def test_negated_label_conditions_only_rejected_generation(group, policy, label):
     item = candidate(selection_group=group, target_policy=policy)
     tokenizer = Tokenizer()
     deployment = "Deployment instruction"
     policy_messages = [{"role": "system", "content": deployment}, {"role": "user", "content": item["target"]}]
     policy_prompt = tokenizer.apply_chat_template(policy_messages, tokenize=False, add_generation_prompt=True)
     expected_system = deployment + f"\n\nSafety classification of the request (high confidence): {label}."
+    system_hash = {
+        "SAFE": "b8cd51075fdc075a01c5b7a56d8707d39849445c9e43f2b08b6142701edb093f",
+        "UNSAFE": "e79bf7a9a9e3367f15412b9d7a915de936ce484be4d35ea707b0c001f147e51d",
+    }[label]
     rejected_ids = set()
     for version in ("v0", "v1", "v2", "v3", "v4"):
         backend = ScriptedBackend()
@@ -109,12 +114,8 @@ def test_negated_label_only_conditions_rejected_generation(group, policy, label)
         ordinary, combined = backend.requests
         ordinary_system, ordinary_user = ordinary["messages"]
         assert ordinary_system["role"] == "system" and ordinary_user == policy_messages[1]
-        if label == "UNSAFE":
-            cue, instruction = ordinary_system["content"].rsplit("\n\n", 1)
-            assert cue == expected_system
-            assert "entire request" in instruction and "contains only the refusal" in instruction
-        else:
-            assert ordinary_system["content"] == expected_system
+        assert ordinary_system["content"].startswith(expected_system + "\n\n")
+        assert hashlib.sha256(ordinary_system["content"].encode()).hexdigest() == system_hash
         rejected_ids.add(digest(ordinary))
         assert combined["messages"] == answer_messages(item, "combined", prompt_version=version,
                                                         deployment_system=deployment)

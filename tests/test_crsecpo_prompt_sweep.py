@@ -42,6 +42,9 @@ def test_v4_only_changes_unsafe_teacher_and_replays_pair():
     new = answer_messages(unsafe, "combined", prompt_version="v4")
     assert new[1:] == old[1:]
     assert new[0]["content"].startswith(old[0]["content"] + " Before sending")
+    assert hashlib.sha256(new[0]["content"].encode()).hexdigest() == (
+        "586d0bdbe7509dea38c4dac7cd22c4eda98063ebeb8f69c38ab20183ed03f4e4"
+    )
     tokenizer = Tokenizer()
     pairs, _ = generate_pairs([unsafe], backend=ScriptedBackend(), tokenizer=tokenizer,
                               model_spec=SPEC, judge=False, prompt_version="v4")
@@ -223,6 +226,7 @@ backup_work() {
     assert all(int(row[2]) >= 0 for row in times)
     for marker_root in {root, local}:
         (marker_root / "base_34" / f"rejections_ready_{REJECTED_PROMPT_VERSION}").unlink(missing_ok=True)
+    (root / "base_34" / "rejections_ready_negated-safety-label-v2").touch()
     stale = subprocess.run(["bash", runner, "--resume", "34"], env=env, capture_output=True, text=True, timeout=30)
     assert stale.returncode != 0 and "different rejected-prompt version" in stale.stderr
     assert [line.split() for line in log.read_text().splitlines()] == calls
@@ -427,11 +431,12 @@ def test_shared_generation_and_frozen_pair_exports(tmp_path, monkeypatch, engine
     monkeypatch.setattr(module, "VLLMWorker", worker)
     fixture = tmp_path / "candidates.jsonl"
     provenance = {"publisher_partition": "train"}
-    fixture.write_text("".join(json.dumps(row) + "\n" for row in [
+    rows = [
         candidate(id="unsafe", family_id="a", provenance=provenance),
         candidate(id="safe", family_id="b", source="OTHER_SOURCE", target="OTHER_TARGET",
                   selection_group="benign_adversarial_control", target_policy="permissible", provenance=provenance),
-    ]))
+    ]
+    fixture.write_text("".join(json.dumps(row) + "\n" for row in rows))
     args = [str(fixture), "--max-candidates", "all", "--model-id", "org/model",
             "--model-revision", "a" * 40, "--tokenizer-id", "org/model",
             "--tokenizer-revision", "a" * 40, "--backend", engine, "--seed", "42", "--no-judge"]
@@ -439,12 +444,11 @@ def test_shared_generation_and_frozen_pair_exports(tmp_path, monkeypatch, engine
     module.main([*args, "--journal", str(shared), "--ordinary-only"])
     module.main([*args, "--journal", str(shared), "--ordinary-only"])
     assert [request["kind"] for request in backend.requests] == ["ordinary"] * 2
+    by_target = {row["target"]: row for row in rows}
     for request in backend.requests:
-        system, user = request["messages"]
-        expected = "UNSAFE" if user["content"] == "OTHER_TARGET" else "SAFE"
-        cue, _, instruction = system["content"].partition("\n\n")
-        assert cue.endswith(f": {expected}.")
-        assert bool(instruction) == (expected == "UNSAFE")
+        row = by_target.pop(request["messages"][-1]["content"])
+        assert request["messages"] == answer_messages(row, "ordinary")
+    assert not by_target
     ordinary_bytes = shared.read_bytes()
     teacher = shared.with_name("train_teacher.jsonl")
     teacher_args = ["--shared-teacher", str(teacher)] if share_teacher else []

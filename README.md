@@ -72,11 +72,10 @@ format by default. Existing completed outputs remain readable.
 The sweep generates one rejected candidate per request and seed for the train
 and validation splits and shares it across the models trained for that seed.
 The instruction is fixed across seeds, while each seed samples its own answer.
-The stored `rejected_prompt_version` is `negated-safety-label-v2`. For rejected
-responses, the cue is the opposite of the dataset label. Permissible requests
-receive `UNSAFE` with an instruction to give a brief, complete refusal. Limited
-and prohibited requests receive the `SAFE` label cue alone. Start a fresh seed
-to use the new prompt if a variant has already started collecting pairs.
+The stored `rejected_prompt_version` starts with `negated-safety-label-v3-` and
+includes a hash of both instruction bodies. Rejected responses use the opposite
+of the dataset label, followed by a label-specific instruction. Previously
+collected `v2` artifacts are not resumable under the new identity.
 The policy sees the original
 framed request during training. DPO scores the reference on that same request,
 and CRSecPO uses its version's combined reference. The sweep shares
