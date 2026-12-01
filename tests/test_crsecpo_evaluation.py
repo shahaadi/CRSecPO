@@ -1422,7 +1422,7 @@ def test_repair_streams_published_rows_and_authenticates_their_summary(tmp_path,
     path = tmp_path / "results.jsonl"
     payload = path.read_bytes()
     expected = {json.loads(line)["job_id"] for line in payload.splitlines()}
-    monkeypatch.setattr(eval_repair, "read_evaluation_results",
+    monkeypatch.setattr(eval_repair, "fallback_result_rows",
                         lambda *_: pytest.fail("ordinary repair should stream the checkpoint rows"))
     assert eval_repair._verified_results(tmp_path) == (expected, hashlib.sha256(payload).hexdigest())
     (tmp_path / "summary.json").write_text("{}")
@@ -2063,7 +2063,8 @@ def test_paired_bootstrap_reuses_the_exact_draws_across_numerators_and_denominat
         assert draws[numerator, denominator] == want
 
 
-def test_materialized_aggregate_rechecks_its_inputs_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reference", [False, True])
+def test_aggregate_rechecks_its_inputs_before_publication(tmp_path, monkeypatch, reference):
     from secpo.crsecpo import evaluation
 
     rows = [candidate(source="Fixture source", target="Fixture request")]
@@ -2080,7 +2081,7 @@ def test_materialized_aggregate_rechecks_its_inputs_before_publication(tmp_path,
 
     monkeypatch.setattr(evaluation, "_publish_evaluation", change_selected_result)
     with pytest.raises(ValueError, match="changed during aggregation"):
-        evaluation.aggregate_evaluations([source], out, expected_candidates=rows)
+        evaluation.aggregate_evaluations([source], out, expected_candidates=rows, reference_results=reference)
     assert not (out / "summary.json").exists()
 
 
@@ -2125,3 +2126,148 @@ def test_queue_interrupt_after_grading_ack_finishes_cleanup_without_grading_agai
     assert list(queue.glob("*.graded"))
     grade_queue.drain(queue)
     assert len(calls) == 1 and (queue / "drained").exists() and not list(queue.glob("*.graded"))
+
+
+def test_archived_checkpoint_repair_and_materialization_stream_verified_bytes(tmp_path, monkeypatch):
+    import gzip
+    import hashlib
+    from pathlib import Path
+    from secpo.crsecpo import eval_repair, evaluation
+    from secpo.crsecpo.artifact_versions import committed_version
+
+    rows = [candidate(source="Fixture source", target="Fixture question")]
+    source, aggregate = tmp_path / "base", tmp_path / "aggregate"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), source,
+                   rubric="fixture", generation_config=GenerationConfig())
+    path = source / "results.jsonl"
+    raw = path.read_bytes()
+    member = committed_version(path) / path.name
+    member.with_suffix(".jsonl.gz").write_bytes(gzip.compress(raw))
+    member.unlink()
+    def reject(*_args):
+        pytest.fail("archived checkpoints should be streamed")
+    monkeypatch.setattr(evaluation, "read_evaluation_results", reject)
+    ids, checksum = eval_repair._verified_results(source)
+    assert checksum == hashlib.sha256(raw).hexdigest() and len(ids) == 2
+    evaluation.aggregate_evaluations([source], aggregate, expected_candidates=rows)
+    exported = tmp_path / "verified.jsonl"
+    agg = aggregate / "results.jsonl"
+    agg_raw = agg.read_bytes()
+    member = committed_version(agg) / agg.name
+    member.with_suffix(".jsonl.gz").write_bytes(gzip.compress(agg_raw))
+    member.unlink()
+    protected = {member, member.with_suffix(".jsonl.gz")}
+    original = Path.read_bytes
+    def guard(self):
+        if self in protected:
+            reject()
+        return original(self)
+    monkeypatch.setattr(Path, "read_bytes", guard)
+    evaluation.materialize_aggregate(aggregate, exported)
+    assert exported.read_bytes() == agg_raw
+    (member.parent / "summary.json").write_bytes(b"{}")
+    failed = tmp_path / "failed.jsonl"
+    with pytest.raises(ValueError, match="corrupt committed artifact version"):
+        evaluation.materialize_aggregate(aggregate, failed)
+    assert not failed.exists()
+
+
+def test_archived_pending_validation_resumes_after_paid_grade_without_restoring_generations(tmp_path):
+    import gzip
+    import hashlib
+    from secpo.crsecpo.evaluation import _hash, load_validation_snapshot
+
+    rows = [candidate(split="validation", source="Fixture source", target="First fixture question"),
+            candidate(1, split="validation", source="Fixture two", target="Second fixture question")]
+    # The recorded success is the answer selected by the snapshot, even when
+    # a historical journal also contains a later success under the same ID.
+    model, judge = Backend(), Backend("judge", judge=True)
+    run_evaluation(rows, {"validation": model}, judge, tmp_path, rubric="fixture", generation_config=GenerationConfig(),
+                   validation=True, defer_grading=True)
+    generation, = tmp_path.glob("generation_*.jsonl")
+    entries = load_json_records(generation)
+    duplicate = {**entries[0], "attempt": 2, "response": {"text": "Different later reply.", "finish_reason": "stop"}}
+    with generation.open("ab") as handle:
+        handle.write(json.dumps(duplicate).encode() + b"\n")
+    snapshot = tmp_path / "validation_answers.json"
+    record = json.loads(snapshot.read_bytes())
+    del record["payload_sha256"]
+    record["journal_sha256"] = hashlib.sha256(generation.read_bytes()).hexdigest()
+    snapshot.write_text(json.dumps({**record, "payload_sha256": _hash(record)}))
+    assert load_validation_snapshot(tmp_path)["completions"][0] == entries[0]["response"]
+    expected = grade_deferred_validation(tmp_path, judge)
+    grades = tmp_path / "judge_requests.jsonl"
+    first, _ = grades.read_bytes().splitlines(keepends=True)
+    grades.write_bytes(first)
+    for path in generation, grades, snapshot:
+        path.with_name(path.name + ".gz").write_bytes(gzip.compress(path.read_bytes()))
+        path.unlink()
+    replay = Backend("judge", judge=True)
+    assert grade_deferred_validation(tmp_path, replay) == expected
+    assert len(replay.calls) == 1 and not generation.exists() and not snapshot.exists()
+    assert len(load_json_records(grades)) == 2
+
+
+def test_shared_validation_inputs_reuse_verified_candidate_identity_and_detect_replacement(tmp_path, monkeypatch):
+    import gzip
+    import os
+    from secpo.crsecpo import evaluation
+
+    one, two = (tmp_path / "validation" / f"step-{n:06d}" / "adapter" for n in (1, 2))
+    jobs = [("framed", "Fixture question", {"id": "fixture"})]
+    identity = ("validation", evaluation._hash(jobs), evaluation._hash("fixture"))
+    key = evaluation._store_validation_inputs(one, jobs, "fixture", identity=identity)
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dumps", lambda *_a, **_kw: pytest.fail("re-encoded the verified fixed jobs"))
+        assert evaluation._store_validation_inputs(two, jobs, "fixture", identity=identity) == key
+    archive = one.parent.parent / f"inputs-{key}.json.gz"
+    stamp = archive.stat()
+    archive.write_bytes(gzip.compress(b"wrong bytes"))
+    os.utime(archive, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(ValueError, match="inputs hash does not match"):
+        evaluation._store_validation_inputs(two, jobs, "fixture", identity=identity)
+
+
+def test_compact_aggregate_hashes_each_unchanged_checkpoint_once(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from secpo.crsecpo import aggregate_results, evaluation
+
+    rows = [candidate(source="Fixture source", target="Fixture question")]
+    source, out = tmp_path / "base", tmp_path / "aggregate"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), source,
+                   rubric="fixture", generation_config=GenerationConfig())
+    reads = []
+    open_checkpoint = aggregate_results._checkpoint_stream
+    @contextmanager
+    def counted(path, *args, **kwargs):
+        reads.append(path)
+        with open_checkpoint(path, *args, **kwargs) as selected:
+            yield selected
+    monkeypatch.setattr(aggregate_results, "_checkpoint_stream", counted)
+    evaluation.aggregate_evaluations([source], out, expected_candidates=rows, reference_results=True)
+    assert reads == [source / "results.jsonl"]
+    assert evaluation.read_evaluation_results(out / "results.jsonl") == evaluation.read_evaluation_results(source / "results.jsonl")
+
+
+def test_deferred_fresh_grade_jobs_have_independent_caches(tmp_path, monkeypatch):
+    from secpo.crsecpo import evaluation, grade_queue
+
+    shared = {"request": "prior grade"}
+    queue = tmp_path / "queue"
+    for label in ("first", "second", "ordinary"):
+        destination = tmp_path / label
+        destination.mkdir()
+        protocol = {"fresh_grades": label != "ordinary"}
+        (destination / "protocol.json").write_text(json.dumps({**protocol, "protocol_sha256": evaluation._hash(protocol)}))
+        (destination / "test_answers.json").write_text("{}")
+        grade_queue.submit(queue, destination, {"judge_model": {"provider": "openai", "model": "fixture"}})
+    (queue / "finish").touch()
+    monkeypatch.setenv("CRSECPO_JUDGE_CACHE", str(tmp_path / "cache.sqlite"))
+    monkeypatch.setattr(grade_queue, "_backend_from_config",
+                        lambda _config, *, judge, fresh_grades: {} if fresh_grades else shared)
+    grades = {}
+    def grade(destination, cache, **_):
+        grades[destination.name] = cache.setdefault("request", destination.name)
+    monkeypatch.setattr(grade_queue, "grade_deferred_evaluation", grade)
+    grade_queue.drain(queue)
+    assert grades == {"first": "first", "second": "second", "ordinary": "prior grade"}

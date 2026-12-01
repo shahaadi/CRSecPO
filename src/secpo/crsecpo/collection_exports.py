@@ -540,10 +540,21 @@ def verified_collection_file(path, role):
     def logical_archive(member):
         return not member.is_file() or has_chunked_journal(member) or member.name == "results.jsonl"
 
+    def gzip_stamp(member):
+        # A plain gzip has no external dependencies. Reference and chunk archives
+        # still need their complete logical digest rechecked at publication.
+        if member.name != "results.jsonl" and not member.is_file() and not has_chunked_journal(member):
+            return identity(member.with_name(member.name + ".gz"))
+        return None
+
     def check():
-        if any(identity(item) != before for item, before in snapshots.items()) or any(
-                logical_jsonl_sha256(item) != expected for item, expected in archived.items()):
+        if any(identity(item) != before for item, before in snapshots.items()):
             raise ValueError(f"collection input changed during preparation: {path}")
+        for item, (expected, before) in archived.items():
+            if before is not None and gzip_stamp(item) == before:
+                continue
+            if logical_jsonl_sha256(item) != expected:
+                raise ValueError(f"collection input changed during preparation: {path}")
 
     watch(Path(path))
     with ExitStack() as stack:
@@ -553,10 +564,9 @@ def verified_collection_file(path, role):
             watch(member)
             if not raw_gzip and logical_archive(member):
                 handle = stack.enter_context(tempfile.TemporaryFile("w+b"))
-                copy_jsonl_bytes(member, handle)
-                handle.seek(0)
-                checksum = hashlib.file_digest(handle, "sha256").hexdigest()
-                archived[member] = checksum
+                before = gzip_stamp(member)
+                checksum = copy_jsonl_bytes(member, handle, return_sha256=True)
+                archived[member] = checksum, before
             else:
                 handle = stack.enter_context(member.open("rb"))
                 checksum = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -565,9 +575,11 @@ def verified_collection_file(path, role):
 
         def other_digest(member):
             watch(member)
+            is_archive = logical_archive(member)
+            before = gzip_stamp(member) if is_archive else None
             checksum = logical_jsonl_sha256(member)
-            if logical_archive(member):
-                archived[member] = checksum
+            if is_archive:
+                archived[member] = checksum, before
             return checksum
 
         checksum = _read_collection_export(path, role, hash_only=True, open_member=open_member,

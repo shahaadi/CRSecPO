@@ -786,3 +786,53 @@ def test_adapter_recheck_reuses_verified_bytes_and_detects_same_size_edits(tmp_p
     with pytest.raises(ValueError, match="adapter contents changed"):
         verify()
     assert reads == ["adapter_config.json", weights.name, weights.name]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_replay_and_append_reject_hidden_edits_but_accept_an_unchanged_link(tmp_path, indexed):
+    import os
+
+    path = tmp_path / "journal.jsonl"
+    backend = JournalBackend(lambda _: {"text": "first", "finish_reason": "stop"}, path, index_offsets=indexed)
+    backend({"seed": 1})
+    original = path.read_bytes()
+    os.link(path, tmp_path / "alias")
+    assert backend.completed({"seed": 1})["text"] == "first"
+    info = path.stat()
+    altered = original.replace(b'"text":"first"', b'"text":"other"')
+    assert altered != original
+    path.write_bytes(altered)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    with pytest.raises(ValueError, match="journal contents changed"):
+        backend.completed({"seed": 1})
+    with pytest.raises(ValueError, match="journal contents changed"):
+        backend({"seed": 2})
+    assert path.read_bytes() == altered
+
+
+def test_indexed_publication_reuses_reader_and_returns_independent_objects(tmp_path, monkeypatch):
+    from pathlib import Path
+    from secpo.crsecpo.prompts import digest
+
+    path = tmp_path / "records.jsonl"
+    journal = JournalBackend(lambda _: {"text": "ok", "finish_reason": "stop",
+                                        "generated_token_ids": [1]}, path, index_offsets=True)
+    requests = [{"seed": i} for i in range(4)]
+    for request in requests:
+        journal(request)
+    original_open = Path.open
+    opens = []
+
+    def count_reads(self, mode="r", *args, **kwargs):
+        if self == path and mode == "rb":
+            opens.append(self)
+        return original_open(self, mode, *args, **kwargs)
+
+    with journal.publication_snapshot() as verify:
+        with monkeypatch.context() as m:
+            m.setattr(Path, "open", count_reads)
+            for request in requests:
+                journal.completed_id(digest(request))["generated_token_ids"].append(2)
+                assert journal(request)["generated_token_ids"] == [1]
+            assert not opens
+        verify()

@@ -93,7 +93,11 @@ if [ -n "$SYNC_PID" ]; then
   stop_periodic_backup "$SYNC_PID"
   SYNC_PID=""
 fi
-backup_pairs
+# The sweep immediately mirrors the successful ordinary-only run and its timing
+# log before publishing the receipt. The EXIT trap still saves a failed run.
+if [ "${CRSECPO_BACKUP_ON_MARK:-0}" != 1 ] || [ "$ORDINARY_ONLY" != --ordinary-only ]; then
+  backup_pairs
+fi
 
 if [ "$ORDINARY_ONLY" = --ordinary-only ]; then
   echo "Shared label-conditioned rejected candidates: ${PAIRS_DIR}/{train,validation}_ordinary.jsonl"

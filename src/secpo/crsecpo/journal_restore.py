@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import stat
 
 from .collection_exports import lock_data_paths
 from .eval_archive import is_validation_results
-from .journal_backup import (separate_trees, STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup,
+from .journal_backup import (separate_trees, STORE_NAME, _open_regular, chunk_backup_identity, copy_chunk_backup, has_chunk_backup,
                              is_active_journal, journal_lock)
 from .json_io import archived_jsonl_path, logical_jsonl_sha256, sha256, stage_file
 
@@ -34,9 +35,9 @@ def _restore_chunk(source, target):
     # blocks without allocating a second local copy.
     initial = _regular_version(target)
     if initial is not None:
-        expected = chunk_backup_sha256(source)
+        size, expected = chunk_backup_identity(source)
         try:
-            matches = sha256(target) == expected.hex()
+            matches = initial[2] == size and sha256(target) == expected.hex()
         except (FileNotFoundError, PermissionError):
             matches = False
         if matches and copy_chunk_backup(source) == expected and _regular_version(target) == initial:
@@ -50,8 +51,6 @@ def _restore_chunk(source, target):
 
 def restore_journals(mirror, local, *, retry=False):
     mirror, local = separate_trees(mirror, local)
-    if mirror == local or mirror in local.parents or local in mirror.parents:
-        raise ValueError("Restore requires independent mirror and local run directories")
 
     def fail(error):
         raise error
@@ -129,10 +128,14 @@ def restore_shared_teachers(mirror, local):
             if has_chunk_backup(source):
                 _restore_chunk(source, target)
             elif source.is_file() and not source.is_symlink():
-                from shutil import copyfile
                 with stage_file(target) as staged:
-                    copyfile(source, staged)
-                    if sha256(staged) != sha256(source):
+                    initial = _regular_version(source)
+                    expected = hashlib.sha256()
+                    with _open_regular(source) as incoming, staged.open("wb") as output:
+                        while block := incoming.read(1024 * 1024):
+                            expected.update(block)
+                            output.write(block)
+                    if initial is None or _regular_version(source) != initial or sha256(staged) != expected.hexdigest():
                         raise ValueError(f"Could not verify restored shared teacher: {target}")
 
 

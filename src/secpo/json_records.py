@@ -36,6 +36,23 @@ class _Reader:
             self.pos = end
         return breaks
 
+    def remaining_lines(self):
+        """Finish the prefetched block, then use the text stream's line iterator."""
+        if self.pos > len(self.buffer) // 2:
+            self.buffer = self.buffer[self.pos:]
+            self.pos = 0
+        while self.pos < len(self.buffer):
+            end = self.buffer.find("\n", self.pos)
+            if end < 0:
+                yield self.buffer[self.pos:] + self.stream.readline()
+                break
+            line = self.buffer[self.pos:end + 1]
+            self.pos = end + 1
+            yield line
+        self.buffer = ""
+        self.pos = 0
+        yield from self.stream
+
     def value(self):
         self.peek()
         while True:
@@ -100,19 +117,25 @@ def iter_text_records(stream: TextIO) -> Iterator[Any]:
     if not reader.peek():
         raise ValueError("input file is empty")
     line = leading + 1
-    while True:
-        try:
-            record, multiline = reader.value()
-        except ValueError as error:
-            raise ValueError(f"invalid JSON on line {line}: {error}") from error
-        breaks = reader.skip_space()
-        if line == leading + 1 and not reader.peek() and not isinstance(record, dict):
-            raise ValueError("top-level JSON must be an object or an array of objects")
-        if reader.peek() and (multiline or not breaks):
-            raise ValueError(f"invalid JSON on line {line}: JSONL requires one record per line")
-        if multiline and line != leading + 1:
-            raise ValueError(f"invalid JSON on line {line}: JSONL requires one record per line")
-        yield record
-        if not reader.peek():
-            return
-        line += breaks
+    try:
+        record, multiline = reader.value()
+    except ValueError as error:
+        raise ValueError(f"invalid JSON on line {line}: {error}") from error
+    breaks = reader.skip_space()
+    more = bool(reader.peek())
+    if not more and not isinstance(record, dict):
+        raise ValueError("top-level JSON must be an object or an array of objects")
+    if more and (multiline or not breaks):
+        raise ValueError(f"invalid JSON on line {line}: JSONL requires one record per line")
+    yield record
+    del record
+    if more:
+        # The first value establishes the JSONL format. Decoding later
+        # records by physical line avoids a Python-level scan after each one.
+        for number, text in enumerate(reader.remaining_lines(), start=line + breaks):
+            if text.isspace() and not text.strip(" \t\r\n"):
+                continue
+            try:
+                yield json.loads(text)
+            except ValueError as error:
+                raise ValueError(f"invalid JSON on line {number}: {error}") from error

@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 
-from .artifact_versions import committed_version, read_version_member, version_fingerprint, version_view_target
-from .json_io import _canonical_json, has_chunked_journal, jsonl_objects
+from .artifact_versions import (_has_stored_members, committed_version, logical_artifact_path, read_version_member,
+                                version_fingerprint, version_view_target, VERSION_SUFFIX)
+from .json_io import (_canonical_json, _journal_read_lock, _open_jsonl, _verified_reader, has_chunked_journal, jsonl_objects)
 
 REFERENCE_NAME = "results.refs.json"
 SCHEMA = "crsecpo-aggregate-results-v1"
@@ -86,6 +87,12 @@ def _sources(reference, directory):
         yield path, entry
 
 
+def validate_reference_paths(reference, directory):
+    # Recheck path confinement even when the caller already verified the pinned content.
+    for _ in _sources(reference, directory):
+        pass
+
+
 def build_reference(aggregate_dir, sources, *, results_sha256):
     """Use (path, raw hash[, canonical hash]) for each verified input, in output order."""
     directory = Path(aggregate_dir).resolve()
@@ -97,7 +104,7 @@ def build_reference(aggregate_dir, sources, *, results_sha256):
         relative = os.path.relpath(path.parent.resolve() / path.name, directory)
         entries.append({"path": relative, "sha256": source[1], "canonical": len(source) == 3 and source[1] == source[2]})
     reference = {"schema_version": SCHEMA, "sources": entries, "results_sha256": results_sha256}
-    list(_sources(reference, directory))
+    validate_reference_paths(reference, directory)
     return reference
 
 
@@ -147,6 +154,62 @@ def checkpoint_result_rows(path, raw_hash, *, allow_fallback=False, expected_sum
             yield from jsonl_objects(_hashed_lines(handle, raw_hash), member)
 
     return rows()
+
+
+def _selected_result(path):
+    path = logical_artifact_path(path)
+    if path.parent.parent.name == path.name + VERSION_SUFFIX:
+        version = path.parent
+        path = version.parent.parent / path.name
+    else:
+        version = committed_version(path)
+    return path, version, read_reference(path.parent, version)
+
+
+@contextmanager
+def _stored_result_stream(path, version, raw_hash):
+    """Verify the selected full publication using the exact result bytes consumed."""
+    member = (version / path.name) if version is not None else path
+    if version is not None:
+        others = ["summary.json"]
+        if (version / "aggregate_manifest.json").is_file():
+            others.append("aggregate_manifest.json")
+        if not _has_stored_members(version, [path.name, *others]):
+            raise ValueError(f"corrupt committed artifact version: {version}")
+    with _journal_read_lock(member), _open_jsonl(member) as stream:
+        yield stream
+    if version is not None:
+        hashes = {path.name: raw_hash.digest()}
+        for name in others:
+            with (version / name).open("rb") as handle:
+                hashes[name] = hashlib.file_digest(handle, "sha256").digest()
+        if version_fingerprint(hashes) != version.name.split("-", 1)[0]:
+            raise ValueError(f"corrupt committed artifact version: {version}")
+
+
+def fallback_result_rows(path, raw_hash):
+    """Stream archived, descriptor-backed and historical results through the same integrity checks."""
+    path, version, descriptor = _selected_result(path)
+    if descriptor is None:
+        source = _stored_result_stream(path, version, raw_hash)
+    else:
+        source = _verified_reader(lambda write: verify_reference(descriptor, path.parent, write=write))
+    with source as handle:
+        yield from jsonl_objects(_hashed_lines(handle, raw_hash), path)
+
+
+def copy_result_bytes(path, destination=None):
+    """Hash a verified full or referenced result, optionally streaming it into a staged output."""
+    path, version, descriptor = _selected_result(path)
+    if descriptor is not None:
+        return verify_reference(descriptor, path.parent, write=destination.write if destination is not None else None)
+    raw_hash = hashlib.sha256()
+    with _stored_result_stream(path, version, raw_hash) as source:
+        while chunk := source.read(1024 * 1024):
+            raw_hash.update(chunk)
+            if destination is not None:
+                destination.write(chunk)
+    return raw_hash.hexdigest()
 
 
 def verify_reference(reference, aggregate_dir, *, write=None, on_source_verified=None):

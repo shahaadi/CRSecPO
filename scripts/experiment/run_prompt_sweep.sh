@@ -72,6 +72,7 @@ echo "Resume after an interruption with: bash ${SCRIPT_DIR}/run_prompt_sweep.sh 
 
 BASE_NAME="base_${SEED}"
 export BASE_EVAL_DIR="${LOCAL_ROOT}/${BASE_NAME}/eval/base"
+export CRSECPO_BASE_SPLIT_IDENTITY="${LOCAL_ROOT}/${BASE_NAME}/split_identity.json"
 
 has_marker() {
   [ -f "${LOCAL_ROOT}/$1/$2" ] || [ -f "${ROOT}/$1/$2" ]
@@ -93,7 +94,10 @@ run_timed() {
   # These stages are immediately followed by mark_complete, whose mandatory
   # mirror includes the outputs and the new timing record before its receipt.
   local -x CRSECPO_BACKUP_ON_MARK=0
-  case "$stage" in 02_freeze_pairs|05_aggregate) CRSECPO_BACKUP_ON_MARK=1 ;; esac
+  case "$stage" in
+    02_freeze_pairs|05_aggregate) CRSECPO_BACKUP_ON_MARK=1 ;;
+    01_generate_pairs) if [ "${1:-}" = --ordinary-only ]; then CRSECPO_BACKUP_ON_MARK=1; fi ;;
+  esac
   started="$(date +%s)"
   bash "${SCRIPT_DIR}/${stage}.sh" "$@" || status=$?
   finished="$(date +%s)"
@@ -139,13 +143,16 @@ run_variant_models() {
   return "$status"
 }
 
-mark_complete() (
-  source "${SCRIPT_DIR}/config.sh"
-  backup_work
+mirror_and_mark() {
+  backup_work || return
   if [ -n "${DRIVE_BACKUP:-}" ]; then
-    touch "${DRIVE_BACKUP}/$1"
+    touch "${DRIVE_BACKUP}/$1" || return
   fi
   touch "${WORK}/$1"
+}
+mark_complete() (
+  source "${SCRIPT_DIR}/config.sh"
+  mirror_and_mark "$1"
 )
 
 run_storage() {
@@ -153,7 +160,8 @@ run_storage() {
 }
 archive_run() (
   source "${SCRIPT_DIR}/config.sh"
-  run_storage archive "$WORK" "${DRIVE_BACKUP:-}"
+  run_storage archive "$WORK" "${DRIVE_BACKUP:-}" || return
+  mirror_and_mark storage_finalized
 )
 evict_run() {
   local name="$1"; shift
@@ -167,7 +175,6 @@ finalize_storage() {
   local name="$1" variant="$2"
   if ! has_marker "$name" storage_finalized; then
     in_run "$name" "$variant" archive_run
-    in_run "$name" "$variant" mark_complete storage_finalized
   fi
 }
 
@@ -214,10 +221,12 @@ fi
 
 # Restore the shared baseline after a disconnect even if its eval is finished.
 restore_base() ( source "${SCRIPT_DIR}/config.sh"; )
-in_run "$BASE_NAME" v2 restore_base
 if ! has_marker "$BASE_NAME" run_complete; then
   in_run "$BASE_NAME" v2 run_timed 04_eval_safety base
   in_run "$BASE_NAME" v2 mark_complete run_complete
+elif has_marker "$BASE_NAME" "$rejected_marker"; then
+  # Both base stages will be skipped, but each variant needs the local journals.
+  in_run "$BASE_NAME" v2 restore_base
 fi
 
 # All five variants use the same label-conditioned rejected answers for this seed.

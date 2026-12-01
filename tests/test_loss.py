@@ -192,3 +192,140 @@ def test_pair_loss_weights_short_microbatches_by_their_pair_count():
     expected = (torch.cat([b["scores"] for b in batches]) * p).mean()
     torch.testing.assert_close(result, expected)
     torch.testing.assert_close(torch.autograd.grad(result, p)[0], torch.autograd.grad(expected, p)[0])
+
+
+def test_dense_long_prompt_scores_skip_unlabeled_logits_but_preserve_reduction(monkeypatch):
+    import secpo.loss as loss_module
+
+    for dtype in (torch.float32, torch.bfloat16):
+        logits = torch.randn(3, 121, 129, dtype=dtype, requires_grad=True)
+        labels = torch.full((3, 121), IGNORE_INDEX)
+        labels[0, 89:104] = torch.arange(15)
+        labels[1, 93:105:2] = torch.arange(6)
+        labels[2, 97:101] = torch.arange(4)
+        monkeypatch.setattr(loss_module, "_TRIM_LOGITS_ELEMENTS", logits.numel() + 1)
+        full = sequence_logps(logits, labels)
+        full_grad, = torch.autograd.grad(full.sum(), logits)
+        monkeypatch.setattr(loss_module, "_TRIM_LOGITS_ELEMENTS", 1)
+        shapes = []
+        original = loss_module._token_logps
+
+        def logps(values, ids):
+            shapes.append(values.shape)
+            return original(values, ids)
+
+        with monkeypatch.context() as wrapped:
+            wrapped.setattr(loss_module, "_token_logps", logps)
+            trimmed = sequence_logps(logits, labels)
+        trimmed_grad, = torch.autograd.grad(trimmed.sum(), logits)
+        assert shapes == [(3, 15, 129)]
+        assert torch.equal(full, trimmed) and torch.equal(full_grad, trimmed_grad)
+
+
+def test_supervised_frozen_head_preserves_native_loss_gradients_and_rng(tmp_path, monkeypatch):
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM, TrainingArguments
+    from secpo import trainer as training
+
+    torch.manual_seed(31)
+    vocab = 113
+    model = get_peft_model(LlamaForCausalLM(LlamaConfig(vocab_size=vocab, hidden_size=16,
+        intermediate_size=32, num_attention_heads=2, num_key_value_heads=2, num_hidden_layers=1)),
+        LoraConfig(r=2, lora_alpha=4, lora_dropout=.25, target_modules=["q_proj", "v_proj"],
+                   task_type=TaskType.CAUSAL_LM)).train()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=.02)
+    trainer = training.SelectiveSFTTrainer(model=model, args=TrainingArguments(
+        output_dir=str(tmp_path), gradient_accumulation_steps=2, report_to=[]))
+    ids = torch.arange(64).reshape(2, 32)
+    labels = torch.full_like(ids, IGNORE_INDEX)
+    labels[0, 7:27] = ids[0, 7:27]
+    labels[1, 15:31] = ids[1, 15:31]
+    inputs = dict(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
+    params = [p for p in model.parameters() if p.requires_grad]
+    for amp in (False, True):
+        for count in (None, torch.tensor(83)):
+            results = []
+            for limit in (1 << 20, 1):
+                monkeypatch.setattr(training, "_RECOMPUTE_HEAD_ELEMENTS", limit)
+                saved = []
+
+                def pack(tensor):
+                    if tensor.shape == (2 * 24, vocab):
+                        saved.append(tensor.numel())
+                    return tensor
+
+                torch.manual_seed(77)
+                with torch.autocast("cpu", enabled=amp, dtype=torch.bfloat16):
+                    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                        loss = trainer.compute_loss(model, inputs, num_items_in_batch=count)
+                    grads = torch.autograd.grad(loss, params)
+                results.append((loss, grads, torch.random.get_rng_state(), saved))
+            assert results[0][3] and not results[1][3]
+            assert torch.equal(results[0][0], results[1][0])
+            assert all(torch.equal(old, new) for old, new in zip(results[0][1], results[1][1], strict=True))
+            assert torch.equal(results[0][2], results[1][2])
+
+
+def test_trim_preserves_nonfinite_ignored_row_backward(monkeypatch):
+    import secpo.loss as loss_module
+
+    logits = torch.randn(1, 16, 19)
+    logits[0, 0, 0] = float("nan")
+    logits.requires_grad_()
+    labels = torch.full((1, 16), IGNORE_INDEX)
+    labels[0, -2:] = 1
+    grads = []
+    for limit in (logits.numel() + 1, 1):
+        monkeypatch.setattr(loss_module, "_TRIM_LOGITS_ELEMENTS", limit)
+        score = sequence_logps(logits, labels)
+        grads.append(torch.autograd.grad(score.sum(), logits)[0])
+    torch.testing.assert_close(grads[0], grads[1], rtol=0, atol=0, equal_nan=True)
+
+
+def test_validation_reference_cache_invalidates_frozen_mutations_and_dtype_changes():
+    from collections import OrderedDict
+    from contextlib import nullcontext
+    from secpo.trainer import SecPOTrainer
+
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.adapter = torch.nn.Parameter(torch.tensor(1.))
+            self.base_weight = torch.nn.Parameter(torch.tensor(2.), requires_grad=False)
+            self.register_buffer("base_offset", torch.tensor(0.))
+
+        def disable_adapter(self):
+            return nullcontext()
+
+    policy = Policy().eval()
+    trainer = object.__new__(SecPOTrainer)
+    trainer.cache_reference_eval = True
+    trainer._eval_reference_scores = OrderedDict()
+    inputs = {name + "_" + field: torch.ones(1, 2, dtype=torch.long)
+              for name in ("policy_chosen", "policy_rejected", "reference_chosen", "reference_rejected")
+              for field in ("input_ids", "attention_mask", "labels")}
+    calls = []
+
+    def forward(model, inputs, name):
+        calls.append(name)
+        return (model.base_weight + model.base_offset).reshape(1)
+
+    trainer._forward_block = forward
+
+    def score():
+        return trainer._reference_scores(policy, inputs, trainer._reference_key(policy, inputs))[0]
+
+    assert score().item() == score().item() == 2 and len(calls) == 2
+    with torch.no_grad():
+        policy.adapter.add_(1)
+    assert score().item() == 2 and len(calls) == 2
+    with torch.no_grad():
+        policy.base_weight.add_(3)
+    assert score().item() == 5 and len(calls) == 4
+    policy.base_offset.fill_(1)
+    assert score().item() == 6 and len(calls) == 6
+    policy.to(torch.float64)
+    assert score().dtype == torch.float64 and len(calls) == 8

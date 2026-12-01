@@ -5,7 +5,8 @@ returning a dictionary with ``text`` and ``finish_reason`` (stop or length).
 No provider SDK, credential, download, or API billing is involved.
 """
 from __future__ import annotations
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 import fcntl
 from dataclasses import dataclass
@@ -205,6 +206,7 @@ class _JournalOffsets(Mapping):
     def __init__(self, path):
         self.path = path
         self.locations = {}
+        self._reader = ContextVar("journal_reader", default=None)
 
     def __len__(self):
         return len(self.locations)
@@ -220,10 +222,22 @@ class _JournalOffsets(Mapping):
         if key not in self.locations or not self.locations[key][2]:
             self.locations[key] = (offset, len(raw), row["status"] == "ok", hashlib.sha256(raw).digest())
 
+    @contextmanager
+    def read_session(self):
+        """Share a descriptor during a verified read without retaining it between stages."""
+        if not self.locations or self._reader.get() is not None:
+            yield
+            return
+        with self.path.open("rb") as handle:
+            token = self._reader.set(handle)
+            try:
+                yield
+            finally:
+                self._reader.reset(token)
+
     def _read_row(self, handle, key):
         offset, length, _, expected = self.locations[key]
-        handle.seek(offset)
-        raw = handle.read(length)
+        raw = os.pread(handle.fileno(), length, offset)
         if hashlib.sha256(raw).digest() != expected:
             raise JournalStateError(f"journal contents changed after loading: {self.path}")
         return json.loads(raw)
@@ -232,6 +246,9 @@ class _JournalOffsets(Mapping):
         if key not in self.locations:
             raise KeyError(key)
         try:
+            handle = self._reader.get()
+            if handle is not None and not handle.closed:
+                return self._read_row(handle, key)
             with self.path.open("rb") as handle:
                 return self._read_row(handle, key)
         except OSError as error:
@@ -267,6 +284,30 @@ def _stage_repaired_journal(backup, staged, valid_bytes, append_newline):
             target.write(b"\n")
         target.flush()
         os.fsync(target.fileno())
+
+
+class _AnswerSpool:
+    """Snapshot JSON objects in insertion order, keeping only their latest offsets in RAM."""
+    def __init__(self, file):
+        self.file = file
+        self.offsets = {}
+
+    def save(self, key, row):
+        raw = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        previous = self.offsets.get(key)
+        if previous is not None and previous[1] == len(raw):
+            # Equal canonical request IDs may differ in key insertion order.
+            # Preserve the last representation without growing the spill file.
+            start = self.file.seek(previous[0])
+        else:
+            start = self.file.seek(0, os.SEEK_END)
+        self.file.write(raw)
+        self.offsets[key] = start, len(raw)
+
+    def __getitem__(self, key):
+        offset, size = self.offsets[key]
+        self.file.seek(offset)
+        return json.loads(self.file.read(size))
 
 
 class JournalBackend:
@@ -443,7 +484,7 @@ class JournalBackend:
     @staticmethod
     def _snapshot_from_stat(stat):
         if stat.st_size:
-            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
         return None
 
     def _verify_snapshot(self):
@@ -451,8 +492,15 @@ class JournalBackend:
             current = self._file_snapshot()
         except OSError as error:
             raise JournalStateError(f"cannot inspect journal {self.path}: {error}") from error
-        if current != self._snapshot:
+        if current == self._snapshot:
+            return
+        if current is None or self._snapshot is None or current[:-1] != self._snapshot[:-1]:
             raise JournalStateError(f"journal changed after loading; reopen it before continuing: {self.path}")
+        # Renaming a staged file or adding a hard link can change only ctime.
+        # A same-length overwrite with restored mtime is indistinguishable by
+        # ordinary stats, so authenticate its bytes before replay or append.
+        self._check_bytes(current)
+        self._snapshot = current
 
     @property
     def loaded_sha256(self):
@@ -464,20 +512,27 @@ class JournalBackend:
         """Keep the journal stable while publishing artifacts derived from it."""
         with self._path_lock():
             self._verify_content()
-            yield self._verify_content
+            with self._indexed_reads():
+                yield self._verify_content
 
     def _verify_content(self):
         self._verify_snapshot()
+        self._check_bytes(self._snapshot)
+
+    def _check_bytes(self, expected):
         try:
             with self.path.open("rb") as handle:
+                if self._snapshot_from_stat(os.fstat(handle.fileno())) != expected:
+                    raise JournalStateError(f"journal changed while verifying: {self.path}")
                 actual = hashlib.file_digest(handle, "sha256").digest()
         except FileNotFoundError as error:
-            if self._snapshot is not None:
+            if expected is not None:
                 raise JournalStateError(f"journal changed after loading: {self.path}") from error
             actual = hashlib.sha256().digest()
         except OSError as error:
             raise JournalStateError(f"cannot verify journal {self.path}: {error}") from error
-        self._verify_snapshot()
+        if self._file_snapshot() != expected:
+            raise JournalStateError(f"journal changed while verifying: {self.path}")
         if actual != self._content_hash.digest():
             raise JournalStateError(f"journal contents changed after loading: {self.path}")
 
@@ -551,6 +606,9 @@ class JournalBackend:
                     row = {"status": "error", "error": row.get("error")}
             self.entries[request_id] = row if owned else deepcopy(row)
 
+    def _indexed_reads(self):
+        return self.entries.read_session() if isinstance(self.entries, _JournalOffsets) else nullcontext()
+
     @contextmanager
     def completed_responses(self):
         """Borrow successful responses by request ID for a read-only batch projection."""
@@ -560,7 +618,8 @@ class JournalBackend:
             entry = self.entries.get(request_id)
             return entry["response"] if entry and entry["status"] == "ok" else None
 
-        yield lookup
+        with self._indexed_reads():
+            yield lookup
         self._verify_snapshot()
 
     def completed(self, request):
@@ -570,7 +629,10 @@ class JournalBackend:
     def completed_id(self, request_id):
         self._verify_snapshot()
         previous = self.entries.get(request_id)
-        return deepcopy(previous["response"]) if previous and previous["status"] == "ok" else None
+        if previous and previous["status"] == "ok":
+            # Indexed reads already decode a fresh object from verified bytes.
+            return previous["response"] if isinstance(self.entries, _JournalOffsets) else deepcopy(previous["response"])
+        return None
 
     def failure(self, request):
         """Return the latest recorded error when the request has no successful response."""
@@ -581,11 +643,8 @@ class JournalBackend:
         previous = self.entries.get(request_id)
         return previous["error"] if previous and previous["status"] == "error" else None
 
-    def fill_answers(self, requests, *, backend, usable, batch_size=None):
-        """Fill holes in up to three passes, using the same request and one cached result."""
-        requests = {digest(request): request for request in requests}
-        batch_size = max(1, batch_size or len(requests))
-
+    def fill_answers(self, requests, *, backend=None, start_backend=None, usable, batch_size=None):
+        """Fill holes in up to three passes, preserving batch and retry publication order."""
         def generate_many(batch):
             if hasattr(backend, "generate_many"):
                 return backend.generate_many(batch)
@@ -599,47 +658,62 @@ class JournalBackend:
                     results.append(error)
             return results
 
-        pending = requests.keys()
-        for _ in range(MAX_ANSWER_ATTEMPTS):
-            self._verify_snapshot()
-            pending = [key for key in pending
-                       if (response := self.entries.get(key, {}).get("response")) is None or not usable(response)]
-            if not pending:
-                break
-            updates = []
-            for start in range(0, len(pending), batch_size):
-                batch = pending[start:start + batch_size]
-                fresh = [requests[key] for key in batch if key not in self.entries]
-                retry = [requests[key] for key in batch if key in self.entries]
-                if fresh:
-                    self.record_batch(fresh, generate_many, split_on_error=False)
-                if retry:
-                    _, error = self._record_batch_attempt(retry, generate_many, save=updates.append)
-                    if isinstance(error, BatchEngineUnavailable):
-                        raise error
-            if updates:
-                self._replace_answers(updates)
+        # Render and validate the entire schedule before starting a lazy backend.
+        # Snapshot exact values because native chat templates can change between renders.
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as request_file:
+            saved = _AnswerSpool(request_file)
+            for request in requests:
+                saved.save(digest(request), request)
+            pending = saved.offsets.keys()
+            batch_size = max(1, batch_size or len(pending))
+            if pending and start_backend is not None:
+                backend = start_backend()
+            for _ in range(MAX_ANSWER_ATTEMPTS):
+                self._verify_snapshot()
+                with self._indexed_reads():
+                    pending = [key for key in pending
+                               if (response := self.entries.get(key, {}).get("response")) is None or not usable(response)]
+                if not pending:
+                    break
+                # Failed retry passes are discarded as a unit. Fresh, successfully
+                # written batches stay in the journal when a later submission fails.
+                with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as retry_file:
+                    updates = _AnswerSpool(retry_file)
+                    def remember(row):
+                        updates.save(row["request_id"], row)
+
+                    for start in range(0, len(pending), batch_size):
+                        batch = pending[start:start + batch_size]
+                        fresh = [saved[key] for key in batch if key not in self.entries]
+                        retry = [saved[key] for key in batch if key in self.entries]
+                        if fresh:
+                            self.record_batch(fresh, generate_many, split_on_error=False)
+                        if retry:
+                            _, error = self._record_batch_attempt(retry, generate_many, save=remember)
+                            if isinstance(error, BatchEngineUnavailable):
+                                raise error
+                    if updates.offsets:
+                        self._replace_answers(updates)
 
     def _replace_answers(self, updates):
         with self._path_lock() as (pin, _):
             self._verify_content()
-            replacements = {}
-            for row in updates:
-                key = row["request_id"]
-                # If a retry yields no text, retain the last available answer for grading.
-                previous = replacements[key] if key in replacements else self.entries[key]
-                before = previous.get("response")
-                after = row.get("response")
-                if before and _has_answer_text(before) and not (after and _has_answer_text(after)):
-                    continue
-                replacements[key] = deepcopy(dict(row, attempt=1))
+            replace = set()
 
             def compacted_rows():
-                for key, row in self.entries.items():
-                    yield replacements[key] if key in replacements else dict(row, attempt=1)
+                for key, previous in self.entries.items():
+                    row = previous
+                    if key in updates.offsets:
+                        updated = updates[key]
+                        before = previous.get("response")
+                        after = updated.get("response")
+                        if not (before and _has_answer_text(before) and not (after and _has_answer_text(after))):
+                            row = updated
+                            replace.add(key)
+                    yield dict(row, attempt=1)
 
-            with tempfile.TemporaryDirectory(dir=self.path.parent) as temporary:
-                staged = Path(temporary) / self.path.name
+            with temporary_artifacts(self.path.parent, members={"answers.jsonl"}) as stage:
+                staged = stage / "answers.jsonl"
                 atomic_write_jsonl(compacted_rows(), staged)
                 (self._lock_replacement or pin)(staged)
                 content_hash, snapshot, entries = self._staged_state(staged)
@@ -649,10 +723,12 @@ class JournalBackend:
                 if entries is not None:
                     self.entries = entries
                 else:
-                    self.entries.update(replacements)
+                    for key in replace:
+                        self.entries[key] = updates[key]
                     for row in self.entries.values():
                         row["attempt"] = 1
                 self.attempt_counts.update((key, 1) for key in self.entries)
+                _sync_directory(self.path.parent)
 
     def _prepare_requests(self, requests, mode, *, normalized=False):
         # Snapshot caller-owned objects and normalize JSON keys before computing
@@ -775,10 +851,9 @@ class JournalBackend:
     def __call__(self, request):
         request = json.loads(json.dumps(request, allow_nan=False))
         request_id = digest(request)
-        self._verify_snapshot()
-        previous = self.entries.get(request_id)
-        if previous and previous["status"] == "ok":
-            return deepcopy(previous["response"])
+        previous = self.completed_id(request_id)
+        if previous is not None:
+            return previous
         started = time.perf_counter()
         try:
             response = validate_response(self.backend(deepcopy(request)))
@@ -970,7 +1045,9 @@ class VLLMBackend:
         # Match local_files_only: hand vLLM the pinned local snapshot directories so
         # it cannot download or resolve a different revision.
         model_path = self._local_snapshot(spec.model_id, spec.model_revision)
-        tokenizer_path = self._local_snapshot(spec.tokenizer_id, spec.tokenizer_revision)
+        tokenizer_path = model_path
+        if (spec.tokenizer_id, spec.tokenizer_revision) != (spec.model_id, spec.model_revision):
+            tokenizer_path = self._local_snapshot(spec.tokenizer_id, spec.tokenizer_revision)
         from vllm import LLM
         self.llm = LLM(model=model_path, tokenizer=tokenizer_path,
                        dtype=dtype, max_model_len=max_model_len, seed=0,
@@ -986,7 +1063,9 @@ class VLLMBackend:
         if Path(identifier).is_dir():
             return str(Path(identifier).resolve())
         from huggingface_hub import snapshot_download
-        path = Path(snapshot_download(identifier, revision=revision, local_files_only=True))
+        # Setup caches only inference assets. Locating their directory must not
+        # require unrelated training/original weight files in the same Hub repo.
+        path = Path(snapshot_download(identifier, revision=revision, local_files_only=True, allow_patterns=[]))
         if path.name != revision:
             raise ValueError("local snapshot directory does not match the pinned revision")
         return str(path)

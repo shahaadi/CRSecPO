@@ -46,7 +46,8 @@ Each sweep invocation chooses a random unused seed and evaluates the
 evaluates and aggregates the results for each prompt variant. It uses that seed
 for pair generation, training, validation, and test evaluation. Run the same
 command again for a new seed, or append `--resume SEED` to continue an interrupted
-sweep with the printed seed. Resume with the same settings.
+sweep with the printed seed. Resume with the same settings. Each variant checks the
+train, validation, and test file hashes against the seed’s baseline before starting.
 
 Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
 `WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
@@ -160,7 +161,8 @@ tokenizers so XZ can compress repeated data across the five variants.
 To restore, create an empty directory and run `tar -xf OUTPUT.tar.xz -C DIRECTORY`.
 Each extracted adapter has an independently editable tokenizer.
 
-The pinned base weights are downloaded once into the Hugging Face cache. The
+Setup checks the pinned Llama weight shards and fetches missing or structurally
+damaged shards. A complete cache can be reused offline. The
 sweep records stage duration and exit code in each run's `timings.tsv`.
 The tokenizer defaults to the base model and revision. To use another pinned
 tokenizer, set `TOKENIZER_ID` and `TOKENIZER_REVISION` before setup and keep
@@ -201,7 +203,7 @@ loss and gradient-accumulation denominator. Each training arm caches its
 fixed validation prompts and exact token IDs in CPU memory. Frozen-reference
 and validation scoring normalize vocabulary logits in blocks targeting 64 MiB
 per softmax output. This bounds that temporary allocation even for a large
-vocabulary. On compatible Llama models, large DPO and CRSecPO batches also
+vocabulary. On compatible Llama models, large SFT, DPO, and CRSecPO batches can
 recompute the frozen output projection during backpropagation to reduce the
 memory held between forward and backward passes.
 For the standard Llama configuration with frozen base weights and zero attention
@@ -275,7 +277,9 @@ after each optimizer update, with all individual values retained.
 Each training arm stores the validation prompts and rubric once under
 `checkpoints/<arm>/validation/inputs-<sha256>.json.gz`. Its per-step answer
 snapshots reference that file by hash. Keep the validation directory together
-when moving it. `load_validation_snapshot` reads live and archived steps.
+when moving it. `load_validation_snapshot` reads live and archived steps. On
+resume, pending validation grades can use either the live or compressed answer
+snapshot without regenerating policy answers.
 
 Pair generation, validation, and test evaluation make up to three passes over
 the same answers. Each pass fills only missing, errored, or incomplete answers

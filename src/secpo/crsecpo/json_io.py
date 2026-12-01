@@ -181,25 +181,32 @@ def read_jsonl_bytes(path: str | Path) -> bytes:
             return _archive_bytes(archived)
 
 
-def copy_jsonl_bytes(path, destination):
-    """Restore a journal directly into a binary sink, verifying reference archives as they stream."""
+def copy_jsonl_bytes(path, destination, *, return_sha256=False):
+    """Restore verified logical bytes and optionally hash the same forward pass."""
     path = Path(path)
     with _journal_read_lock(path):
         if (restore := _aggregate_result(path)) is not None:
-            restore(destination.write)
-            return
-        if has_chunked_journal(path):
+            checksum = restore(destination.write)
+        elif has_chunked_journal(path):
             from .journal_backup import copy_chunk_backup
-            copy_chunk_backup(path, destination)
-            return
-        if not path.is_file():
-            path = archived_jsonl_path(path) or path
-        if path.name.endswith(".refs.gz"):
-            from .eval_archive import reference_archive_sha256
-            reference_archive_sha256(path, write=destination.write)
+            checksum = copy_chunk_backup(path, destination).hex()
         else:
-            with _open_jsonl(path) as source:
-                shutil.copyfileobj(source, destination, length=65536)
+            if not path.is_file():
+                path = archived_jsonl_path(path) or path
+            if path.name.endswith(".refs.gz"):
+                from .eval_archive import reference_archive_sha256
+                checksum = reference_archive_sha256(path, write=destination.write).hex()
+            else:
+                with _open_jsonl(path) as source:
+                    if not return_sha256:
+                        shutil.copyfileobj(source, destination, length=65536)
+                        return None
+                    digest = hashlib.sha256()
+                    while chunk := source.read(256 * 1024):
+                        destination.write(chunk)
+                        digest.update(chunk)
+                    checksum = digest.hexdigest()
+        return checksum if return_sha256 else None
 
 
 def logical_jsonl_sha256(path: str | Path) -> str:

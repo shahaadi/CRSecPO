@@ -373,16 +373,15 @@ def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokeni
                               seed=seed, generation_config=generation_config, deployment_system=deployment_system,
                               backend_identity=backend_identity, prompt_version=prompt_version)
     if new_only:
-        pending = [request for request in requests if digest(request) not in journal.entries]
+        pending = (request for request in requests if digest(request) not in journal.entries)
     elif journal.entries:
         # A resumed run often has only a small suffix left. Do not retain the
         # rendered requests or completed responses for the whole split.
-        pending = [request for request in requests
-                   if (response := journal.completed(request)) is None or not usable(response)]
+        pending = (request for request in requests
+                   if (response := journal.completed(request)) is None or not usable(response))
     else:
-        pending = list(requests)
-    if pending:
-        journal.fill_answers(pending, backend=start_backend(), usable=usable, batch_size=batch_size)
+        pending = requests
+    journal.fill_answers(pending, start_backend=start_backend, usable=usable, batch_size=batch_size)
 
 
 def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,

@@ -26,7 +26,7 @@ from .eval_archive import (is_validation_results, validation_archive_inputs, val
                            verify_gzip_archive, verify_reference_archive, write_reference_archive)
 from .json_io import copy_jsonl_bytes, sha256, stage_file
 from .journal_backup import (STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup, is_active_journal, journal_lock,
-                             manifest_path, mirror_lock, publish_journal, retire_chunk_backup)
+                             manifest_path, mirror_lock, publish_journal, retire_chunk_backup, separate_trees)
 
 
 _CHECKPOINT = re.compile(r"checkpoint-(\d+)")
@@ -189,6 +189,8 @@ def archive_superseded_steps(arm, global_step, backup_arm=None):
 
 
 def prune_checkpoints(arm, backup_arm=None, *, live_training=False):
+    if backup_arm:
+        arm, backup_arm = separate_trees(arm, backup_arm)
     checkpoints = complete_checkpoints(arm)
     if not backup_arm or not checkpoints:
         if not live_training:
@@ -219,20 +221,48 @@ def _digest(path, opener=open):
         return hashlib.file_digest(file, "sha256").digest()
 
 
+def _public_artifacts(scope, *, publications=False, repack=False):
+    """Inspect publication roots without walking their private or interrupted contents."""
+    if not scope.is_dir():
+        return
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, names in os.walk(scope, onerror=fail):
+        parent = Path(directory)
+        if publications:
+            version_root = "results.jsonl" + VERSION_SUFFIX
+            if version_root in dirs:
+                yield parent / version_root
+        else:
+            if STORE_NAME in dirs and not repack and not (parent / STORE_NAME).is_symlink():
+                yield from (parent / STORE_NAME).glob("*/manifest.json")
+            for name in names:
+                if name.startswith(".") or ".json" not in name:
+                    continue
+                if not repack or name.endswith((".jsonl.gz", ".jsonl.refs.gz")):
+                    yield parent / name
+        dirs[:] = [name for name in dirs if not name.startswith(".") and ".interrupted." not in name
+                   and VERSION_SUFFIX not in name]
+
+
 def archive_journals(root, backup=None, *, heldout_only=False, repack_validation=False):
     """Archive journals and completed validation steps, preserving held-out public results."""
     root = Path(root)
+    if backup:
+        root, backup = separate_trees(root, backup)
     paths = set()
     validation_rows = set()
     if repack_validation:
-        scopes = [(root / "checkpoints").rglob("*.jsonl*.gz")]
+        scopes = [_public_artifacts(root / "checkpoints", repack=True)]
     elif heldout_only:
         scopes = []
         for arm in ("base", "sft", "dpo", "crsecpo"):
             parent = root / "eval" / arm
             scopes.extend((parent.glob("*.json*"), (parent / STORE_NAME).glob("*/manifest.json")))
     else:
-        scopes = [(root / scope).rglob("*.json*") for scope in ("pairs", "eval", "checkpoints")]
+        scopes = [_public_artifacts(root / scope) for scope in ("pairs", "eval", "checkpoints")]
     for files in scopes:
         for path in files:
             relative = path.relative_to(root)
@@ -299,11 +329,12 @@ def _gzip_fits(source, destination, limit):
         return raw.tell() <= limit
 
 
-def _smallest_journal_archive(path, expected):
+def _smallest_journal_archive(path):
     results = path.parent / "results.jsonl"
     if path.suffix != ".jsonl" or not (results.is_file() or results.with_suffix(".jsonl.gz").is_file()):
-        return _compress_exact(path, expected)
+        return _compress_exact(path, None)
 
+    expected = _digest(path)
     with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
         references = Path(scratch) / (path.name + ".refs.gz")
         inputs = validation_archive_inputs(path)
@@ -388,6 +419,7 @@ def _archive_journal(path, backup_path, *, repack=None):
     local_results = path.parent / "results.jsonl"
     local_version = _results_version(local_results) if path.suffix == ".jsonl" else None
     previous = None
+    raw_version = None
     from_chunks = has_chunk_backup(path)
     if from_chunks:
         # Direct archival of a mirror needs no temporary uncompressed journal.
@@ -399,8 +431,9 @@ def _archive_journal(path, backup_path, *, repack=None):
             if digests.journal != wanted:
                 raise ValueError(f"Could not verify archived journal: {path}")
     elif path.exists():
-        wanted = _digest(path)
-        compressed, digests = _smallest_journal_archive(path, wanted)
+        raw_version = _file_version(path)
+        compressed, digests = _smallest_journal_archive(path)
+        wanted = digests.journal
     else:
         verified = {}
         for archive in alternatives:
@@ -473,8 +506,12 @@ def _archive_journal(path, backup_path, *, repack=None):
         backup_path.unlink(missing_ok=True)
         if chunked or manifest_path(backup_path).parent.is_dir():
             retire_chunk_backup(backup_path, wanted)
-    if not from_chunks and path.exists() and _digest(path) != wanted:
-        raise ValueError(f"Journal changed during archival: {path}")
+    if not from_chunks:
+        # Verify the bytes immediately before removing their raw representation,
+        # including files on mounts with coarse timestamps.
+        current = _file_version(path) if os.path.lexists(path) else None
+        if current != raw_version or (current is not None and _digest(path) != wanted):
+            raise ValueError(f"Journal changed during archival: {path}")
     if previous is not None:
         # Keep the original encoding readable until its replacement and mirror
         # have passed verification, including their external dictionaries.
@@ -544,6 +581,8 @@ def _compress_exact(path, expected, *, pair_export=False):
     compressed = path.with_name(path.name + ".gz")
     try:
         if compressed.is_file():
+            if expected is None:
+                expected = _digest(path)
             digests = verify_gzip_archive(compressed)
             if digests.journal == expected:
                 return compressed, digests
@@ -559,7 +598,14 @@ def _compress_exact(path, expected, *, pair_export=False):
                     target.write(compressor.flush())
             else:
                 with gzip.open(staged, "wb", compresslevel=6) as target:
-                    shutil.copyfileobj(source, target)
+                    if expected is None:
+                        original = hashlib.sha256()
+                        while block := source.read(1024 * 1024):
+                            original.update(block)
+                            target.write(block)
+                        expected = original.digest()
+                    else:
+                        shutil.copyfileobj(source, target)
         digests = verify_gzip_archive(staged)
         if digests.journal != expected:
             raise ValueError(f"Compressed payload differs from published export: {path}")
@@ -585,7 +631,7 @@ def _compact_validation_rows(source, public, backup):
     if source.is_symlink() or compressed.is_symlink():
         raise ValueError(f"Unexpected validation result link: {source}")
     if source.is_file():
-        compressed, digests = _compress_exact(source, _digest(source))
+        compressed, digests = _compress_exact(source, None)
     else:
         digests = verify_gzip_archive(compressed)
     if source != public and public.is_file() and not public.is_symlink() and _digest(public) != digests.journal:
@@ -659,7 +705,10 @@ def _archive_export(path, backup_path, expected, *, snapshot_file=None):
 def archive_pair_exports(root, backup=None):
     """Compress completed train/validation exports without changing their logical hashes."""
     root = Path(root)
-    backup = Path(backup) if backup else None
+    if backup:
+        root, backup = separate_trees(root, backup)
+    else:
+        backup = None
     for split in ("train", "validation"):
         pairs = root / "pairs" / f"{split}_pairs.jsonl"
         outcomes = root / "pairs" / f"{split}_outcomes.jsonl"
@@ -706,7 +755,7 @@ def _aggregate_fallback(path, directory, current, compact_hash):
 def prune_eval_publications(root):
     root = Path(root)
     for scope in ("eval", "aggregate", "checkpoints"):
-        for directory in (root / scope).rglob("results.jsonl" + VERSION_SUFFIX):
+        for directory in _public_artifacts(root / scope, publications=True):
             if directory.is_symlink() or any(part.startswith(".") or ".interrupted." in part
                                              for part in directory.relative_to(root).parts):
                 continue
@@ -730,9 +779,12 @@ def prune_eval_publications(root):
                 _keep_versions(anchor, members, compact_hash=compact_hash)
 
 
-def _file_version(path, *, follow_links=False):
-    st = path.stat(follow_symlinks=follow_links)
+def _stat_version(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_version(path, *, follow_links=False):
+    return _stat_version(path.stat(follow_symlinks=follow_links))
 
 
 def evict_verified(local, backup, *, adapter_only=False):
@@ -790,10 +842,11 @@ def _evict_locked(local, backup, adapter_only, guards):
     # retained local file (including that evidence) must still match Drive.
     mirror_hashes = {}
     mirror_versions = {}
+    local_versions = {local: _file_version(local)}
 
     def record_result(path, digest, stamp):
         mirror_hashes[path] = digest
-        mirror_versions[path] = (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns)
+        mirror_versions[path] = _stat_version(stamp)
 
     verify_aggregate_for_eviction(local, backup, on_source_verified=record_result)
 
@@ -821,11 +874,18 @@ def _evict_locked(local, backup, adapter_only, guards):
             raise ValueError(f"Cannot verify symlinked backup directory under {directory}")
         if mirror_dir in final_steps:
             dirs[:] = [name for name in dirs if not _CHECKPOINT.fullmatch(name)]
+        for name in dirs:
+            child = source_dir / name
+            local_versions[child] = _file_version(child)
         for name in names:
-            source = Path(directory) / name
+            source = source_dir / name
             # flock is local to the live inode. The lock is recreated on open.
             if source in guards or (name.endswith(".exports.lock") and not source.is_symlink() and source.stat().st_size == 0):
                 continue
+            info = source.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Cannot verify a nonregular local file: {source}")
+            local_versions[source] = _stat_version(info)
             destination = mirror_dir / name
             if source.suffix == ".jsonl" and has_chunk_backup(destination):
                 # Interrupted training trees retain their active journal format.
@@ -833,14 +893,15 @@ def _evict_locked(local, backup, adapter_only, guards):
                 with journal_lock(destination):
                     manifest = manifest_path(destination)
                     mirror_versions[manifest] = _file_version(manifest)
-                    if _digest(source) != copy_chunk_backup(destination):
+                    if _digest(source) != copy_chunk_backup(destination, on_verified_chunk=mirror_versions.setdefault):
                         raise ValueError(f"Cannot evict before the Drive copy is verified: {destination}")
                 continue
             try:
-                mode = destination.lstat().st_mode
+                info = destination.lstat()
             except FileNotFoundError:
-                mode = 0
-            if stat.S_ISREG(mode):
+                info = None
+            if info is not None and stat.S_ISREG(info.st_mode):
+                mirror_versions.setdefault(destination, _stat_version(info))
                 expected = mirror_hashes.get(destination)
                 if expected is None:
                     expected = _digest(destination)
@@ -853,6 +914,12 @@ def _evict_locked(local, backup, adapter_only, guards):
         if _file_version(path) != version:
             kind = "adapter" if any(parent in final_steps for parent in path.parents) else "artifact"
             raise ValueError(f"Drive {kind} changed during eviction: {path}")
+    # A journal writer or manual recovery can change ordinary files even while
+    # the training/evaluation stage locks are idle. Directory identities also
+    # protect newly added files that were absent from the first traversal.
+    for path, version in local_versions.items():
+        if _file_version(path, follow_links=True) != version:
+            raise ValueError(f"Local artifact changed during eviction: {path}")
     # Detach the verified tree before releasing locks or unlinking its members.
     # Any new writer using the old name then works in a separate directory.
     with tempfile.TemporaryDirectory(prefix=f".{local.name}.evicted-", dir=local.parent) as temporary:

@@ -9,7 +9,7 @@ import time
 import uuid
 
 from .collection_exports import lock_data_paths
-from .evaluation import _backend_from_config, grade_deferred_evaluation, write_validation_counts
+from .evaluation import _backend_from_config, _verify_protocol, grade_deferred_evaluation, write_validation_counts
 from .json_io import atomic_write_json
 
 
@@ -20,9 +20,15 @@ def submit(queue, destination, config, *, validation=False):
     atomic_write_json(Path(queue) / f"{time.monotonic_ns():022d}-{uuid.uuid4().hex}.job", record)
 
 
+def validation_snapshot_directories(arm):
+    # Archiving may overlap discovery and briefly leave both spellings visible.
+    names = {"validation_answers.json", "validation_answers.json.gz"}
+    return sorted({path.parent for path in Path(arm).glob("validation/step-*/*/validation_answers.json*")
+                   if path.name in names and path.is_file()})
+
+
 def submit_validation_arm(queue, arm, config):
-    for snapshot in sorted(Path(arm).glob("validation/step-*/*/validation_answers.json")):
-        destination = snapshot.parent
+    for destination in validation_snapshot_directories(arm):
         metrics = destination.parent / "metrics.json"
         if not metrics.is_file() or json.loads(metrics.read_text()).get("adapter_sha256") != destination.name:
             submit(queue, destination, config, validation=True)
@@ -70,14 +76,17 @@ def _drain(queue, parent, poll_interval):
             cache = original_cache
             if not validation:
                 cache = os.environ.get("CRSECPO_SWEEP_JUDGE_CACHE") or cache
-            key = (config["judge_model"], config.get("judge_max_completion_tokens"), cache)
+            fresh = bool(cache) and _verify_protocol(destination).get("fresh_grades", False)
+            # Fresh jobs may deduplicate internally, but their grades cannot come
+            # from the persistent cache or another fresh job's in-memory cache.
+            key = (config["judge_model"], config.get("judge_max_completion_tokens"), cache, destination if fresh else None)
             if key != backend_key:
                 if cache is None:
                     os.environ.pop("CRSECPO_JUDGE_CACHE", None)
                 else:
                     os.environ["CRSECPO_JUDGE_CACHE"] = cache
                 try:
-                    backend = _backend_from_config(config, judge=True)
+                    backend = _backend_from_config(config, judge=True, fresh_grades=fresh)
                 finally:
                     if original_cache is None:
                         os.environ.pop("CRSECPO_JUDGE_CACHE", None)

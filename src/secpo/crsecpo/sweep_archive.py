@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import argparse
 import errno
-from functools import cache
-import gzip
+from functools import lru_cache
 import hashlib
 import lzma
 import os
@@ -16,7 +15,8 @@ from typing import NamedTuple
 
 from .aggregate_results import read_reference, verify_reference
 from .artifact_versions import _sync_directory, committed_version
-from .eval_archive import is_validation_results, reference_header, validation_input_file, validation_snapshot_input_key
+from .eval_archive import (_read_input_values, _result_answers, is_validation_results, validation_input_file,
+                           validation_snapshot_input_key, verify_gzip_archive, verify_reference_archive)
 from .sweep_storage import _verified_final_steps
 
 
@@ -119,34 +119,41 @@ def _require_outputs(runs):
                 raise ValueError(f"Missing final adapter weights: {adapter}")
 
 
-def _verify_validation_dictionaries(root, entries):
-    @cache
-    def digest(path):
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rb") as handle:
-            return hashlib.file_digest(handle, "sha256").digest()
-
-    snapshot_key = cache(validation_snapshot_input_key)
+def _verify_journal_dependencies(root, entries):
+    # All journals from a step share its results dictionary. Keep only one step's
+    # answers and the most recent shared-input payload in memory during packing.
+    groups = {}
     for name in entries:
-        if not name.endswith(".jsonl.refs.gz"):
+        if name.endswith(".jsonl.refs.gz"):
+            path = root / name
+            groups.setdefault(path.parent, []).append(path)
+        elif name.endswith(("/validation_answers.json", "/validation_answers.json.gz")):
+            groups.setdefault((root / name).parent, [])
+
+    shared_inputs = lru_cache(maxsize=1)(_read_input_values)
+
+    def load_inputs(results, key):
+        return shared_inputs(validation_input_file(results, key), key)
+
+    for directory, references in sorted(groups.items()):
+        results = directory / "results.jsonl"
+        if is_validation_results(results):
+            key = validation_snapshot_input_key(results)
+            if key is not None:
+                load_inputs(results, key)
+        if not references:
             continue
-        journal = root / name
-        results = journal.with_name("results.jsonl")
-        if not is_validation_results(results):
-            continue
-        with gzip.open(journal, "rb") as stream:
-            rows_key, _, inputs_key = reference_header(stream)
-        if inputs_key is None:
-            continue
-        rows = results if results.is_file() else results.with_suffix(".jsonl.gz")
-        if not rows.is_file() or digest(rows) != rows_key:
-            raise ValueError(f"Missing or corrupt validation results dictionary: {results}")
-        # Standalone journals carry their own dependency. A retained snapshot
-        # can separately refer to a shared input file for deferred-job recovery.
-        for key in {inputs_key, snapshot_key(results)} - {None}:
-            inputs = validation_input_file(results, key)
-            if inputs.is_symlink() or not inputs.is_file() or digest(inputs) != key:
-                raise ValueError(f"Missing or corrupt shared validation inputs: {inputs}")
+        try:
+            dictionary = _result_answers(results)
+        except FileNotFoundError as error:
+            raise ValueError(f"Missing results dictionary for archived journals: {results}") from error
+        for journal in references:
+            # A superseded validation reference can coexist on a non-deleting
+            # mirror with the verified plain encoding of exactly the same journal.
+            plain = journal.with_name(journal.name.removesuffix(".refs.gz") + ".gz")
+            superseded = verify_gzip_archive(plain).journal if is_validation_results(results) and plain.is_file() else None
+            verify_reference_archive(journal, results=results, superseded_by=superseded,
+                                     result_dictionary=dictionary, load_inputs=load_inputs)
 
 
 class _HashingReader:
@@ -285,7 +292,7 @@ def pack_sweep(root, seed, output):
         probe.unlink()
         entries = _inventory(root, runs)
         _require_outputs(runs)
-        _verify_validation_dictionaries(root, entries)
+        _verify_journal_dependencies(root, entries)
         hashes = _write_archive(staged, root, entries)
         for run in runs[1:]:
             _verified_final_steps(run, hash_adapter_file=lambda path: hashes[path.relative_to(root).as_posix()].hex())

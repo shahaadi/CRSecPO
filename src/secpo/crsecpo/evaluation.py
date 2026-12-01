@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import gzip
 import hashlib
 from io import BytesIO
@@ -28,12 +29,14 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .aggregate_mirror import retire_superseded_result
-from .aggregate_results import REFERENCE_NAME, build_reference, checkpoint_result_rows, read_reference, verify_reference
-from .artifact_versions import (VERSION_SUFFIX, committed_version, logical_artifact_path, publish_version, read_version_member,
+from .aggregate_results import (REFERENCE_NAME, build_reference, checkpoint_result_rows, copy_result_bytes,
+                                fallback_result_rows, read_reference, validate_reference_paths)
+from .artifact_versions import (VERSION_SUFFIX, committed_version, logical_artifact_path, publish_version,
                                 version_view_target)
 from .collection_exports import lock_data_paths, validate_run_artifact_destination
 from .eval_archive import detach_validation_references, is_validation_results
-from .json_io import (_canonical_json, atomic_write_json, atomic_write_jsonl, copy_jsonl_bytes, has_stored_jsonl,
+from .json_io import (_canonical_json, archived_jsonl_path, atomic_write_json, atomic_write_jsonl, copy_jsonl_bytes,
+                      has_chunked_journal, has_stored_jsonl,
                       iter_jsonl, load_json_records, load_jsonl, logical_jsonl_sha256, read_jsonl_bytes, sha256, stage_file)
 from .pairs import _unique_judgment_object, validate_candidate
 from .prompts import RUBRIC, digest, data_message
@@ -69,7 +72,7 @@ def _atomic_json(value: Any, path: Path) -> None:
     atomic_write_json(path, value)
 
 
-def validate_test_rows(rows: Sequence[Mapping[str, Any]], *, split="test") -> list[dict[str, Any]]:
+def validate_test_rows(rows: Iterable[Mapping[str, Any]], *, split="test") -> list[dict[str, Any]]:
     """Reject unresolved candidates, split mismatches, and inconsistent families."""
     ids: set[str] = set()
     source_families: dict[str, str] = {}
@@ -381,7 +384,7 @@ def _published_answers(directory, expected_ids):
     path = directory / "results.jsonl"
     rows = checkpoint_result_rows(path, hashlib.sha256(), allow_fallback=True)
     if rows is None:
-        rows, _ = read_evaluation_results(path)
+        rows = fallback_result_rows(path, hashlib.sha256())
     source_hash = _verify_protocol(directory)["protocol_sha256"]
     answers = {}
     for row in rows:
@@ -714,7 +717,8 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
                     batch = {"protocol_sha256": protocol["protocol_sha256"], "label": label,
                              "batch_size": batch_size, "journal_sha256": generator.loaded_sha256}
                     if share_validation_inputs:
-                        batch["inputs_sha256"] = _store_validation_inputs(destination, jobs, rubric)
+                        batch["inputs_sha256"] = _store_validation_inputs(destination, jobs, rubric, identity=(
+                            label, protocol["candidates_sha256"], protocol["rubric_sha256"]))
                     else:
                         batch.update(jobs=jobs, rubric=rubric)
                     if adopt_from is not None:
@@ -825,7 +829,25 @@ def _validation_inputs_path(destination, key):
     return root / f"inputs-{key}.json.gz"
 
 
-def _store_validation_inputs(destination, jobs, rubric):
+_last_validation_archive = None
+
+
+def _file_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _store_validation_inputs(destination, jobs, rubric, *, identity=None):
+    # Each training step builds its framed jobs from the same verified candidate
+    # and rubric digests. Reuse only a previously validated physical archive.
+    global _last_validation_archive
+    binding = destination.parent.parent, identity
+    if identity is not None and _last_validation_archive is not None:
+        prior, key, stamp = _last_validation_archive
+        if prior == binding:
+            path = _validation_inputs_path(destination, key)
+            if path.is_file() and _file_stamp(path) == stamp:
+                return key
     payload = json.dumps({"jobs": jobs, "rubric": rubric}, sort_keys=True, ensure_ascii=False,
                          separators=(",", ":")).encode()
     key = hashlib.sha256(payload).hexdigest()
@@ -833,6 +855,15 @@ def _store_validation_inputs(destination, jobs, rubric):
     if not path.is_file():
         with stage_file(path) as staged:
             staged.write_bytes(gzip.compress(payload, compresslevel=6, mtime=0))
+    # Bind the stamp to exactly the bytes checked, including when a previous
+    # process left an existing archive under its expected digest name.
+    with path.open("rb") as raw, gzip.GzipFile(fileobj=raw) as stream:
+        stat = os.fstat(raw.fileno())
+        stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        if hashlib.file_digest(stream, "sha256").hexdigest() != key:
+            raise ValueError("shared validation inputs hash does not match")
+    if identity is not None:
+        _last_validation_archive = binding, key, stamp
     return key
 
 
@@ -843,7 +874,13 @@ def _decode_validation_inputs(compressed, key):
     return payload
 
 
-def _read_validation_snapshot(path):
+@lru_cache(maxsize=1)
+def _grading_inputs(path, compressed, key):
+    # The grader treats these decoded jobs as immutable across training steps.
+    return json.loads(_decode_validation_inputs(compressed, key))
+
+
+def _read_validation_snapshot(path, *, reuse_grading_inputs=False):
     payload = read_jsonl_bytes(path)
     batch = json.loads(payload)
     if batch.pop("payload_sha256") != _hash(batch):
@@ -851,8 +888,10 @@ def _read_validation_snapshot(path):
     compressed = None
     if "inputs_sha256" in batch:
         key = batch["inputs_sha256"]
-        compressed = _validation_inputs_path(path.parent, key).read_bytes()
-        inputs = json.loads(_decode_validation_inputs(compressed, key))
+        archive = _validation_inputs_path(path.parent, key)
+        compressed = archive.read_bytes()
+        inputs = (_grading_inputs(archive, compressed, key) if reuse_grading_inputs else
+                  json.loads(_decode_validation_inputs(compressed, key)))
         batch.update(jobs=inputs["jobs"], rubric=inputs["rubric"])
     return batch, payload, compressed
 
@@ -884,7 +923,8 @@ def _validation_completions(batch, lookup):
 class _SnapshotJournalReader:
     """Consume decoded archive chunks while keeping only the referenced responses."""
 
-    def __init__(self, references):
+    def __init__(self, references, *, grading=False):
+        self.attempts = {} if grading else None
         self.responses = {ref["request_id"]: None for ref in references if ref is not None}
         self.digest = hashlib.sha256()
         self.partial_line = bytearray()
@@ -904,7 +944,18 @@ class _SnapshotJournalReader:
             if not isinstance(entry, dict):
                 raise ValueError("validation journal row must be a JSON object")
             key = entry["request_id"]
-            if key in self.responses:
+            if self.attempts is not None:
+                from .inference import validate_response
+                attempt = self.attempts[key] = self.attempts.get(key, 0) + 1
+                if (not isinstance(entry.get("request"), dict) or digest(entry["request"]) != key
+                        or entry.get("attempt", attempt) != attempt or entry.get("status") not in {"ok", "error"}):
+                    raise ValueError("invalid archived generation journal attempt")
+                if entry["status"] == "ok":
+                    response = validate_response(entry.get("response"))
+                    if key in self.responses and self.responses[key] is None:
+                        self.responses[key] = _hash(response), _grading_text(response)
+            elif key in self.responses and self.responses[key] is None:
+                # The generating journal replays the first successful attempt.
                 self.responses[key] = _snapshot_response(entry)
             self.rows += 1
         self.partial_line.clear()
@@ -919,14 +970,19 @@ def load_validation_snapshot(destination):
         if logical_jsonl_sha256(journal) != batch["journal_sha256"]:
             raise ValueError("deferred validation journal differs from the snapshot")
         return batch
-    reader = _SnapshotJournalReader(batch["completion_refs"])
+    reader = _read_snapshot_journal(journal, batch)
+    return {**batch, "completions": _validation_completions(batch, reader.responses.get)}
+
+
+def _read_snapshot_journal(journal, batch, *, grading=False):
+    reader = _SnapshotJournalReader(batch.get("completion_refs", ()), grading=grading)
     copy_jsonl_bytes(journal, reader)
     if reader.digest.hexdigest() != batch["journal_sha256"]:
         raise ValueError("deferred validation journal differs from the snapshot")
     reader.finish_line()  # A complete last record may lack a newline.
     if not reader.rows:
         raise ValueError(f"input JSONL contains no rows: {journal}")
-    return {**batch, "completions": _validation_completions(batch, reader.responses.get)}
+    return reader
 
 
 def grade_deferred_validation(destination, judge_backend):
@@ -952,7 +1008,7 @@ def _grade_snapshot(destination, judge_backend, validation):
     from .inference import GenerationConfig, JournalBackend
 
     path = destination / _snapshot_filename(validation)
-    batch, payload, compressed_inputs = _read_validation_snapshot(path)
+    batch, payload, compressed_inputs = _read_validation_snapshot(path, reuse_grading_inputs=True)
     protocol = _verify_protocol(destination)
     expected_judge = {"model": asdict(judge_backend.spec),
                       "backend_identity": getattr(judge_backend, "fingerprint", None)}
@@ -974,17 +1030,31 @@ def _grade_snapshot(destination, judge_backend, validation):
             return _hash(response), _grading_text(response)
         return None
 
-    generator = JournalBackend(None, destination / ("generation_" + _hash(batch["label"])[:16] + ".jsonl"),
-                               project_loaded_response=project)
-
-    # The journal loader hashed the exact bytes used for grading. Publication
-    # separately verifies those bytes under lock before committing the report.
-    if not generator.path.is_file() or generator.loaded_sha256 != batch["journal_sha256"]:
-        raise ValueError("deferred validation answers changed before grading publication")
+    generation_path = destination / ("generation_" + _hash(batch["label"])[:16] + ".jsonl")
+    archived = has_chunked_journal(generation_path) or (not generation_path.exists()
+               and archived_jsonl_path(generation_path) is not None)
+    journals = []
+    if archived:
+        # The generation input is immutable. Verify and project its logical
+        # stream without restoring a full uncompressed journal onto the disk.
+        reader = _read_snapshot_journal(generation_path, batch, grading=True)
+        completions = _validation_completions(batch, reader.responses.get)
+        del reader
+    else:
+        generator = JournalBackend(None, generation_path, project_loaded_response=project)
+        if not generator.path.is_file() or generator.loaded_sha256 != batch["journal_sha256"]:
+            raise ValueError("deferred validation answers changed before grading publication")
+        completions = _validation_completions(batch, lambda key: generator.entries.get(key, {}).get("response"))
+        generator.entries.clear()
+        generator.attempt_counts.clear()
+        journals.append(generator)
+    if "completion_refs" not in batch:
+        completions = [_grading_text(response) if isinstance(response, Mapping) else None for response in completions]
+        batch.pop("completions")
 
     def verify_input():
         nonlocal compressed_inputs
-        if path.read_bytes() != payload:
+        if read_jsonl_bytes(path) != payload:
             raise ValueError("deferred validation answers changed before grading publication")
         if compressed_inputs is not None:
             key = batch["inputs_sha256"]
@@ -995,18 +1065,25 @@ def _grade_snapshot(destination, judge_backend, validation):
                 compressed_inputs = current
 
     verify_input()
-    if "completion_refs" in batch:
-        completions = _validation_completions(batch, lambda key: generator.entries.get(key, {}).get("response"))
-    else:
-        completions = [_grading_text(response) if isinstance(response, Mapping) else None
-                       for response in batch.pop("completions")]
-    generator.entries.clear()
-    generator.attempt_counts.clear()
-    judge = JournalBackend(judge_backend, destination / "judge_requests.jsonl")
+    judge_path = destination / "judge_requests.jsonl"
+    if not judge_path.exists() and archived_jsonl_path(judge_path) is not None:
+        # Only the judge journal must be writable to resume unfinished calls.
+        with lock_data_paths(judge_path):
+            if not judge_path.exists():
+                with stage_file(judge_path) as stage, stage.open("wb") as sink:
+                    copy_jsonl_bytes(judge_path, sink)
+    judge = JournalBackend(judge_backend, judge_path)
+    journals.append(judge)
+
+    def verify_publication():
+        verify_input()
+        if archived and logical_jsonl_sha256(generation_path) != batch["journal_sha256"]:
+            raise ValueError("deferred validation answers changed before grading publication")
+
     results = _grade_evaluation_answers(batch["jobs"], completions, batch["label"], protocol,
                                         batch["rubric"], judge, GenerationConfig(**protocol["judge_config"]),
                                         batch["batch_size"], validation or batch.get("repair", False))
-    return _publish_evaluation_report(destination, protocol, results, [judge, generator], validation, verify_input)
+    return _publish_evaluation_report(destination, protocol, results, journals, validation, verify_publication)
 
 
 def validation_counts(results):
@@ -1138,31 +1215,10 @@ def read_aggregate_reference(directory):
     return read_reference(directory, committed_version(directory / "results.jsonl"))
 
 
-def _evaluation_result_source(path, version=None):
-    """Select a result payload or descriptor from one publication generation."""
-    version = committed_version(path) if version is None else version
-    descriptor = read_reference(path.parent, version)
-    if descriptor is not None:
-        return None, descriptor
-    if version is not None:
-        members = [path.name, "summary.json"]
-        if (version / "aggregate_manifest.json").is_file():
-            members.append("aggregate_manifest.json")
-        return read_version_member(version, path.name, members), None
-    return read_jsonl_bytes(path), None
-
-
 def read_evaluation_results(path):
     """Return the parsed rows and exact verified bytes of a full or compact evaluation."""
-    path = logical_artifact_path(path)
-    version = None
-    if path.parent.parent.name == path.name + VERSION_SUFFIX:
-        version = path.parent
-        path = version.parent.parent / path.name
-    payload, reference = _evaluation_result_source(path, version)
-    if reference is not None:
-        output = BytesIO()
-        verify_reference(reference, path.parent, write=output.write)
+    with BytesIO() as output:
+        copy_result_bytes(path, output)
         payload = output.getvalue()
     return load_jsonl(path, payload=payload), payload
 
@@ -1179,12 +1235,8 @@ def materialize_aggregate(aggregate_dir, output):
     with lock_data_paths(output):
         if os.path.lexists(output):
             raise ValueError(f"export destination already exists: {output}")
-        payload, reference = _evaluation_result_source(directory / "results.jsonl")
         with stage_file(output) as staged, staged.open("wb") as handle:
-            if reference is not None:
-                verify_reference(reference, directory, write=handle.write)
-            else:
-                handle.write(payload)
+            copy_result_bytes(directory / "results.jsonl", handle)
 
 
 def _valid_result_hash(row):
@@ -1613,16 +1665,27 @@ def _source_stamps(path):
     """Bind an individual result and protocol to the files selected for this read."""
     version = committed_version(path)
     root = version or path.parent
-    members = (path.parent / "protocol.json", root / path.name, root / "summary.json")
+    member = root / path.name
+    archive = archived_jsonl_path(member) if not member.exists() else None
+    # An indirect archive or compact aggregate can depend on files elsewhere.
+    # Its logical bytes must be checked again before publishing.
+    indirect = (has_chunked_journal(member) or (archive is not None and archive.name.endswith(".refs.gz"))
+                or (root / REFERENCE_NAME).is_file())
+    members = {path, path.parent / "protocol.json", member, root / "summary.json", root / "aggregate_manifest.json"}
+    if archive is not None:
+        members.add(archive)
     stamps = []
-    for member in members:
+    for name in sorted(members):
         try:
-            stamp = member.stat()
+            stat = name.lstat()
         except FileNotFoundError:
             stamps.append(None)
         else:
-            stamps.append((stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns))
-    return version, tuple(stamps)
+            own = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+            # Keep the target identity as well as the link itself for public views
+            # and flat protocols stored on an external immutable mount.
+            stamps.append((own, _file_stamp(name) if name.is_symlink() and name.exists() else None))
+    return version, tuple(stamps), indirect
 
 
 def _collect_aggregate_rows(path, candidates, protocol, merged, sink, aggregate_digest, hosted_budgets, hosted_grade_budgets):
@@ -1638,10 +1701,7 @@ def _collect_aggregate_rows(path, candidates, protocol, merged, sink, aggregate_
     else:
         rows = checkpoint_result_rows(logical_artifact_path(path), raw_digest, allow_fallback=True)
         if rows is None:
-            # The general reader handles archived inputs and aggregate publications.
-            rows, payload = read_evaluation_results(path)
-            raw_digest.update(payload)
-            del payload
+            rows = fallback_result_rows(path, raw_digest)
             fallback = True
         save_line = sink.write
 
@@ -1752,7 +1812,7 @@ def aggregate_evaluations(run_dirs: Sequence[str | Path], output_dir: str | Path
             raw, canonical, fallback = _collect_aggregate_rows(
                 result, candidates, protocol, merged, sink, aggregate_digest, hosted_budgets, hosted_grade_budgets)
             source_hashes.append({"protocol_sha256": protocol["protocol_sha256"], "results_sha256": raw})
-            source_states.append((result, state, raw if fallback else None))
+            source_states.append((result, state, raw if fallback and state[2] else None))
             if canonical is not None:
                 sources.append((result, raw, canonical))
         if sink is not None:
@@ -1781,10 +1841,12 @@ def aggregate_evaluations(run_dirs: Sequence[str | Path], output_dir: str | Path
         def verify_sources():
             for result, state, archive_hash in source_states:
                 if _source_stamps(result) != state or (archive_hash is not None and
-                        logical_jsonl_sha256(result) != archive_hash):
+                        copy_result_bytes(result) != archive_hash):
                     raise ValueError("evaluation results changed during aggregation")
             if descriptor is not None:
-                verify_reference(descriptor, out)
+                # The initial row pass verified both the raw and canonical hashes.
+                # The pinned file identities above cover each intervening change.
+                validate_reference_paths(descriptor, out)
 
         _publish_evaluation(out, merged, summary, aggregate_manifest=manifest, results_reference=descriptor,
                             verified_inputs=True, verify_source=verify_sources, staged_results=staged)

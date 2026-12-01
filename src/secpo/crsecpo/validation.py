@@ -20,7 +20,7 @@ from .evaluation import (
 )
 from .inference import (GenerationConfig, HFBackend, ModelSpec, load_pinned_tokenizer,
                         render_messages, validate_local_model_spec)
-from .json_io import atomic_write_json
+from .json_io import atomic_write_json, has_stored_jsonl
 from .prompts import RUBRIC
 
 
@@ -28,12 +28,16 @@ class ValidationPromptCache:
     """A bounded, CPU-only cache tied to one tokenizer and training run."""
 
     def __init__(self, tokenizer, max_prompts=2048):
+        if max_prompts < 0:
+            raise ValueError("max_prompts must be nonnegative")
         self.tokenizer = tokenizer
         self.max_prompts = max_prompts
         self.renders = OrderedDict()
         self.encodings = OrderedDict()
 
     def _cached(self, store, key, build):
+        if self.max_prompts == 0:
+            return build()
         if key not in store:
             store[key] = build()
             if len(store) > self.max_prompts:
@@ -447,8 +451,8 @@ class ProgressRecorder(TrainerCallback):
             backup_arm = Path(backup) / "checkpoints" / self.directory.name
         archive_superseded_steps(self.directory, global_step, backup_arm)
         if self.async_grading and self.config.validation_judge_steps:
-            for path in sorted((self.directory / "validation").glob("step-*/*/validation_answers.json")):
-                destination = path.parent
+            from .grade_queue import validation_snapshot_directories
+            for destination in validation_snapshot_directories(self.directory):
                 self.submit_grading(destination)
 
     def submit_grading(self, destination):
@@ -539,14 +543,14 @@ class ProgressRecorder(TrainerCallback):
         step_dir = self.directory / "validation" / f"step-{step:06}"
         snapshot = policy.fingerprint["validation_adapter_sha256"]
         destination = step_dir / snapshot
-        if self.async_grading and (destination / "validation_answers.json").is_file():
+        if self.async_grading and has_stored_jsonl(destination / "validation_answers.json"):
             self.submit_grading(destination)
             return
         python_state, numpy_state = random.getstate(), np.random.get_state()
         was_training = model.training
-        devices = [model.device] if model.device.type == "cuda" else []
+        devices = [] if model.device.type == "cpu" else [model.device]
         try:
-            with torch.random.fork_rng(devices=devices):
+            with torch.random.fork_rng(devices=devices, device_type=model.device.type):
                 if self.judge is None:
                     self.judge = _validation_judge(config, model, spec)
                 model.eval()

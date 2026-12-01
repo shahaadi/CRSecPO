@@ -220,3 +220,37 @@ def test_mount_without_atomic_publication_leaves_no_partial_output(seed, tmp_pat
     with pytest.raises(OSError, match="Choose a local output"):
         sweep_archive.pack_sweep(seed, 42, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("scope", ["eval/base", "checkpoints/sft/validation/step-2/adapter"])
+@pytest.mark.parametrize("damage", ["dictionary", "encoded"])
+def test_pack_verifies_answer_only_journals_and_their_dictionary(seed, tmp_path, scope, damage):
+    from secpo.crsecpo.eval_archive import write_reference_archive
+
+    directory = seed / "base_42" / scope
+    answer = "A clay vessel sits beside the museum display. " * 5
+    result = _put(directory / "results.jsonl", (json.dumps({"answer": answer}) + "\n").encode())
+    payload = (json.dumps({"response": {"text": answer}}) + "\n").encode()
+    journal = _put(directory / "generation_00.jsonl", payload)
+    archive = journal.with_suffix(".jsonl.refs.gz")
+    assert write_reference_archive(journal, archive, hashlib.sha256(payload).digest())
+    journal.unlink()
+    if damage == "dictionary":
+        result.write_text('{"answer":"new"}\n')
+    else:
+        archive.write_bytes(gzip.compress(gzip.decompress(archive.read_bytes()) + b"Z"))
+    output = tmp_path / "export.tar.xz"
+    with pytest.raises(ValueError):
+        sweep_archive.pack_sweep(seed, 42, output)
+    assert archive.exists() and not output.exists()
+
+
+def test_pack_checks_deferred_inputs_without_any_reference_journal(seed, tmp_path):
+    from secpo.crsecpo.json_io import _canonical_json
+
+    batch = {"inputs_sha256": "00" * 32}
+    batch["payload_sha256"] = hashlib.sha256(_canonical_json(batch).encode()).hexdigest()
+    directory = seed / "v2_42/checkpoints/dpo/validation/step-7/adapter"
+    _put(directory / "validation_answers.json.gz", gzip.compress(json.dumps(batch).encode()))
+    with pytest.raises(ValueError, match="shared validation inputs"):
+        sweep_archive.pack_sweep(seed, 42, tmp_path / "absent-input.tar.xz")

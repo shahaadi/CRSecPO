@@ -61,7 +61,10 @@ def validation_input_file(results, key):
 
 
 def _input_values(results, key):
-    path = validation_input_file(results, key)
+    return _read_input_values(validation_input_file(results, key), key)
+
+
+def _read_input_values(path, key):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing regular shared validation inputs: {path}")
     with gzip.open(path, "rb") as stream:
@@ -235,11 +238,12 @@ def reference_header(stream):
     return pins[:32], pins[32:64], pins[64:] or None
 
 
-def verify_reference_archive(path, *, results=None, write=None, superseded_by=None):
+def verify_reference_archive(path, *, results=None, write=None, superseded_by=None,
+                             result_dictionary=None, load_inputs=_input_values):
     """Verify the reconstruction, or identify a stale dictionary copy of a verified journal."""
     path = Path(path)
     results = Path(results) if results is not None else path.parent / "results.jsonl"
-    result_hash, answers = _result_answers(results)
+    result_hash, answers = result_dictionary if result_dictionary is not None else _result_answers(results)
     with path.open("rb") as source:
         encoded = _HashingReader(source)
         with gzip.GzipFile(fileobj=encoded, mode="rb") as archive:
@@ -253,7 +257,7 @@ def verify_reference_archive(path, *, results=None, write=None, superseded_by=No
                 while archive.read(65536):
                     pass
                 return None
-            targets = _input_values(results, inputs) if inputs is not None else ()
+            targets = load_inputs(results, inputs) if inputs is not None else ()
             digest = hashlib.sha256()
 
             def emit(chunk):

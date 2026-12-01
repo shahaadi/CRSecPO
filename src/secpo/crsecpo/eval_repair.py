@@ -9,9 +9,9 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from .aggregate_results import checkpoint_result_rows
-from .evaluation import _hash, _valid_result_hash, _verify_protocol, read_evaluation_results
-from .json_io import atomic_write_json, logical_jsonl_sha256, sha256
+from .aggregate_results import checkpoint_result_rows, copy_result_bytes, fallback_result_rows
+from .evaluation import _hash, _valid_result_hash, _verify_protocol
+from .json_io import atomic_write_json, logical_jsonl_sha256
 
 
 def _verified_results(directory):
@@ -20,8 +20,7 @@ def _verified_results(directory):
     digest = hashlib.sha256()
     rows = checkpoint_result_rows(path, digest, allow_fallback=True)
     if rows is None:
-        rows, payload = read_evaluation_results(path)
-        digest.update(payload)
+        rows = fallback_result_rows(path, digest)
     ids = set()
     for row in rows:
         job = row["job_id"]
@@ -52,7 +51,7 @@ def _generation_hashes(directory):
 def prepare(out, config, *, fresh_grades=False, retry_unfinished_generations=False):
     stage = out.with_name(out.name + ".repair")
     receipt = stage / "repair_source.json"
-    identity = {"original": sha256(out / "results.jsonl"), "config": config.read_text()}
+    identity = {"original": copy_result_bytes(out / "results.jsonl"), "config": config.read_text()}
     if fresh_grades:
         identity["fresh_grades"] = True
     prior = json.loads(receipt.read_text()) if receipt.is_file() else None

@@ -199,7 +199,7 @@
       "ded4a98dc1dc127a0ca23e3daee95183fe49aae9eee3a4767df88422addc3f2f"
     ],
     "note": "Exact row counts are 2259 / 301 / 452. All 24 upstream evaluation rows remain in test.",
-    "pool_rule": "evaluation-pool (held-out) rows are always assigned to test; train and validation are 100% training-pool so the protocol's eval-provenance-in-training guard passes. The 24 eval rows form part of the 20% test.",
+    "pool_rule": "The 15% test split contains all 24 evaluation-pool rows. Train and validation contain only training-pool rows, as the training protocol requires.",
     "previous_file_sha256": {
       "test": "78496dc0f1fb4523af4d5598a023ef1fb9a7d5cc6cdf7171f9e0a9fb745867af",
       "train": "df3ece8b5caa47fc4f20e7be0386bef73cf18d9047578974326c0df9fb4068e5",

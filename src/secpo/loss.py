@@ -19,6 +19,7 @@ from .constants import IGNORE_INDEX
 # its outputs across chunks until the policy backward pass.
 _LOGP_SEQUENCE_CHUNK = 512
 _NO_GRAD_SOFTMAX_BYTES = 64 * 1024 * 1024
+_TRIM_LOGITS_ELEMENTS = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -99,40 +100,65 @@ def sequence_logps(
     if not logits.is_floating_point():
         raise TypeError("logits must be a floating-point tensor")
 
-    shifted_logits = logits[:, :-1, :]
     shifted_labels = labels[:, 1:].to(device=logits.device)
     response_mask = shifted_labels.ne(ignore_index)
-    response_lengths = response_mask.sum(dim=-1)
-    if torch.any(response_lengths == 0):
-        bad_rows = torch.nonzero(response_lengths == 0, as_tuple=False)
-        bad_rows = bad_rows.flatten().tolist()
-        raise ValueError(f"each sequence must contain a scored token; empty rows: {bad_rows}")
-
+    empty = ~response_mask.any(dim=-1)
     safe_labels = shifted_labels.masked_fill(~response_mask, 0)
-    if (safe_labels.lt(0) | safe_labels.ge(shifted_logits.shape[-1])).any():
+    invalid_tokens = (safe_labels.lt(0) | safe_labels.ge(logits.shape[-1])).any()
+    has_empty, has_invalid = torch.stack((empty.any(), invalid_tokens)).tolist()
+    if has_empty:
+        raise ValueError(f"each sequence must contain a scored token; empty rows: {empty.nonzero().flatten().tolist()}")
+    if has_invalid:
         raise ValueError("labels contain a token id outside the logits vocabulary")
 
-    token_logps = _token_logps(shifted_logits, safe_labels)
-    return token_logps.masked_fill(~response_mask, 0.0).sum(dim=-1)
+    width = shifted_labels.shape[1]
+    start, stop = 0, width
+    if logits.numel() >= _TRIM_LOGITS_ELEMENTS:
+        columns = response_mask.any(dim=0).nonzero(as_tuple=True)[0]
+        if 0 < columns.numel() <= width // 2:
+            first, last = columns[[0, -1]].tolist()
+            if last - first + 1 <= width // 2:
+                # A nonfinite ignored vocabulary row can still make dense
+                # log_softmax backward return NaNs. Keep that diagnostic
+                # behavior without allocating a logits-sized finite mask.
+                if not (torch.is_grad_enabled() and logits.requires_grad):
+                    start, stop = first, last + 1
+                elif logits.device.type in {"cpu", "cuda"}:
+                    extrema = torch.aminmax(logits.detach())
+                    if torch.isfinite(torch.stack(extrema)).all():
+                        start, stop = first, last + 1
+
+    # A contiguous view skips prompt-only and pad-only vocabulary rows
+    # without copying the scored logits or scattering a full gradient per tile.
+    token_logps = _token_logps(logits.narrow(1, start, stop - start), safe_labels[:, start:stop])
+    scores = token_logps.masked_fill(~response_mask[:, start:stop], 0.0)
+    if start or stop != width:
+        # Preserve the original reduction shape and its low-precision rounding.
+        scores = F.pad(scores, (start, width - stop))
+    return scores.sum(dim=-1)
 
 
 def selected_sequence_logps(logits, labels, positions, *, ignore_index=IGNORE_INDEX):
     """Sum causal scores for selected positions in the original sequence layout."""
     shifted = labels[:, 1:].to(logits.device)
-    mask = shifted.ne(ignore_index)
     if (logits.ndim != 3 or logits.shape[0] != shifted.shape[0]
-            or logits.shape[1] != positions.numel() or not mask.any(dim=1).all()):
+            or logits.shape[1] != positions.numel()):
         raise ValueError("selected logits require at least one scored token per row")
     if not logits.is_floating_point():
         raise TypeError("logits must be a floating-point tensor")
     labels = shifted.index_select(1, positions)
     selected_mask = labels.ne(ignore_index)
     safe = labels.masked_fill(~selected_mask, 0)
-    if (safe.lt(0) | safe.ge(logits.shape[-1])).any():
+    empty = ~shifted.ne(ignore_index).any(dim=1).all()
+    invalid = (safe.lt(0) | safe.ge(logits.shape[-1])).any()
+    has_empty, has_invalid = torch.stack((empty, invalid)).tolist()
+    if has_empty:
+        raise ValueError("selected logits require at least one scored token per row")
+    if has_invalid:
         raise ValueError("labels contain a token id outside the logits vocabulary")
     token_scores = _token_logps(logits, safe).masked_fill(~selected_mask, 0.0)
     # Use the original sequence reduction shape, including its unscored zeros.
-    return token_scores.new_zeros(shifted.shape).index_copy(1, positions, token_scores).sum(dim=-1)
+    return token_scores.new_zeros(shifted.shape).index_copy_(1, positions, token_scores).sum(dim=-1)
 
 
 def secpo_loss(

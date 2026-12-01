@@ -817,3 +817,18 @@ def test_unavailable_health_check_stops_batch_and_preserves_original_failure(fak
     with pytest.raises(BatchEngineUnavailable, match="submission failed") as exc:
         backend.generate_many([request()])
     assert isinstance(exc.value.__cause__, ValueError)
+
+
+def test_vllm_resolves_only_the_requested_cached_snapshot(tmp_path, monkeypatch):
+    sha = "a" * 40
+    directory = tmp_path / "snapshots" / sha
+    directory.mkdir(parents=True)
+
+    def partial_snapshot(repo, *, revision, local_files_only, allow_patterns=None):
+        assert (repo, revision, local_files_only) == ("org/weights", sha, True)
+        if allow_patterns != []:
+            raise FileNotFoundError("Original training weights are absent")
+        return str(directory)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=partial_snapshot))
+    assert Path(VLLMBackend._local_snapshot("org/weights", sha)) == directory

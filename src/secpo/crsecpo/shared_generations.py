@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, ExitStack, nullcontext
 from copy import deepcopy
 from functools import cache
+import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 
 from .artifact_versions import logical_artifact_path
 from .inference import JournalStateError, RecordedGenerationError
-from .json_io import iter_jsonl
+from .json_io import _journal_read_lock, _open_jsonl, has_chunked_journal, has_stored_jsonl, iter_jsonl, jsonl_objects
 from .prompts import digest
 
 
@@ -156,7 +158,7 @@ def _merge_metadata_defaults(metadata, ref, path, manifests):
     defaults, defaults_hash = manifests[path]
     if defaults_hash != ref["sha256"] or defaults.keys() & metadata.keys():
         raise ValueError(f"shared collection metadata changed: {path}")
-    metadata.update(defaults)
+    metadata.update(deepcopy(defaults))
 
 
 def frozen_pair_model(path):
@@ -170,10 +172,87 @@ def frozen_pair_model(path):
     return metadata["model"]
 
 
+class _SharedRecords:
+    """Keep byte offsets for large reference inputs and decode pinned rows on demand."""
+    def __init__(self, stack):
+        self.stack = stack
+        self.pinned = 0
+        self.resident_bytes = 0
+        self.spill = None
+
+    def records(self, path):
+        with _journal_read_lock(path):
+            native = (path.name != "results.jsonl" and path.suffix == ".jsonl"
+                      and path.is_file() and not has_chunked_journal(path))
+            size = path.stat().st_size if native else 0
+            if (native and self.resident_bytes + size <= 1024 * 1024) or not has_stored_jsonl(path):
+                self.resident_bytes += size
+                for row in iter_jsonl(path):
+                    yield row, None
+                return
+            if native and self.pinned < 8:
+                # Keep the inode, even if a writer replaces its public pathname.
+                handle = self.stack.enter_context(path.open("rb"))
+                self.pinned += 1
+                reader = nullcontext(handle)
+            else:
+                # Replay archives in a single forward pass. Only referenced rows
+                # need temporary disk; one spill also bounds open descriptors.
+                handle = None
+                reader = _open_jsonl(path)
+            with reader as source:
+                raw, offset = b"", 0
+                def lines():
+                    nonlocal raw, offset
+                    for raw in source:
+                        yield raw
+                        offset += len(raw)
+                def keep():
+                    if handle is not None:
+                        return handle, offset, len(raw), hashlib.sha256(raw).digest()
+                    if self.spill is None:
+                        self.spill = self.stack.enter_context(tempfile.TemporaryFile("w+b"))
+                    start = self.spill.tell()
+                    self.spill.write(raw)
+                    return self.spill, start, len(raw), None
+                for row in jsonl_objects(lines(), path):
+                    yield row, keep
+
+    @staticmethod
+    def load(value):
+        if isinstance(value, dict):
+            return value
+        handle, offset, size, checksum = value
+        handle.seek(offset)
+        data = handle.read(size)
+        if checksum is not None and hashlib.sha256(data).digest() != checksum:
+            raise ValueError("shared reference input changed during expansion")
+        return json.loads(data.decode("utf-8"))
+
+    def index(self, path, keys, *, candidates=False):
+        result = {}
+        seen = set() if candidates else None
+        try:
+            with closing(self.records(path)) as rows:
+                for row, keep in rows:
+                    key = row["candidate"]["id"] if candidates else row["request_id"]
+                    if candidates:
+                        if key in seen:
+                            raise ValueError("duplicate candidate in shared pair inputs")
+                        seen.add(key)
+                    if key in keys:
+                        saved = row if keep is None else keep()
+                        if candidates:
+                            result[key] = saved
+                        else:
+                            result.setdefault(key, []).append(saved)
+        except (OSError, EOFError) as error:
+            raise ValueError(f"could not read input JSONL {path}: {error}") from error
+        return result
+
+
 def iter_expanded_generations(rows, export_path):
     """Verify referenced inputs once and expand each row when the consumer needs it."""
-    from .pairs import _completion, _sample
-
     manifests = {}
     parent = logical_artifact_path(export_path).parent
 
@@ -194,15 +273,16 @@ def iter_expanded_generations(rows, export_path):
         for kind in ("ordinary", "combined"):
             if (ref := _reference(row, kind)) is not None:
                 needed[source(ref["journal"])][ref["request_id"]] += 1
-    journals = {}
-    for path, keys in needed.items():
-        entries = defaultdict(list)
-        for entry in iter_jsonl(path):
-            key = entry["request_id"]
-            if key in keys:
-                entries[key].append(entry)
-        journals[path] = entries
-    candidates = {path: candidate_index(iter_jsonl(path), needed=keys) for path, keys in needed_candidates.items()}
+    with ExitStack() as stack:
+        records = _SharedRecords(stack)
+        journals = {path: records.index(path, keys) for path, keys in needed.items()}
+        candidates = {path: records.index(path, keys, candidates=True) for path, keys in needed_candidates.items()}
+        yield from _expand_rows(rows, source, manifests, journals, candidates, needed, needed_candidates)
+
+
+def _expand_rows(rows, source, manifests, journals, candidates, needed, needed_candidates):
+    from .pairs import _completion, _sample
+
     for row in rows:
         refs = {kind: ref for kind in ("ordinary", "combined")
                 if (ref := _reference(row, kind)) is not None}
@@ -212,7 +292,8 @@ def iter_expanded_generations(rows, export_path):
         row = deepcopy(row)
         if (ref := row.pop("candidate_ref", None)) is not None:
             path = source(ref["path"])
-            item = candidates[path].get(row["id"])
+            value = candidates[path].get(row["id"])
+            item = _SharedRecords.load(value) if value is not None else None
             if item is None or digest(item) != ref["sha256"]:
                 raise ValueError(f"shared candidate record missing or changed: {row['id']}")
             needed_candidates[path][row["id"]] -= 1
@@ -220,7 +301,7 @@ def iter_expanded_generations(rows, export_path):
                 del candidates[path][row["id"]]
             if (item["candidate"].keys() - {"id"}) & row.keys() or {"prompt", "rubric_prompt"} & row.keys():
                 raise ValueError("shared candidate fields must not also appear inline")
-            row.update(item["candidate"])
+            row.update(deepcopy(item["candidate"]) if needed_candidates[path][row["id"]] else item["candidate"])
             if "pair_metadata" in row:
                 row["prompt"] = item["policy_prompt"]
                 row["rubric_prompt"] = item["rubric_prompt"]
@@ -238,7 +319,8 @@ def iter_expanded_generations(rows, export_path):
             needed[path][key] -= 1
             if not needed[path][key]:
                 del journals[path][key]
-            for entry in reversed(history):
+            for saved in reversed(history):
+                entry = _SharedRecords.load(saved)
                 request = entry.get("request")
                 if not isinstance(request, dict) or request.get("kind") != kind:
                     raise ValueError(f"missing or invalid shared {kind} request {key}")
@@ -250,7 +332,7 @@ def iter_expanded_generations(rows, export_path):
                     break
             else:
                 raise ValueError(f"shared {kind} record changed: {key}")
-            metadata["generations"][kind] = result
+            metadata["generations"][kind] = deepcopy(result) if needed[path][key] else result
             request = result["request"]
             if kind == "ordinary":
                 target = request["messages"][-1]["content"]

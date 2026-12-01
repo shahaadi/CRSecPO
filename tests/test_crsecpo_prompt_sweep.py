@@ -779,3 +779,28 @@ def test_hosted_eval_budgets_survive_interrupted_applied_config_and_warm_write(t
     assert generate() == warm
     repaired = generate("repair")
     assert (repaired["generation"]["max_new_tokens"], repaired["judge_max_completion_tokens"]) == (256, 400)
+
+
+def test_new_variant_must_match_the_seed_splits_before_generation(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    script = repo / "scripts/experiment/config.sh"
+    splits = tmp_path / "split"
+    splits.mkdir()
+    for split in ("train", "validation", "test"):
+        (splits / f"{split}.jsonl").write_text('{"fixture":1}\n')
+    base = tmp_path / "base_12"
+    marker = base / "split_identity.json"
+    env = {**os.environ, "REPO_ROOT": str(repo), "SPLIT_DIR": str(splits), "DRIVE_BACKUP": "",
+           "CRSECPO_BASE_SPLIT_IDENTITY": str(marker),
+           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+
+    def configure(path):
+        return subprocess.run(["bash", "-c", 'source "$1"', "--", script],
+                              env={**env, "WORK": str(path)}, capture_output=True, text=True)
+
+    assert configure(base).returncode == configure(tmp_path / "v0_12").returncode == 0
+    (splits / "train.jsonl").write_text('{"fixture":2}\n')
+    next_variant = tmp_path / "v1_12"
+    failed = configure(next_variant)
+    assert failed.returncode != 0 and "saved baseline" in failed.stderr
+    assert not next_variant.exists()

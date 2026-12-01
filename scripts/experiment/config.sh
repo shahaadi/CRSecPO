@@ -205,6 +205,7 @@ echo "[config] gpu=${GPU_MEM_MB}MB tier=${GPU_TIER}; vllm_mem=${PAIRS_GPU_MEM} v
 # Protect old merged-pair runs from being mistaken for this split protocol.
 python - "${WORK}" "${TRAIN_CANDIDATES}" "${VAL_CANDIDATES}" "${TEST_CANDIDATES}" <<'PYTHON'
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -215,6 +216,10 @@ marker = work / "split_identity.json"
 identity = {"schema_version": "crsecpo-separate-validation-v1", "sha256": {
     split: sha256(path) for split, path in zip(("train", "validation", "test"), sys.argv[2:])
 }}
+base = os.environ.get("CRSECPO_BASE_SPLIT_IDENTITY")
+if base and Path(base).resolve() != marker.resolve():
+    if not Path(base).is_file() or json.loads(Path(base).read_bytes()) != identity:
+        raise SystemExit("Candidate splits differ from the seed's saved baseline. Restore the original splits or start a new seed.")
 if marker.exists():
     if json.loads(marker.read_text()) != identity:
         raise SystemExit("WORK contains a different split protocol. Choose a new WORK directory.")

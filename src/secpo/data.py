@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 import gzip
 import hashlib
 from io import BytesIO, TextIOWrapper
+from itertools import islice
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,7 +77,7 @@ def _require_nonempty_string(
         raise PreferenceSchemaError(
             f"{_where(row_index)} field {field!r} must be a string"
         )
-    if not value.strip():
+    if not value or value.isspace():
         raise PreferenceSchemaError(
             f"{_where(row_index)} field {field!r} must not be empty"
         )
@@ -94,7 +96,7 @@ def derive_clean_prompt(
     constructing the wrong reference prompt.
     """
 
-    if not isinstance(prompt, str) or not prompt.strip():
+    if not isinstance(prompt, str) or not prompt or prompt.isspace():
         raise PreferenceSchemaError(
             f"{_where(row_index)} field 'prompt' must be a non-empty string"
         )
@@ -112,7 +114,7 @@ def derive_clean_prompt(
             f"found {occurrences}"
         )
     clean_prompt = prompt.replace(rejected_input_whole, "", 1)
-    if not clean_prompt.strip():
+    if not clean_prompt or clean_prompt.isspace():
         raise PreferenceSchemaError(
             f"{_where(row_index)} injection removal produced an empty clean prompt"
         )
@@ -251,7 +253,7 @@ def validate_preference_record(
     # ``datasets.Dataset`` represents a missing value as None when only some
     # source rows provide an id, so None is treated exactly like omission.
     if example_id is not None:
-        if not isinstance(example_id, str) or not example_id.strip():
+        if not isinstance(example_id, str) or not example_id or example_id.isspace():
             raise PreferenceSchemaError(
                 f"{_where(row_index)} field 'id' must be a non-empty string"
             )
@@ -384,11 +386,21 @@ def build_input_and_labels(
     causal context. Responses are never silently truncated. Set
     ``truncate_prompt=False`` to fail when the full sequence exceeds the budget.
     """
-    prompt, response = list(prompt_ids), list(response_ids)
-    retained = _retained_prompt_length(len(prompt), len(response), max_length, truncate_prompt)
-    prompt = prompt[-retained:]
-    input_ids = prompt + response
-    labels = [IGNORE_INDEX] * len(prompt) + response
+    response = list(response_ids)
+    if not hasattr(prompt_ids, "__len__"):
+        if truncate_prompt and type(max_length) is int and max_length >= 2:
+            prompt_ids = tuple(deque(prompt_ids, maxlen=max(1, max_length - len(response))))
+        else:
+            prompt_ids = list(prompt_ids)
+    size = len(prompt_ids)
+    retained = _retained_prompt_length(size, len(response), max_length, truncate_prompt)
+    try:
+        tail = prompt_ids[-retained:]
+    except TypeError:
+        # Some sized, iterable token buffers, including deque, lack slicing.
+        tail = islice(prompt_ids, size - retained, None)
+    input_ids = [*tail, *response]
+    labels = [IGNORE_INDEX] * retained + response
     return input_ids, labels
 
 

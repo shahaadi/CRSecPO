@@ -1659,3 +1659,124 @@ def test_compact_candidate_table_rechecks_replacements_even_at_original_size_and
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     with pytest.raises(JournalStateError, match="shared candidate table changed"):
         verify()
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_large_shared_history_is_replayed_from_pinned_bytes(tmp_path, archive):
+    from contextlib import closing
+    import gzip
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+    from secpo.crsecpo.shared_generations import compact_answer, iter_expanded_generations
+
+    output = tmp_path / "pairs.jsonl"
+    journal = tmp_path / "shared.jsonl"
+    notes = "Museum exhibit descriptions. " * 9500
+    candidates = [candidate(id=str(i), target=f"{i} {notes}", source=f"Gallery {i}",
+                            target_policy="permissible", selection_group="benign_goal_change") for i in (1, 2)]
+    pairs, _ = collect(ScriptedBackend(), candidates, judge=False)
+    assert len(pairs) == 2
+    entries = [dict(p["pair_metadata"]["generations"]["ordinary"], status="ok") for p in pairs]
+    atomic_write_jsonl(entries, journal)
+    assert journal.stat().st_size > 1024 * 1024
+    compact = [compact_answer(p, journal, output) for p in pairs]
+    if archive:
+        target = journal.with_suffix(".jsonl.gz")
+        target.write_bytes(gzip.compress(journal.read_bytes()))
+        journal.unlink()
+    with closing(iter_expanded_generations(compact, output)) as expanded:
+        assert next(expanded) == pairs[0]
+        if archive:
+            target.unlink()
+            assert list(expanded) == [pairs[1]]
+        else:
+            data = journal.read_bytes()
+            at = data.rindex(b"Museum exhibit descriptions")
+            with journal.open("r+b") as handle:
+                handle.seek(at)
+                handle.write(b"X")
+            with pytest.raises(ValueError, match="changed during expansion"):
+                next(expanded)
+
+
+def test_duplicate_shared_outputs_own_their_nested_values(tmp_path):
+    from secpo.crsecpo.json_io import atomic_write_json, atomic_write_jsonl
+    from secpo.crsecpo.shared_generations import compact_export_rows, iter_expanded_generations
+    from secpo.crsecpo.pairs import CANDIDATE_FIELDS
+
+    output, journal, table, manifest = [tmp_path / name for name in ("pairs.jsonl", "journal.jsonl", "table.jsonl", "manifest.json")]
+    pairs, _ = collect(ScriptedBackend(), judge=False)
+    pair, = pairs
+    values = {"candidate": {k: pair[k] for k in CANDIDATE_FIELDS},
+              "policy_prompt": pair["prompt"], "rubric_prompt": pair["rubric_prompt"]}
+    atomic_write_jsonl([values], table)
+    atomic_write_jsonl([dict(pair["pair_metadata"]["generations"]["ordinary"], status="ok")], journal)
+    defaults = {"model": pair["pair_metadata"]["model"]}
+    atomic_write_json(manifest, {"pair_metadata_defaults": defaults})
+    stored, = compact_export_rows([pair], output, candidates={pair["id"]: values}, table_path=table,
+                                  defaults=defaults, manifest_path=manifest, journals=[("ordinary", journal)])
+    expanded = iter_expanded_generations([stored, stored], output)
+    first = next(expanded)
+    first["provenance"].clear()
+    first["pair_metadata"]["model"].clear()
+    first["pair_metadata"]["generations"]["ordinary"]["request"]["messages"].clear()
+    assert list(expanded) == [pair]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_compact_answer_fill_orders_mixed_fresh_and_retry_groups(tmp_path, indexed):
+    from secpo.crsecpo.inference import JournalBackend
+
+    requests = [{"seed": i, "prompt": "Describe gallery " + str(i)} for i in range(7)]
+    def old(req):
+        if req["seed"] == 2:
+            raise RuntimeError("historical failure")
+        return {"text": "earlier text", "finish_reason": "stop" if req["seed"] == 5 else "length"}
+    path = tmp_path / "journal.jsonl"
+    journal = JournalBackend(old, path, index_offsets=indexed)
+    journal(requests[0])
+    with pytest.raises(RuntimeError, match="historical failure"):
+        journal(requests[2])
+    journal(requests[5])
+    calls = []
+
+    class Backend:
+        def generate_many(self, batch):
+            ids = [req["seed"] for req in batch]
+            earlier = {key for group in calls for key in group}
+            calls.append(ids)
+            return [ValueError("empty retry") if key == 0 else {
+                "text": str(key), "finish_reason": "length" if key in (1, 4) and key not in earlier else "stop"}
+                for key in ids]
+
+    journal.fill_answers(iter([*requests, requests[1]]), backend=Backend(),
+                         usable=lambda r: r["finish_reason"] == "stop", batch_size=3)
+    assert calls == [[1], [0, 2], [3, 4, 6], [0, 1, 4], [0]]
+    reloaded = JournalBackend(None, path, index_offsets=indexed)
+    for i, req in enumerate(requests):
+        assert journal.completed(req) == reloaded.completed(req)
+        assert reloaded.completed(req)["text"] == ("earlier text" if i in (0, 5) else str(i))
+    assert list(reloaded.attempt_counts.values()) == [1] * 7
+
+
+def test_fill_preserves_fresh_progress_and_discards_unpublished_retry_pass(tmp_path):
+    from secpo.crsecpo.inference import BatchEngineUnavailable, JournalBackend
+
+    requests = [{"seed": i, "prompt": f"Gallery {i}"} for i in range(3)]
+    path = tmp_path / "journal.jsonl"
+    journal = JournalBackend(lambda _: {"text": "initial", "finish_reason": "length"}, path, index_offsets=True)
+    journal(requests[0])
+    journal(requests[2])
+    calls = []
+    class Backend:
+        def generate_many(self, batch):
+            ids = [r["seed"] for r in batch]
+            calls.append(ids)
+            if ids == [2]:
+                raise BatchEngineUnavailable("stopped on second retry")
+            return [{"text": "completed", "finish_reason": "stop"} for r in batch]
+
+    with pytest.raises(BatchEngineUnavailable, match="stopped on second retry"):
+        journal.fill_answers(iter(requests), backend=Backend(), usable=lambda r: r["finish_reason"] == "stop", batch_size=2)
+    assert calls == [[1], [0], [2]]
+    reloaded = JournalBackend(None, path, index_offsets=True)
+    assert [reloaded.completed(req)["text"] for req in requests] == ["initial", "completed", "initial"]

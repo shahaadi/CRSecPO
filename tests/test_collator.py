@@ -123,3 +123,16 @@ def test_policy_and_reference_batches_use_attacked_and_clean_prompts() -> None:
     # The attacked prompt in this fixture is longer than the clean prompt. If
     # the reference accidentally used the attacked prompt, these would match.
     assert policy_prompt_length > reference_prompt_length
+
+
+def test_truncation_uses_only_the_retained_prompt_suffix():
+    from collections import deque
+    from secpo.data import build_input_and_labels
+
+    class PrefixMustStayUnread(list):
+        def __iter__(self):
+            raise AssertionError("an indexable prompt should only be read at its retained suffix")
+
+    expected = ([97, 98, 99, 1, 2], [-100, -100, -100, 1, 2])
+    for prompt in (PrefixMustStayUnread(range(100)), range(100), deque(range(100)), iter(range(100))):
+        assert build_input_and_labels(prompt, [1, 2], max_length=5) == expected

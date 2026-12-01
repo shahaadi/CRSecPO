@@ -31,17 +31,19 @@ def restored(remote):
     return output.getvalue()
 
 
-def test_large_inventory_hashes_same_bytes_in_order_and_retains_first_offsets(monkeypatch):
+def test_large_inventory_hashes_same_bytes_in_order_and_uploads_each_unique_block_once(monkeypatch):
     size = 1024 * 1024
     a, b = b"A" * size, b"B" * size
     data = (a + b) * 4 + b"partial"
     monkeypatch.setattr(chunks.os, "process_cpu_count", lambda: 2, raising=False)
-    whole, ids, locations = chunks._inventory("fixture", io.BytesIO(data), len(data), size)
+    writes = []
+    whole, ids, retained = chunks._inventory("fixture", io.BytesIO(data), len(data), size,
+                                            lambda key, block: writes.append((key, block)))
     tail = hashlib.sha256(b"partial").hexdigest()
     first, second = hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest()
     assert whole.digest() == hashlib.sha256(data).digest()
     assert ids == [first, second] * 4 + [tail]
-    assert locations == {first: (0, size), second: (size, size), tail: (8 * size, 7)}
+    assert retained == {first, second, tail} and writes == [(first, a), (second, b), (tail, b"partial")]
 
 
 @pytest.mark.skipif(not shutil.which("rsync"), reason="Drive mirroring requires rsync")
@@ -296,3 +298,67 @@ def test_mirror_ignores_unpublished_adapter_and_only_sweep_locks(tmp_path):
         with pytest.raises(ValueError, match="separate directories"):
             mirror.mirror("backup", a, b)
     assert not (source / "unexpected").exists()
+
+
+def test_flat_teacher_restore_reads_remote_once_and_verifies_local_output(pair_journal, monkeypatch):
+    from secpo.crsecpo import journal_restore as restore
+
+    target, source = pair_journal
+    payload = b"offline teacher record\n" * 12000
+    source.write_bytes(payload)
+    sha = restore.sha256
+    def check(path):
+        assert path != source
+        return sha(path)
+    monkeypatch.setattr(restore, "sha256", check)
+    restore.restore_shared_teachers(source.parent, target.parent)
+    assert target.read_bytes() == payload
+    target.unlink()
+    monkeypatch.setattr(restore, "sha256", lambda _: "different")
+    with pytest.raises(ValueError, match="verify restored shared teacher"):
+        restore.restore_shared_teachers(source.parent, target.parent)
+    assert not target.exists()
+
+
+def test_partial_chunk_restore_skips_hash_of_wrong_sized_target(pair_journal, monkeypatch):
+    from secpo.crsecpo import journal_restore as restore
+
+    target, journal = pair_journal
+    target.write_bytes(b"complete revision" * 200)
+    expected = target.read_bytes()
+    chunks.publish_journal(target, journal)
+    target.write_bytes(expected[:-1])
+    sha = restore.sha256
+    def check(path):
+        assert path != target
+        return sha(path)
+    monkeypatch.setattr(restore, "sha256", check)
+    restore.restore_journals(journal.parents[1], target.parents[1], retry=True)
+    assert target.read_bytes() == expected
+
+
+@pytest.mark.parametrize("leftover_intact", [False, True])
+def test_retry_reuses_only_verified_chunks_from_an_interrupted_upload(pair_journal, monkeypatch, leftover_intact):
+    source, remote = pair_journal
+    a, b = b"a" * 128, b"b" * 128
+    source.write_bytes(a + b)
+    publish = chunks._write_chunk
+    def interrupt(path, data):
+        publish(path, data)
+        raise OSError("interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(chunks, "_write_chunk", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            chunks.publish_journal(source, remote)
+    assert not chunks.has_chunk_backup(remote)
+    leftover, = chunks.manifest_path(remote).parent.glob("*.chunk")
+    if not leftover_intact:
+        leftover.write_bytes(b"!" * 128)
+    uploaded = []
+    def record(path, data):
+        uploaded.append(data)
+        publish(path, data)
+    monkeypatch.setattr(chunks, "_write_chunk", record)
+    chunks.publish_journal(source, remote, verify_existing=False)
+    assert uploaded == ([b] if leftover_intact else [a, b])
+    assert restored(remote) == a + b

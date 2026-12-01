@@ -34,7 +34,7 @@ _BATCH_KEYS = frozenset(f"{name}_{field}" for name in _FORWARD_NAMES
 _RECOMPUTE_HEAD_ELEMENTS = 64 * 1024 * 1024
 
 
-def _checkpoint_large_head(model, base, input_ids, attention_mask, labels, positions):
+def _checkpoint_large_head(model, base, input_ids, attention_mask, labels, positions, *, supervised_loss=None):
     from peft import PeftModelForCausalLM
     from transformers import LlamaForCausalLM, LlamaModel
     from torch.utils.checkpoint import checkpoint
@@ -69,8 +69,9 @@ def _checkpoint_large_head(model, base, input_ids, attention_mask, labels, posit
     with base.model.register_forward_hook(capture):
         # Preserve the normal decoder, PEFT context, and output dtype chosen
         # by the model wrapper, while skipping its now-deferred projection.
-        outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False,
-                        logits_to_keep=positions[:0])
+        kwargs = {"use_cache": False} if supervised_loss is None else {}
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask,
+                        logits_to_keep=positions[:0], **kwargs)
     output_dtype = outputs.logits.dtype
     features = hidden[:, positions, :]
 
@@ -79,6 +80,8 @@ def _checkpoint_large_head(model, base, input_ids, attention_mask, labels, posit
         # regular selective forward. Only this deterministic head is replayed.
         with torch.autocast(device, enabled=amp_enabled, dtype=amp_dtype):
             logits = head(features)
+            if supervised_loss is not None:
+                return supervised_loss(logits)
         return selected_sequence_logps(logits.to(output_dtype), labels, positions)
 
     return checkpoint(score, features, use_reentrant=False, preserve_rng_state=False)
@@ -108,8 +111,25 @@ class SelectiveSFTTrainer(Trainer):
             labels = inputs["labels"]
             positions = _response_positions(labels)
             if positions.numel():
-                inputs = {**inputs, "logits_to_keep": positions,
-                          "shift_labels": labels[:, 1:].index_select(1, positions).contiguous()}
+                shifted = labels[:, 1:].index_select(1, positions).contiguous()
+                vocab = getattr(getattr(raw, "config", None), "vocab_size", 0)
+                if (not return_outputs and model.training and torch.is_grad_enabled()
+                        and inputs.keys() == {"input_ids", "attention_mask", "labels"}
+                        and labels.shape[0] * positions.numel() * vocab >= _RECOMPUTE_HEAD_ELEMENTS
+                        and self.accelerator.num_processes == 1 and self.args.n_gpu <= 1):
+                    from transformers.loss.loss_utils import ForCausalLMLoss
+                    if loss_function is ForCausalLMLoss:
+                        count = num_items_in_batch if self.model_accepts_loss_kwargs else None
+
+                        def supervised_loss(logits):
+                            return loss_function(logits=logits, labels=labels, vocab_size=vocab,
+                                                 shift_labels=shifted, num_items_in_batch=count)
+
+                        loss = _checkpoint_large_head(model, raw, inputs["input_ids"], inputs["attention_mask"],
+                                                      labels, positions, supervised_loss=supervised_loss)
+                        if loss is not None:
+                            return loss
+                inputs = {**inputs, "logits_to_keep": positions, "shift_labels": shifted}
         # In particular, leave model_accepts_loss_kwargs and num_items_in_batch
         # handling to Trainer rather than implementing our own denominator.
         return super().compute_loss(model, inputs, return_outputs=return_outputs,
@@ -272,8 +292,9 @@ class SecPOTrainer(Trainer):
         fields = {}
         for field, fill in (("input_ids", 0), ("attention_mask", 0), ("labels", -100)):
             tensors = [inputs[f"{name}_{field}"] for name in halves]
-            fields[field] = torch.cat([pad(tensor, (0, width - tensor.shape[1]), value=fill)
-                                      for tensor in tensors], dim=0)
+            fields[field] = torch.cat([tensor if tensor.shape[1] == width else
+                                       pad(tensor, (0, width - tensor.shape[1]), value=fill)
+                                       for tensor in tensors], dim=0)
         chosen_count = inputs["policy_chosen_input_ids"].shape[0]
         totals = model_sequence_logps(model, **fields, selective_logits=getattr(self, "selective_logits", False))
         return totals[:chosen_count], totals[chosen_count:]
@@ -399,6 +420,18 @@ class SecPOTrainer(Trainer):
         # kernels and numerical reduction, not just the unpadded token lengths.
         if not self.cache_reference_eval or model.training:
             return None
+        # Loading a different base state or casting it in place keeps the
+        # Python model identity. Reuse reference scores only for the same
+        # frozen weights and buffers. Adapter-only updates remain cacheable.
+        frozen = [tensor for tensor in model.parameters() if not tensor.requires_grad]
+        frozen.extend(model.buffers())
+        if any(t.is_inference() or t.is_meta or t.is_nested or t.layout != torch.strided for t in frozen):
+            return None  # Reuse requires versioned, materialized storage.
+        state = (id(model), getattr(self, "selective_logits", False), torch.get_float32_matmul_precision(),
+                 tuple((id(t), t._version, t.dtype, t.device, t.data_ptr()) for t in frozen))
+        if getattr(self, "_cached_reference_state", None) != state:
+            self._eval_reference_scores.clear()
+            self._cached_reference_state = state
         self._validate_inputs(inputs)
         fingerprint = hashlib.sha256()
         for kind in ("reference_chosen", "reference_rejected"):
@@ -406,8 +439,9 @@ class SecPOTrainer(Trainer):
                 tensor = inputs[f"{kind}_{field}"].detach().cpu().contiguous()
                 fingerprint.update(f"{tensor.dtype}:{tuple(tensor.shape)}:".encode())
                 fingerprint.update(tensor.numpy())
-        device = next(model.parameters()).device
-        return (id(model), device, torch.is_autocast_enabled(device.type),
+        parameter = next(model.parameters())
+        device = parameter.device
+        return (id(model), device, parameter.dtype, torch.is_autocast_enabled(device.type),
                 torch.get_autocast_dtype(device.type), fingerprint.digest())
 
     def evaluation_loop(self, *args, **kwargs):

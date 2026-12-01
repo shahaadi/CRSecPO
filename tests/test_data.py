@@ -193,3 +193,15 @@ def test_stream_reader_keeps_the_checked_descriptor_open(tmp_path):
         assert list(iter_json_records(tmp_path/name, handle=handle)) == rows
         handle.seek(0)
         assert list(iter_json_records(tmp_path/name, handle=handle)) == rows
+
+
+def test_jsonl_switches_from_initial_probe_without_losing_a_partial_line(monkeypatch):
+    from io import StringIO
+    from secpo import json_records
+
+    monkeypatch.setattr(json_records, "_CHUNK_SIZE", 9)
+    values = [{"x": "one"}, {"x": "long line\u2028inside"}, 1, None]
+    text = "\n \n".join(json.dumps(value, ensure_ascii=False) for value in values)
+    assert list(json_records.iter_text_records(StringIO(text))) == values
+    with pytest.raises(ValueError, match="invalid JSON on line 5"):
+        list(json_records.iter_text_records(StringIO('{"a":1}\n \n{"b":2}\n\n{\n"c":3}')))

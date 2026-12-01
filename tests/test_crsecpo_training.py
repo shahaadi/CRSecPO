@@ -284,7 +284,9 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     with monkeypatch.context() as recovery:
         recovery.setattr("secpo.crsecpo.training._build_prepared_trainer",
                          lambda *_a, **_k: pytest.fail("finished checkpoint reloaded a base model"))
-        main([*train, "--output-dir", str(terminal), "--resume-from-checkpoint", str(adapter / "checkpoint-3")])
+        import os
+        checkpoint = Path("~") / os.path.relpath(adapter / "checkpoint-3", Path.home())
+        main([*train, "--output-dir", str(terminal), "--resume-from-checkpoint", str(checkpoint)])
     for restored in (interior, terminal):
         state = json.loads((restored / "trainer_state.json").read_text())
         assert state["global_step"] == state["max_steps"] == 3
@@ -660,6 +662,59 @@ def test_resume_skips_only_confirmed_loss_and_recovers_judging(tmp_path, monkeyp
     assert callbacks == ([{"model": "restored model"}] if skip else [])
 
 
+def test_zero_capacity_validation_cache_releases_every_prompt():
+    from secpo.crsecpo.validation import ValidationPromptCache
+
+    class StubTokenizer(Tokenizer):
+        def __call__(self, text, **kwargs):
+            return {"input_ids": torch.tensor([[len(text)]])}
+
+    tokenizer = StubTokenizer()
+    cache = ValidationPromptCache(tokenizer, max_prompts=0)
+    prompt = cache.render([{"role": "user", "content": "Museum hours"}])
+    encoded = cache.encode(prompt)
+    assert encoded["input_ids"].item() == len(prompt)
+    assert not cache.encodings and not cache.renders
+    with pytest.raises(ValueError, match="max_prompts"):
+        ValidationPromptCache(tokenizer, max_prompts=-1)
+
+
+def test_validation_failure_restores_the_training_device_rng(tmp_path, monkeypatch):
+    import random
+    import numpy as np
+    from secpo.crsecpo import validation
+
+    # Simulate the accelerator RNG on CPU-only hosts. The actual torch fork
+    # must save the training device as well as the default CPU generator.
+    device_state = {"state": torch.tensor([7], dtype=torch.uint8)}
+    monkeypatch.setattr(torch.mps, "get_rng_state", lambda device: device_state["state"].clone())
+    monkeypatch.setattr(torch.mps, "set_rng_state", lambda state, device: device_state.update(state=state))
+    model = torch.nn.Linear(1, 1)
+    model.device = torch.device("mps")
+    config = SimpleNamespace(output_dir=tmp_path, model_name_or_path="model", model_revision="a" * 40,
+                             validation_judge_config={}, validation_judge_steps=1, validation_judge_batch_size=1)
+    recorder = validation.ProgressRecorder(config, [object()])
+    policy = SimpleNamespace(fingerprint={"validation_adapter_sha256": "adapter"}, length_bucketing=False)
+    monkeypatch.setattr(validation, "ValidationPolicy", lambda *args, **kwargs: policy)
+    monkeypatch.setattr(validation, "_validation_judge", lambda *args: object())
+
+    def fail(*args, **kwargs):
+        device_state["state"].zero_()
+        torch.rand(1)
+        np.random.random()
+        random.random()
+        raise ValueError("interrupted validation")
+
+    monkeypatch.setattr(validation, "run_evaluation", fail)
+    cpu, numpy, python = torch.get_rng_state(), np.random.get_state(), random.getstate()
+    with pytest.raises(ValueError, match="interrupted validation"):
+        recorder.on_evaluate(None, SimpleNamespace(global_step=1, max_steps=1), None,
+                             model=model, processing_class=object())
+    assert device_state["state"].item() == 7 and model.training
+    assert torch.equal(torch.get_rng_state(), cpu) and python == random.getstate()
+    np.testing.assert_equal(numpy, np.random.get_state())
+
+
 def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp_path, monkeypatch):
     from threading import Event
 
@@ -712,6 +767,31 @@ def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp
     archive_journals(root)
     assert not (archived / "validation_answers.json").exists()
     assert load_validation_snapshot(archived)["completions"] == original
+
+    # A lost per-step metric must be recoverable even if the retained snapshot
+    # and both journals have already been archived. Queue and Trainer use the
+    # same logical snapshot identity and never ask the policy to regenerate.
+    from secpo.crsecpo.grade_queue import submit_validation_arm
+    metrics = archived.parent / "metrics.json"
+    metrics.unlink()
+    restored_arm = root / "checkpoints"
+    queue = tmp_path / "recovery-queue"
+    submit_validation_arm(queue, restored_arm, config.validation_judge_config)
+    job, = queue.glob("*.job")
+    assert json.loads(job.read_bytes())["destination"] == str(archived.resolve())
+    config.output_dir = restored_arm
+    config.model_name_or_path, config.model_revision = "model", "a" * 40
+    resume = validation.ProgressRecorder(config, [candidate(split="validation")])
+    try:
+        resume.recover_progress(2)
+    finally:
+        resume.close()
+    assert json.loads(metrics.read_bytes())["adapter_sha256"] == archived.name
+    assert len(policy.calls) == len(judge.calls) == 1
+    monkeypatch.setattr(validation, "ValidationPolicy", lambda *args, **kwargs:
+                        SimpleNamespace(fingerprint={"validation_adapter_sha256": archived.name}))
+    monkeypatch.setattr(validation, "run_evaluation", lambda *args, **kwargs: pytest.fail("regenerated answers"))
+    resume.on_evaluate(None, SimpleNamespace(global_step=2, max_steps=2), None, processing_class=object())
     from secpo.crsecpo.json_io import read_jsonl_bytes
     generation, = archived.glob("generation_*.jsonl*gz")
     name = generation.name.removesuffix(".refs.gz").removesuffix(".gz")
@@ -1252,8 +1332,18 @@ def test_batched_prepare_checks_each_completed_arm_with_one_tokenizer(tmp_path, 
         (arm / "trainer_state.json").write_text(json.dumps({"epoch": 1, "global_step": 1, "max_steps": 1}))
     expected = [path.read_bytes() for path in paths]
     loaded.clear()
+    from secpo.crsecpo import training
+    validations = []
+    validate = training._validate_training_row
+
+    def count_validations(record, *args, **kwargs):
+        validations.append(record["id"])
+        return validate(record, *args, **kwargs)
+
+    monkeypatch.setattr(training, "_validate_training_row", count_validations)
     capsys.readouterr()
     main(["--config", "fixture", "--prepare-completed-arms"])
+    assert sorted(validations) == ["harmful", "one"]
     assert capsys.readouterr().out.splitlines() == list(arms)
     assert [path.read_bytes() for path in paths] == expected
     assert loaded == [cfg]

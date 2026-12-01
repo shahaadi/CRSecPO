@@ -108,9 +108,14 @@ def _read_manifest(journal):
     return manifest
 
 
-def chunk_backup_sha256(journal):
+def chunk_backup_identity(journal):
     with journal_lock(journal):
-        return bytes.fromhex(_read_manifest(journal)["sha256"])
+        manifest = _read_manifest(journal)
+        return manifest["size"], bytes.fromhex(manifest["sha256"])
+
+
+def chunk_backup_sha256(journal):
+    return chunk_backup_identity(journal)[1]
 
 
 @contextmanager
@@ -124,20 +129,22 @@ def _open_regular(path):
         yield handle
 
 
-def _blocks(journal, manifest):
+def _blocks(journal, manifest, on_verified_chunk=None):
     store = manifest_path(journal).parent
     remaining = manifest["size"]
     whole = hashlib.sha256()
     for digest in manifest["chunks"]:
         path = store / (digest + ".chunk")
         length = min(remaining, manifest["chunk_size"])
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != length:
-            raise ValueError(f"Invalid journal backup chunk: {path}")
         with _open_regular(path) as handle:
+            info = os.fstat(handle.fileno())
+            if info.st_size != length:
+                raise ValueError(f"Invalid journal backup chunk: {path}")
             data = handle.read(length)
         if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Journal backup checksum mismatch: {path}")
+        if on_verified_chunk is not None:
+            on_verified_chunk(path, _file_version(info))
         whole.update(data)
         remaining -= length
         yield data
@@ -151,11 +158,11 @@ def iter_chunk_backup(journal):
         yield from _blocks(journal, _read_manifest(journal))
 
 
-def copy_chunk_backup(journal, destination=None):
+def copy_chunk_backup(journal, destination=None, *, on_verified_chunk=None):
     """Copy verified journal bytes to a binary sink and return their raw SHA-256."""
     with journal_lock(journal):
         manifest = _read_manifest(journal)
-        for data in _blocks(journal, manifest):
+        for data in _blocks(journal, manifest, on_verified_chunk):
             if destination is not None:
                 destination.write(data)
         return bytes.fromhex(manifest["sha256"])
@@ -210,9 +217,9 @@ def _verify_snapshot(source, handle, initial, expected):
     raise ValueError(f"Journal changed during backup: {source}")
 
 
-def _inventory(source, handle, size, block):
+def _inventory(source, handle, size, block, publish_chunk):
     whole = hashlib.sha256()
-    ids, offsets = [], {}
+    ids, seen = [], set()
     remaining = size
     parallel = (block >= 1024 * 1024 and size >= 8 * 1024 * 1024
                 and (getattr(os, "process_cpu_count", os.cpu_count)() or 1) > 1)
@@ -228,9 +235,11 @@ def _inventory(source, handle, size, block):
             whole.update(data)
             digest = (task.result() if task else hashlib.sha256(data)).hexdigest()
             ids.append(digest)
-            offsets.setdefault(digest, (size - remaining, length))
+            if digest not in seen:
+                publish_chunk(digest, data)
+                seen.add(digest)
             remaining -= length
-    return whole, ids, offsets
+    return whole, ids, seen
 
 
 def publish_journal(source, journal, *, verify_existing=True):
@@ -248,29 +257,29 @@ def publish_journal(source, journal, *, verify_existing=True):
         block = previous["chunk_size"] if previous else CHUNK_SIZE
         old_chunks = set(previous["chunks"]) if previous else set()
         store.mkdir(parents=True, exist_ok=True)
-        with _open_regular(source) as handle:
-            initial = _file_version(os.fstat(handle.fileno()))
-            whole, ids, offsets = _inventory(source, handle, initial[2], block)
-            _verify_snapshot(source, handle, initial, whole.digest())
-            for digest, (offset, length) in offsets.items():
-                chunk = store / (digest + ".chunk")
-                try:
-                    info = chunk.lstat()
-                except FileNotFoundError:
-                    info = None
-                if info is not None and not stat.S_ISREG(info.st_mode):
+
+        def publish_chunk(digest, data):
+            chunk = store / (digest + ".chunk")
+            try:
+                info = chunk.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f"Invalid journal backup chunk: {chunk}")
-                if digest in old_chunks and info is not None and info.st_size == length:
-                    if not verify_existing:
-                        continue
+                if info.st_size == len(data):
+                    if not verify_existing and digest in old_chunks:
+                        return
+                    # Fully verified orphan chunks can survive an interrupted
+                    # upload. Reuse them without transferring their bytes again.
                     with _open_regular(chunk) as cached:
                         if hashlib.file_digest(cached, "sha256").hexdigest() == digest:
-                            continue
-                handle.seek(offset)
-                data = handle.read(length)
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise ValueError(f"Journal changed during backup: {source}")
-                _write_chunk(chunk, data)
+                            return
+            _write_chunk(chunk, data)
+
+        with _open_regular(source) as handle:
+            initial = _file_version(os.fstat(handle.fileno()))
+            whole, ids, retained = _inventory(source, handle, initial[2], block, publish_chunk)
             _verify_snapshot(source, handle, initial, whole.digest())
         manifest = {"version": 1, "size": initial[2], "chunk_size": block,
                     "chunks": ids, "sha256": whole.hexdigest()}
@@ -278,7 +287,7 @@ def publish_journal(source, journal, *, verify_existing=True):
             atomic_write_json(path, manifest)
         # A crash between these operations leaves the verified manifest authoritative.
         journal.unlink(missing_ok=True)
-        _cleanup(store, offsets)
+        _cleanup(store, retained)
         return whole.digest()
 
 

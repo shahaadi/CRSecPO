@@ -1446,3 +1446,92 @@ def test_adapter_only_cleanup_with_no_local_copy_preserves_live_run(tmp_path, mi
         assert (tmp_path / "checkpoints/sft/checkpoint-8").is_dir()
     cleanup()
     assert not (tmp_path / "checkpoints/sft/checkpoint-8").exists()
+
+
+@pytest.mark.parametrize("change", ["local", "mirror", "new_file"])
+def test_eviction_keeps_local_tree_if_ordinary_files_change_after_hash(tmp_path, monkeypatch, change):
+    from secpo.crsecpo import sweep_storage as storage
+
+    local, mirror = tmp_path / "work", tmp_path / "drive"
+    local.mkdir()
+    (local / "storage_finalized").touch()
+    item = local / "record.json"
+    item.write_text('{"v":1}')
+    shutil.copytree(local, mirror)
+    digest = storage._digest
+    def after_hash(path):
+        original = digest(path)
+        if path == item:
+            if change == "new_file":
+                (local / "unmirrored.json").write_text("new data")
+            else:
+                target = item if change == "local" else mirror / item.name
+                target.write_text('{"v":2}')
+        return original
+    monkeypatch.setattr(storage, "_digest", after_hash)
+    with pytest.raises(ValueError, match="changed during eviction"):
+        storage.evict_verified(local, mirror)
+    assert item.exists()
+
+
+def test_eviction_keeps_local_copy_if_verified_remote_chunk_changes(tmp_path, monkeypatch):
+    from secpo.crsecpo import sweep_storage as storage
+    from secpo.crsecpo.journal_backup import publish_journal, manifest_path
+
+    local, drive = tmp_path / "local", tmp_path / "drive"
+    source = local / "pairs/train_teacher.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"first verified answer")
+    for root in (local, drive):
+        root.mkdir(exist_ok=True)
+        (root / "storage_finalized").touch()
+    remote = drive / source.relative_to(local)
+    publish_journal(source, remote)
+    copy = storage.copy_chunk_backup
+    def damage_after_verification(path, **kwargs):
+        checksum = copy(path, **kwargs)
+        chunk, = manifest_path(remote).parent.glob("*.chunk")
+        chunk.write_bytes(b"x" * chunk.stat().st_size)
+        return checksum
+    monkeypatch.setattr(storage, "copy_chunk_backup", damage_after_verification)
+    with pytest.raises(ValueError, match="changed during eviction"):
+        storage.evict_verified(local, drive)
+    assert source.read_bytes() == b"first verified answer"
+
+
+def test_archival_skips_private_and_interrupted_descendants(tmp_path, monkeypatch):
+    from pathlib import Path
+    from secpo.crsecpo import sweep_storage as storage
+
+    scope = tmp_path / "checkpoints/sft/validation"
+    scope.mkdir(parents=True)
+    roots = [scope / name for name in (".stage", "sft.interrupted.1", "results.jsonl.crsecpo-versions")]
+    for root in roots:
+        root.mkdir()
+        (root / "judge_requests.jsonl").write_text("private")
+    scandir = storage.os.scandir
+    def check(path):
+        if not isinstance(path, int) and Path(path) in roots:
+            pytest.fail(f"unexpected traversal into {path}")
+        return scandir(path)
+    monkeypatch.setattr(storage.os, "scandir", check)
+    storage.archive_journals(tmp_path)
+    for directory in roots:
+        assert (directory / "judge_requests.jsonl").read_text() == "private"
+
+
+def test_raw_journal_out_of_band_replacement_survives_archival(tmp_path, monkeypatch):
+    from secpo.crsecpo import sweep_storage as storage
+
+    journal = tmp_path / "pairs/train_journal.jsonl"
+    journal.parent.mkdir()
+    journal.write_bytes(b"old record\n")
+    encode = storage._smallest_journal_archive
+    def replace(path):
+        result = encode(path)
+        path.write_bytes(b"new record\n")
+        return result
+    monkeypatch.setattr(storage, "_smallest_journal_archive", replace)
+    with pytest.raises(ValueError, match="changed during archival"):
+        storage.archive_journals(tmp_path)
+    assert journal.read_bytes() == b"new record\n"

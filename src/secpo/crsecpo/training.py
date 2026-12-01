@@ -10,7 +10,7 @@ from collections import Counter
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from dataclasses import asdict, replace
 from functools import lru_cache
-from itertools import islice
+from itertools import chain, islice
 import fcntl
 import hashlib
 import json
@@ -23,7 +23,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
 
-from .json_io import atomic_write_json, atomic_write_jsonl, load_jsonl, sha256
+from .json_io import atomic_write_json, atomic_write_jsonl, jsonl_objects, sha256
 
 from ..data import BenignReferenceCollator, PreferenceSchemaError, iter_json_records, validate_preference_record
 
@@ -493,12 +493,30 @@ def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fract
     return manifest
 
 
-def _trainer_inputs(config, method, tokenizer, *, require_selection=False):
-    columns = _training_columns(method)
+def _validated_inputs(config, method, tokenizer, columns, *, require_selection):
     rows, collator, manifest = prepare(config, method, tokenizer=tokenizer, require_selection=require_selection,
                                        _columns=columns)
-    eval_rows, candidates, identity = _validation_inputs(config, tokenizer, collator, rows, columns)
-    manifest.update(identity)
+    try:
+        eval_rows, candidates, identity = _validation_inputs(config, tokenizer, collator, rows, columns)
+        manifest.update(identity)
+        return rows, eval_rows, candidates, collator, manifest
+    except BaseException:
+        collator.close()
+        raise
+
+
+def _comparison_manifest(config, method, tokenizer):
+    # Admission checks include all three prompts and both answers for every arm.
+    # Preparation only needs the identity and overlap fields after each row passes.
+    _, _, _, collator, manifest = _validated_inputs(config, method, tokenizer, ("id",), require_selection=True)
+    collator.close()
+    return manifest
+
+
+def _trainer_inputs(config, method, tokenizer, *, require_selection=False):
+    columns = _training_columns(method)
+    rows, eval_rows, candidates, collator, manifest = _validated_inputs(
+        config, method, tokenizer, columns, require_selection=require_selection)
 
     def project(records):
         return [{column: row[column] for column in columns} for row in records]
@@ -632,7 +650,7 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
             except PreferenceSchemaError as error:
                 errors.append(str(error))
                 continue
-            rows.append(_validated_row(row, columns))
+            rows.append(_validated_row(row, ("id",) if row_id in excluded else columns))
             if row_id not in excluded:
                 usable.append(rows[-1])
     if not seen:
@@ -649,23 +667,32 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
         from .evaluation import validate_test_rows
 
         path = Path(config.validation_candidates_file).expanduser()
-        items = path.read_bytes()
-        candidates = validate_test_rows(load_jsonl(path, payload=items), split="validation")
-        by_id = {row["id"]: row for row in candidates}
+        checksum = hashlib.sha256()
+        with path.open("rb") as handle:
+            def lines():
+                for line in handle:
+                    checksum.update(line)
+                    yield line
+
+            candidates = validate_test_rows(jsonl_objects(lines(), path), split="validation")
+        unmatched = {row["id"]: row for row in rows}
         fields = ("family_id", "source", "target", "selection_group", "target_policy")
-        for row in rows:
-            candidate = by_id.get(row["id"])
-            if candidate is None or any(row[field] != candidate[field] for field in fields):
+        for candidate in candidates:
+            row = unmatched.pop(candidate["id"], None)
+            if row is not None and any(row[field] != candidate[field] for field in fields):
                 raise PreferenceSchemaError("validation pairs do not match the held-out candidates")
-        identity["validation_candidates_sha256"] = hashlib.sha256(items).hexdigest()
+        if unmatched:
+            raise PreferenceSchemaError("validation pairs do not match the held-out candidates")
+        identity["validation_candidates_sha256"] = checksum.hexdigest()
     for field in ("id", "family_id"):
-        if {row[field] for row in training_rows} & {row[field] for row in (*rows, *candidates)}:
+        training_values = {row[field] for row in training_rows}
+        if not training_values.isdisjoint(row[field] for row in chain(rows, candidates)):
             raise PreferenceSchemaError(f"training and validation share {field}")
 
     def normalized_texts(records):
-        return {" ".join(row[field].casefold().split()) for row in records for field in ("source", "target")}
+        return (" ".join(row[field].casefold().split()) for row in records for field in ("source", "target"))
 
-    if normalized_texts(training_rows) & normalized_texts((*rows, *candidates)):
+    if not set(normalized_texts(training_rows)).isdisjoint(normalized_texts(chain(rows, candidates))):
         raise PreferenceSchemaError("training and validation share source or target text")
     return usable, candidates, identity
 
@@ -916,9 +943,7 @@ def _write_manifest_once(destination: Path, manifest: dict) -> None:
         raise ValueError(f"Refusing to overwrite a different manifest: {destination}")
 
 
-def _prepare_run(config, method, tokenizer, *, prepare_only, resume_from_checkpoint=None, manifest_path=None):
-    prepared = _trainer_inputs(config, method, tokenizer, require_selection=True)
-    manifest = prepared[-1]
+def _record_run(config, manifest, *, prepare_only, resume_from_checkpoint=None, manifest_path=None):
     manifest["training_config"] = _training_config_snapshot(config)
     canonical = guard_output(config, manifest, resume_from_checkpoint=resume_from_checkpoint,
                              prepare_only=prepare_only)
@@ -926,11 +951,6 @@ def _prepare_run(config, method, tokenizer, *, prepare_only, resume_from_checkpo
     _write_manifest_once(canonical, manifest)
     if manifest_path:
         _write_manifest_once(Path(manifest_path).expanduser(), manifest)
-    if prepare_only:
-        # The LRU wraps a bound method. Release its token arrays and SQLite
-        # connection before checking another arm in the same process.
-        prepared[3].close()
-    return prepared
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -956,6 +976,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--resume-only-checkpoints", action="store_true",
                         help="Omit the pinned tokenizer from intermediate Trainer checkpoints")
     args = parser.parse_args(argv)
+    if args.resume_from_checkpoint:
+        args.resume_from_checkpoint = str(Path(args.resume_from_checkpoint).expanduser().resolve())
     if args.replace_frozen_selection and not args.freeze_pairs:
         parser.error("--replace-frozen-selection requires --freeze-pairs")
     if args.prepare_completed_arms:
@@ -972,10 +994,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             root = Path(args.output_dir or config.output_dir)
             config = replace(config, data_file=args.data_file or config.data_file)
             tokenizer = _load_tokenizer(config)
+            common = None
             for method in ("sft", "dpo", "crsecpo"):
                 if not _final_arm_complete(root / method):
                     raise ValueError(f"Missing completed training evidence for {method}")
-                _prepare_run(replace(config, output_dir=str(root / method)), method, tokenizer, prepare_only=True)
+                arm_config = replace(config, output_dir=str(root / method))
+                if common is None:
+                    common = _comparison_manifest(arm_config, method, tokenizer)
+                _record_run(arm_config, {**common, "method": method}, prepare_only=True)
                 print(method, file=verified, flush=True)
         return
     if args.freeze_pairs:
@@ -997,12 +1023,15 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def _run_method(config, args, tokenizer):
-    prepared = _prepare_run(config, args.method, tokenizer, prepare_only=args.prepare_only,
-                            resume_from_checkpoint=args.resume_from_checkpoint, manifest_path=args.manifest)
+    record_options = {"prepare_only": args.prepare_only, "resume_from_checkpoint": args.resume_from_checkpoint,
+                      "manifest_path": args.manifest}
     if args.prepare_only:
+        _record_run(config, _comparison_manifest(config, args.method, tokenizer), **record_options)
         return
+    prepared = _trainer_inputs(config, args.method, tokenizer, require_selection=True)
     manifest = prepared[-1]
     with closing(prepared[3]):
+        _record_run(config, manifest, **record_options)
         if args.resume_from_checkpoint and _publish_terminal_checkpoint(
                 args.resume_from_checkpoint, config, manifest, tokenizer, prepared[2]):
             return
