@@ -19,8 +19,7 @@ import os
 import sys
 from pathlib import Path
 
-from secpo.crsecpo.json_io import atomic_write_json
-from _model_settings import apply_model_settings
+from _model_settings import apply_model_settings, write_generated_config
 
 def common_budget():
     """Use the requested answer limit within the context available for generation."""
@@ -53,7 +52,7 @@ evaluation_dir = Path(os.environ["EVAL_DIR"]) / ck
 applied_config = json.loads(applied.read_text()) if applied.is_file() else None
 previous = applied_config
 protocol = None
-if (previous is None or mode == "regrade") and (evaluation_dir / "protocol.json").is_file():
+if (evaluation_dir / "protocol.json").is_file():
     from secpo.crsecpo.evaluation import _verify_protocol
     protocol = _verify_protocol(evaluation_dir)
 if previous is None and protocol is not None:
@@ -76,22 +75,21 @@ if mode in {"repair", "regrade"}:
         config["generation"]["max_new_tokens"] = common_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 else:
-    # Sticky budgets: reproduce what this dir was last built with so a re-run replays
-    # it. Prefer the applied-config snapshot (it also carries the judge budget), else
-    # the budget recorded in protocol.json. A brand-new checkpoint (neither exists)
-    # starts directly at the common budget, so a fresh experiment is uniform from the
-    # first pass -- no second alignment needed.
-    if applied_config is not None:
-        if applied_config.get("generation", {}).get("max_new_tokens") is not None:
-            config["generation"]["max_new_tokens"] = applied_config["generation"]["max_new_tokens"]
-        if "judge_max_completion_tokens" in applied_config:
-            config["judge_max_completion_tokens"] = applied_config["judge_max_completion_tokens"]
-    elif protocol is not None:
-        recorded = protocol.get("generation_config", {}).get("max_new_tokens")
-        if recorded is not None:
-            config["generation"]["max_new_tokens"] = recorded
+    # A committed protocol is authoritative even when a crash leaves an older applied copy.
+    if protocol is not None:
+        config["generation"]["max_new_tokens"] = protocol["generation_config"]["max_new_tokens"]
+    elif applied_config is not None:
+        saved_budget = applied_config.get("generation", {}).get("max_new_tokens")
+        if saved_budget is not None:
+            config["generation"]["max_new_tokens"] = saved_budget
     else:
         config["generation"]["max_new_tokens"] = common_budget()
+    if protocol is not None and "judge_max_completion_tokens" in protocol:
+        config["judge_max_completion_tokens"] = protocol["judge_max_completion_tokens"]
+    elif applied_config is not None and "judge_max_completion_tokens" in applied_config:
+        config["judge_max_completion_tokens"] = applied_config["judge_max_completion_tokens"]
+    elif protocol is None and applied_config is None and config["judge_model"].get("provider") == "openai":
+        config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 
-atomic_write_json(out, config, sort_keys=False)
+write_generated_config(out, config)
 print(str(out))

@@ -64,6 +64,7 @@ if [ -n "${DRIVE_BACKUP}" ] && [ -d "${DRIVE_BACKUP}" ] && {
   [ ! -d "$WORK" ] || [ -f "$restore_marker" ] || [ -z "$(ls -A "$WORK")" ]
 }; then
   echo "[config] restoring previous run from ${DRIVE_BACKUP} ..."
+  python -m secpo.crsecpo.mirror validate-paths "$DRIVE_BACKUP" "$WORK" || exit 1
   mkdir -p "$WORK"
   restore_options=(-a)
   restore_journal_options=(run)
@@ -75,7 +76,8 @@ if [ -n "${DRIVE_BACKUP}" ] && [ -d "${DRIVE_BACKUP}" ] && {
   touch "$restore_marker"
   restore_work() {
     python -m secpo.crsecpo.mirror seed-restore "$DRIVE_BACKUP" "$WORK" &&
-    rsync "${restore_options[@]}" --exclude='.crsecpo-restore-in-progress' --exclude='.crsecpo-journal-chunks/' \
+    rsync "${restore_options[@]}" --exclude='/checkpoints/.crsecpo-final-*/' --exclude='/checkpoints/.*.training.lock' --exclude='/eval/stage4.lock' \
+      --exclude='.crsecpo-restore-in-progress' --exclude='.crsecpo-journal-chunks/' \
       "${DRIVE_BACKUP}/" "${WORK}/" &&
       python -m secpo.crsecpo.journal_restore "${restore_journal_options[@]}" "$DRIVE_BACKUP" "$WORK"
   }
@@ -92,13 +94,14 @@ backup_work () {
     timed_drive_sync backup python -m secpo.crsecpo.mirror backup "$WORK" "$DRIVE_BACKUP"
 }
 periodic_drive_backup() {
-  local timer=""
-  trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null || true; fi; exit 0' TERM
+  local timer="" owner=$$
+  trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null || true; wait "$timer" 2>/dev/null || true; fi; exit 0' TERM
   while true; do
     sleep 120 & timer=$!
     wait "$timer" || return 0
     timer=""
-    "$@" || true
+    kill -0 "$owner" 2>/dev/null || return 0
+    "$@" || echo "[backup] periodic backup failed; retrying next interval" >&2
   done
 }
 stop_periodic_backup() {

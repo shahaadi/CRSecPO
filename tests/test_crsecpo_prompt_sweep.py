@@ -287,11 +287,12 @@ if [ "$1" = - ]; then cat >> "$PY_LOG"; fi
     assert set(work.iterdir()) == {previous}
     calls = log.read_text()
     deps = next(line for line in calls.splitlines() if line.startswith("-m pip install -q transformers"))
-    assert {"vllm", "openai>=1.40", "peft>=0.19"} <= set(deps.split())
+    assert {"vllm", "openai>=1.45.0", "peft>=0.19"} <= set(deps.split())
+    editable, = [line.split() for line in calls.splitlines() if line.startswith("-m pip install -q -e ")]
+    assert {"--no-deps", "--no-build-isolation"} <= set(editable)
+    assert "--upgrade pip" not in calls
     assert "-m pip uninstall -q -y torchao" in calls
-    assert "snapshot_download(model_id, revision=revision, **options)" in calls
-    assert '"ignore_patterns": ["original/*"]' in calls
-    assert "AutoTokenizer.from_pretrained(tokenizer_id, revision=tokenizer_revision, trust_remote_code=False)" in calls
+    assert str(repo / "scripts/experiment/_cache_model.py") in calls
     assert "split_identity" not in calls
 
 
@@ -745,3 +746,36 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     assert resume().returncode == 0
     assert not (local / "v0_42").exists()
     assert receipt.stat().st_mtime_ns == initial
+
+
+def test_hosted_eval_budgets_survive_interrupted_applied_config_and_warm_write(tmp_path):
+    from secpo.crsecpo.evaluation import _hash
+
+    repo = Path(__file__).resolve().parents[1]
+    script = repo / "scripts/experiment/_make_eval_config.py"
+    output = tmp_path / "config.json"
+    env = dict(os.environ, EVAL_BACKEND="hf", OPENAI_JUDGE_MODEL="fixture-judge",
+               REPAIR_MAX_NEW_TOKENS="256", REPAIR_JUDGE_TOKENS="400", REPO_ROOT=str(repo),
+               EVAL_DIR=str(tmp_path), CFG_DIR=str(tmp_path), CK="base", SEED="42", OUT=str(output),
+               MODEL_ID="m", TOKENIZER_ID="m", MODEL_REVISION="a"*40, TOKENIZER_REVISION="a"*40)
+
+    def generate(mode="normal"):
+        subprocess.run([sys.executable, script], env={**env, "MODE": mode}, check=True, capture_output=True)
+        return json.loads(output.read_bytes())
+
+    cfg = generate()
+    assert cfg["judge_max_completion_tokens"] == 400
+    first = output.stat()
+    assert generate() == cfg and output.stat().st_ino == first.st_ino and output.stat().st_mtime_ns == first.st_mtime_ns
+    (tmp_path / "eval_base.applied.json").write_text(json.dumps(cfg))
+    protocol = {"checkpoints": {"base": {"model": cfg["model"]}}, "judge": {"model": cfg["judge_model"]},
+                "generation_config": {"max_new_tokens": 200}, "judge_max_completion_tokens": 300}
+    protocol["protocol_sha256"] = _hash(protocol)
+    (tmp_path / "base").mkdir()
+    (tmp_path / "base/protocol.json").write_text(json.dumps(protocol))
+    warm = generate()
+    assert (warm["generation"]["max_new_tokens"], warm["judge_max_completion_tokens"]) == (200, 300)
+    (tmp_path / "eval_base.applied.json").unlink()
+    assert generate() == warm
+    repaired = generate("repair")
+    assert (repaired["generation"]["max_new_tokens"], repaired["judge_max_completion_tokens"]) == (256, 400)

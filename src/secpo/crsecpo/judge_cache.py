@@ -1,6 +1,7 @@
 """Optional ephemeral cache of successful exact API judge requests."""
 from __future__ import annotations
 
+from functools import cached_property
 from itertools import islice
 import json
 import sqlite3
@@ -19,8 +20,13 @@ class CachedJudge:
         self.database.execute("PRAGMA journal_mode=WAL")
         self.database.execute("PRAGMA synchronous=OFF")
         self.database.execute("CREATE TABLE IF NOT EXISTS grades (key TEXT PRIMARY KEY, response TEXT NOT NULL)")
-        self.namespace = (backend.fingerprint, backend.max_completion_tokens,
-                          str(getattr(backend._client, "base_url", "")))
+
+    @cached_property
+    def namespace(self):
+        # A fully journaled resume can construct this wrapper without an API
+        # credential. Resolve the actual service endpoint before querying the cache.
+        backend = self.backend
+        return (backend.fingerprint, backend.max_completion_tokens, str(getattr(backend._client, "base_url", "")))
 
     def __getattr__(self, name):
         return getattr(self.backend, name)
@@ -43,6 +49,10 @@ class CachedJudge:
                         payload = zlib.decompress(payload)
                     response = json.loads(payload)
                     if self.cacheable(response):
+                        # A legacy hosted cache row was keyed by this exact cap
+                        # even when its serialized response did not contain it.
+                        if getattr(self.backend, "durable_per_reply", False) and "judge_max_completion_tokens" not in response:
+                            response["judge_max_completion_tokens"] = self.backend.max_completion_tokens
                         cached[key] = response
             for (index, request), key in zip(batch, keys):
                 if key in cached:

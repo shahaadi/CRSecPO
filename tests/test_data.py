@@ -152,3 +152,44 @@ def test_jsonl_format_detection_and_line_errors(tmp_path) -> None:
     assert _read_json_records(path, payload=json.dumps([_record()], indent=2).encode()) == [_record()]
     with pytest.raises(PreferenceSchemaError, match="invalid JSON on line 3"):
         _read_json_records(path, payload=b'{}\n\n{')
+
+
+def test_arrow_batches_preserve_late_columns_global_ids_and_content_fingerprint(tmp_path, monkeypatch):
+    import secpo.data as module
+
+    first = _record()
+    del first["id"]
+    second = _record(id="late", witness="μ\nΩ")
+    path = tmp_path / "data.json"
+    path.write_text(json.dumps([first, second], indent=2))
+    full = load_preference_dataset(path)
+    monkeypatch.setattr(module, "_PREFERENCE_BATCH_CHARS", 1)
+    path.write_text("\n".join(map(json.dumps, [first, second])))
+    batched = load_preference_dataset(path)
+    assert batched.data.column("prompt").num_chunks == 2
+    assert batched[:] == full[:]
+    assert batched._fingerprint == full._fingerprint
+    assert "attack_goal" not in batched.column_names and batched[0]["witness"] is None
+    path.write_text(json.dumps([second, first]))
+    assert load_preference_dataset(path)._fingerprint != full._fingerprint
+    path.write_text(json.dumps([second, second]))
+    with pytest.raises(ValueError, match="ids must be unique"):
+        load_preference_dataset(path)
+
+
+def test_overlapping_injection_occurrences_are_ambiguous():
+    with pytest.raises(ValueError, match="exactly once"):
+        validate_preference_record(_record(prompt="head aaaba", clean_prompt=None,
+                                          rejected_input_whole="aa"))
+
+def test_stream_reader_keeps_the_checked_descriptor_open(tmp_path):
+    from io import BytesIO
+    from secpo.data import iter_json_records
+
+    rows = [_record(), _record(id="two", witness="line\nμ")]
+    for name, payload in (("data.json", json.dumps(rows).encode()),
+                          ("data.jsonl.gz", gzip.compress("\n".join(map(json.dumps, rows)).encode()))):
+        handle = BytesIO(payload)
+        assert list(iter_json_records(tmp_path/name, handle=handle)) == rows
+        handle.seek(0)
+        assert list(iter_json_records(tmp_path/name, handle=handle)) == rows

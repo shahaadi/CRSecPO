@@ -18,6 +18,7 @@ from . import journal_backup
 
 FILTERS = {
     "backup": ["-aL", "--exclude=*.crsecpo-versions/", "--exclude=*.exports.lock",
+               "--exclude=/checkpoints/.crsecpo-final-*/", "--exclude=/checkpoints/.*.training.lock", "--exclude=/eval/stage4.lock",
                "--exclude=test_answers.json"],
     "shared_teacher": ["-a", "--include=*_teacher.jsonl",
                        "--include=*_teacher.jsonl.exports-reservation.json", "--exclude=*"],
@@ -49,8 +50,11 @@ def _snapshot(source, mode):
                                                              "_teacher.jsonl.exports-reservation.json"))]
         else:
             dirs[:] = [d for d in dirs if not d.endswith((".crsecpo-versions", ".exports.lock"))
+                       and not (directory == os.path.join(root, "checkpoints") and d.startswith(".crsecpo-final-"))
                        and d not in {"test_answers.json", journal_backup.STORE_NAME}]
-            names = [n for n in names if not n.endswith(".exports.lock") and n != "test_answers.json"]
+            names = [n for n in names if not n.endswith(".exports.lock") and n != "test_answers.json"
+                     and not (directory == os.path.join(root, "checkpoints") and n.startswith(".") and n.endswith(".training.lock"))
+                     and not (n == "stage4.lock" and directory == os.path.join(root, "eval"))]
         prefix = os.path.relpath(directory, root)
         for name in names:
             stamp = _stamp(os.path.join(directory, name), follow_links)
@@ -227,7 +231,7 @@ def _rsync_options(mode, managed):
 
 
 def mirror(mode, source, destination):
-    source, destination = Path(source).resolve(), Path(destination).resolve()
+    source, destination = journal_backup.separate_trees(source, destination)
     pairs_directory = destination if mode == "shared_teacher" else destination / "pairs"
     with journal_backup.mirror_lock(pairs_directory):
         _mirror(mode, source, destination)
@@ -328,8 +332,10 @@ def _mirror(mode, source, destination):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "seed-restore":
-            _seed_adapter_clones(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
+        if sys.argv[1] == "validate-paths":
+            journal_backup.separate_trees(sys.argv[2], sys.argv[3])
+        elif sys.argv[1] == "seed-restore":
+            _seed_adapter_clones(*journal_backup.separate_trees(sys.argv[2], sys.argv[3]))
         else:
             mirror(*sys.argv[1:])
     except subprocess.CalledProcessError as error:

@@ -8,7 +8,7 @@ import stat
 
 from .collection_exports import lock_data_paths
 from .eval_archive import is_validation_results
-from .journal_backup import (STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup,
+from .journal_backup import (separate_trees, STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup,
                              is_active_journal, journal_lock)
 from .json_io import archived_jsonl_path, logical_jsonl_sha256, sha256, stage_file
 
@@ -49,7 +49,7 @@ def _restore_chunk(source, target):
 
 
 def restore_journals(mirror, local, *, retry=False):
-    mirror, local = Path(mirror).resolve(), Path(local).resolve()
+    mirror, local = separate_trees(mirror, local)
     if mirror == local or mirror in local.parents or local in mirror.parents:
         raise ValueError("Restore requires independent mirror and local run directories")
 
@@ -116,7 +116,7 @@ def restore_journals(mirror, local, *, retry=False):
 
 def restore_shared_teachers(mirror, local):
     """Restore missing shared teachers before a variant appends its new answers."""
-    mirror, local = Path(mirror).resolve(), Path(local).resolve()
+    mirror, local = separate_trees(mirror, local)
     for name in ("train_teacher.jsonl", "validation_teacher.jsonl"):
         source, target = mirror / name, _safe_local(local, Path(name))
         if target.is_file() or archived_jsonl_path(target) is not None:

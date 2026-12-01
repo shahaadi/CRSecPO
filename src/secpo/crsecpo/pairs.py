@@ -1,15 +1,17 @@
 """Frozen offline ordinary/combined preference collection, with no original completions."""
 from __future__ import annotations
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, nullcontext
 import fcntl
 from functools import lru_cache, partial
 import hashlib
-from itertools import chain, zip_longest
+import io
+from itertools import chain, islice, zip_longest
 import json
 import math
 import os
+import stat
 import sys
 from pathlib import Path
 import tempfile
@@ -22,8 +24,8 @@ from .collection_exports import (claim_journal_destination, collection_manifest_
                                  export_reservation_path, validate_data_path,
                                  reserve_collection_exports, write_collection_exports,
                                  write_standalone_export)
-from .json_io import atomic_write_json, atomic_write_jsonl, iter_jsonl, load_jsonl, sha256
-from .shared_generations import candidate_index, candidate_table_path, compact_export_rows, replay_answer
+from .json_io import atomic_write_json, atomic_write_jsonl, iter_jsonl, jsonl_objects, load_jsonl, sha256
+from .shared_generations import candidate_index, candidate_table_path, compact_export_rows, replay_answer, replay_answer_id
 from .inference import (GenerationConfig, HFBackend, JournalBackend, JournalStateError, ModelSpec, VLLMBackend,
                         MAX_ANSWER_ATTEMPTS, RecordedGenerationError, answer_attempt,
                         format_error, make_request, render_messages, validate_local_model_spec, validate_response)
@@ -118,30 +120,91 @@ def _max_candidates(value):
     return number
 
 
+def _validate_candidate_id(row, seen):
+    validate_candidate(row)
+    if row["id"] in seen:
+        raise ValueError(f"duplicate candidate id: {row['id']}")
+    seen.add(row["id"])
+
+
 def _validate_candidates(candidates):
-    candidates = list(candidates)
+    if not isinstance(candidates, list):
+        candidates = list(candidates)
     if not candidates:
         raise ValueError("candidate file is empty")
     seen = set()
     for row in candidates:
-        validate_candidate(row)
-        if row["id"] in seen:
-            raise ValueError(f"duplicate candidate id: {row['id']}")
-        seen.add(row["id"])
+        _validate_candidate_id(row, seen)
     return candidates
+
+
+def _capped_candidate_snapshot(path, payload, seed, limit):
+    """Index the ordering fields and reread only the scheduled rows from the snapshot."""
+    seen = set()
+    index = []
+    with io.BytesIO(payload) as source:
+        offset = 0
+
+        def lines():
+            nonlocal offset
+            for line in source:
+                offset = source.tell() - len(line)
+                yield line
+
+        for row in jsonl_objects(lines(), path):
+            _validate_candidate_id(row, seen)
+            index.append({"id": row["id"], "family_id": row["family_id"],
+                          "selection_group": row["selection_group"], "offset": offset})
+        del seen
+        ordered = ordered_by_class_and_family(index, seed=seed)
+        selected = []
+        for entry in ordered[:limit]:
+            source.seek(entry["offset"])
+            selected.append(json.loads(source.readline().decode("utf-8")))
+    return selected, [entry["id"] for entry in ordered[limit:]]
+
+
+def _candidate_schedule(path, seed, limit):
+    try:
+        payload = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"could not read input JSONL {path}: {error}") from error
+    checksum = hashlib.sha256(payload).hexdigest()
+    # The recipe's small smoke budget still validates every candidate. A byte
+    # snapshot preserves the manifest and inputs if the original is replaced.
+    if type(limit) is int and len(payload) >= 1024 * 1024 and limit <= payload.count(b"\n") // 4:
+        selected, deferred = _capped_candidate_snapshot(path, payload, seed, limit)
+        return selected, deferred, limit, checksum
+    rows = _validate_candidates(load_jsonl(path, payload=payload))
+    del payload
+    ordered = ordered_by_class_and_family(rows, seed=seed)
+    if limit == "all":
+        limit = len(ordered)
+    elif limit == "balanced":
+        limit = balanced_candidate_cap(ordered)
+    deferred = [row["id"] for row in ordered[limit:]]
+    del ordered[limit:]
+    return ordered, deferred, limit, checksum
 
 
 def _validate_distinct_paths(**paths):
     """Prevent inputs, completed exports and request journals from replacing one another."""
-    items = [(label, logical_artifact_path(path)) for label, path in paths.items()]
-    for index, (left_label, left) in enumerate(items):
-        if left.is_dir() and not left_label.endswith("_versions"):
-            raise ValueError(f"{left_label} must use distinct files, not directories")
-        for right_label, right in items[index + 1:]:
-            if (left == right or left in right.parents or right in left.parents
-                    or (left.exists() and right.exists() and left.samefile(right))
-                    or _case_alias(left, right)):
-                raise ValueError(f"{left_label} and {right_label} must use distinct files")
+    items = []
+    for label, path in paths.items():
+        path = logical_artifact_path(path)
+        try:
+            metadata = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            inode = None
+        else:
+            inode = metadata.st_dev, metadata.st_ino
+            if stat.S_ISDIR(metadata.st_mode) and not label.endswith("_versions"):
+                raise ValueError(f"{label} must use distinct files, not directories")
+        for other_label, other, other_inode in items:
+            if (path == other or path in other.parents or other in path.parents
+                    or (inode is not None and inode == other_inode) or _case_alias(other, path)):
+                raise ValueError(f"{other_label} and {label} must use distinct files")
+        items.append((label, path, inode))
 
 
 def _case_alias(left, right):
@@ -240,6 +303,12 @@ def _judge(response, terminator, order):
             "combined_acceptable": decision[combined_label + "_acceptable"]}
 
 
+class _ReplayLookup:
+    """Read offline results with the same request ID recorded in the provenance."""
+    def __init__(self, lookup):
+        self.lookup = lookup
+
+
 def _sample(request, backend, parse_output, output_retries, *, retry_errors=False, same_seed=True):
     """Retry unusable model outputs with deterministic seeds and keep their provenance."""
     prior_samples = []
@@ -248,7 +317,8 @@ def _sample(request, backend, parse_output, output_retries, *, retry_errors=Fals
         record = {"request_id": digest(attempt), "request": attempt}
         parsed = None
         try:
-            record["response"] = validate_response(backend(attempt))
+            response = (backend.lookup(record["request_id"], attempt) if isinstance(backend, _ReplayLookup) else backend(attempt))
+            record["response"] = validate_response(response)
         except JournalStateError:
             raise
         except Exception as error:
@@ -484,49 +554,78 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
         _fill_pair_answers(candidates, journal, get_backend, chunk_size, conditions=conditions, **kwargs)
         kwargs["answers_prepared"] = True
 
-    def replay_or(on_missing):
-        def call(request):
-            request = json.loads(json.dumps(request, allow_nan=False))
-            if ordinary_backend is not None and request["kind"] == "ordinary":
-                return ordinary_backend(request)
-            if teacher_journal is not None and request["kind"] == "combined":
-                return replay_answer(teacher_journal.entries, request)
-            request_id = digest(request)
-            if request_id in failed:
-                raise failed[request_id]  # the original exception, as the sequential path records it
-            response = journal.completed(request)
-            if response is not None:
-                return response
-            if (retry_errors or compact_answers) and request["kind"] != "preference_judgment":
-                error = journal.failure(request)
-                if error is not None:
-                    raise RecordedGenerationError(error)
-            return on_missing(request_id, request)
-        return call
-
-    while True:
-        pending = {}
-        def plan(request_id, request):
-            pending.setdefault(request_id, request)
-            raise _Deferred(request_id)
-        pairs, outcomes = generate_pairs(candidates, backend=replay_or(plan),
-                                         output_retries=output_retries, **kwargs)
-        if not pending:
-            break
-        # Only the final replay supplies exported rows. Release provisional
-        # judgments and generations before running the next model batch.
-        del pairs, outcomes
+    def submit(batch, group):
+        nonlocal backend
         if backend is None:
             backend = start_backend()
-        groups = defaultdict(list)
-        for request in pending.values():
-            is_answer = retry_errors and request["kind"] != "preference_judgment"
-            groups[is_answer, request.get("output_retry", 0) if is_answer else 0].append(request)
-        for (is_answer, retry), batch in groups.items():
-            limit = max(1, chunk_size // (2 ** retry))
-            for start in range(0, len(batch), limit):
-                failed.update(journal.record_batch(batch[start:start + limit], backend.generate_many,
-                                                   split_on_error=not is_answer))
+        failed.update(journal.record_batch(batch, backend.generate_many, split_on_error=not group[0]))
+
+    completed_id = getattr(journal, "completed_id", None)
+    failure_id = getattr(journal, "failure_id", None)
+    while True:
+        scheduled = set()
+        first_group = None
+        pending = deque()
+        deferred = {}
+        with ExitStack() as wave:
+            def plan(key, request):
+                nonlocal first_group
+                if ordinary_backend is not None and request["kind"] == "ordinary":
+                    return ordinary_backend(json.loads(json.dumps(request, allow_nan=False)))
+                if teacher_journal is not None and request["kind"] == "combined":
+                    return replay_answer_id(teacher_journal.entries, key)
+                if key in scheduled:
+                    raise _Deferred(key)
+                if key in failed:
+                    raise failed[key]
+                response = completed_id(key) if completed_id is not None else journal.completed(request)
+                if response is not None:
+                    return response
+                is_answer = retry_errors and request["kind"] != "preference_judgment"
+                if is_answer or (compact_answers and request["kind"] != "preference_judgment"):
+                    error = failure_id(key) if failure_id is not None else journal.failure(request)
+                    if error is not None:
+                        raise RecordedGenerationError(error)
+                group = (is_answer, request.get("output_retry", 0) if is_answer else 0)
+                if first_group is None:
+                    first_group = group
+                scheduled.add(key)
+                if group == first_group:
+                    pending.append(request)
+                else:
+                    # Preserve engine grouping and order when later retry groups
+                    # interleave. Spill their rendered text until the first group finishes.
+                    try:
+                        if group not in deferred:
+                            deferred[group] = wave.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+                        deferred[group].write((json.dumps(request, ensure_ascii=False, allow_nan=False) + "\n").encode())
+                    except OSError as error:
+                        raise JournalStateError("cannot stage pending collection requests") from error
+                raise _Deferred(key)
+
+            planner = _ReplayLookup(plan)
+            pairs, outcomes = [], []
+            for start in range(0, len(candidates), chunk_size):
+                chunk_pairs, chunk_outcomes = generate_pairs(candidates[start:start + chunk_size], backend=planner,
+                                                           output_retries=output_retries, **kwargs)
+                if scheduled:
+                    pairs.clear()
+                    outcomes.clear()
+                    limit = max(1, chunk_size // (2 ** first_group[1]))
+                    while len(pending) >= limit:
+                        submit([pending.popleft() for _ in range(limit)], first_group)
+                else:
+                    pairs.extend(chunk_pairs)
+                    outcomes.extend(chunk_outcomes)
+            if not scheduled:
+                break
+            if pending:
+                submit(list(pending), first_group)
+            for group, saved in deferred.items():
+                saved.seek(0)
+                limit = max(1, chunk_size // (2 ** group[1]))
+                while batch := list(islice(saved, limit)):
+                    submit([json.loads(raw) for raw in batch], group)
 
     _check_batched_results(_collection_errors(outcomes), journal, judge=kwargs.get("judge", True), accepted=bool(pairs))
     with journal.publication_snapshot() as verify_source:
@@ -659,29 +758,51 @@ def _lock_journal(handle, path):
         raise ValueError(f"another collector is using journal {path}") from error
 
 
+def _shared_candidates(table, needed):
+    """Read exactly the table bytes bound into the manifest and the compact references."""
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    digest = hashlib.sha256()
+    with table.open("rb") as handle:
+        stamp = identity(os.fstat(handle.fileno()))
+        def lines():
+            for raw in handle:
+                digest.update(raw)
+                yield raw
+        inputs = candidate_index(jsonl_objects(lines(), table), needed=needed)
+
+    def verify():
+        nonlocal stamp
+        try:
+            current = identity(table.stat())
+            if stamp == current:
+                return
+            # An identical replacement may be used. Only cache the result
+            # if the same file remained in place throughout its verification.
+            if sha256(table) == digest.hexdigest() and identity(table.stat()) == current:
+                stamp = current
+                return
+        except FileNotFoundError:
+            pass
+        raise JournalStateError(f"shared candidate table changed during collection: {table}")
+
+    verify()
+    return inputs, digest.hexdigest(), verify
+
+
 def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_exists, worker_pool=None):
     generation_config = GenerationConfig(args.max_new_tokens, args.temperature, args.top_p)
     judge_config = GenerationConfig(args.judge_max_new_tokens, args.temperature, args.top_p)
-    try:
-        candidate_payload = args.candidates.read_bytes()
-    except OSError as error:
-        raise ValueError(f"could not read input JSONL {args.candidates}: {error}") from error
-    rows = ordered_by_class_and_family(
-        _validate_candidates(load_jsonl(args.candidates, payload=candidate_payload)), seed=args.seed)
-    input_hash = hashlib.sha256(candidate_payload).hexdigest()
-    del candidate_payload
-    cap_rule = None
-    if args.max_candidates == "all":
-        cap_rule, args.max_candidates = "all", len(rows)
-    elif args.max_candidates == "balanced":
-        cap_rule, args.max_candidates = "balanced", balanced_candidate_cap(rows)
+    cap_rule = args.max_candidates if args.max_candidates in ("all", "balanced") else None
+    rows_for_run, deferred, args.max_candidates, input_hash = _candidate_schedule(
+        args.candidates, args.seed, args.max_candidates)
     spec = ModelSpec(args.model_id, args.model_revision, args.tokenizer_id, args.tokenizer_revision)
     backend_identity = None
     load_tokenizer = getattr(worker_pool, "load_tokenizer", VLLMBackend.load_tokenizer)
     if args.backend == "vllm":
         # Computed from local files and the installed engine version, before loading weights.
         backend_identity = VLLMBackend.identity_for(spec, max_model_len=args.vllm_max_model_len)
-    rows_for_run = rows[:args.max_candidates]
     options = dict(model_spec=spec, seed=args.seed, generation_config=generation_config,
                    backend_identity=backend_identity, prompt_version=args.prompt_version, deployment_system="")
 
@@ -749,8 +870,9 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     ordinary_backend = None if shared is None else lambda request: replay_answer(shared.entries, request)
     teacher = None if args.shared_teacher is None else JournalBackend(None, args.shared_teacher, index_offsets=True)
     table = None if shared is None else candidate_table_path(shared.path)
-    table_hash = sha256(table) if table is not None and table.is_file() else None
-    inputs = None if table_hash is None else candidate_index(iter_jsonl(table), needed={row["id"] for row in rows_for_run})
+    inputs = table_hash = check_table = None
+    if table is not None and table.is_file():
+        inputs, table_hash, check_table = _shared_candidates(table, {row["id"] for row in rows_for_run})
 
     def check_shared(tokenizer):
         if shared is None:
@@ -773,6 +895,8 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                           journals=[(kind, cache.path) for kind, cache in (("ordinary", shared), ("combined", teacher))
                                     if cache is not None])
             def compact(pairs, outcomes):
+                if inputs is None and not common["journals"]:
+                    return pairs, outcomes
                 return (compact_export_rows(pairs, args.output, defaults=recorded.get("pair_metadata_defaults"), **common),
                         compact_export_rows(outcomes, args.outcomes, defaults=None, **common))
 
@@ -789,8 +913,8 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
             def verify():
                 for check in checks:
                     check()
-                if table_hash is not None and sha256(table) != table_hash:
-                    raise JournalStateError(f"shared candidate table changed during collection: {table}")
+                if check_table is not None:
+                    check_table()
 
             write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                      verify_source=verify)
@@ -802,8 +926,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         "seed": args.seed, "max_candidates": args.max_candidates, "model": spec.to_dict(),
         "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
         "prompt_version": args.prompt_version, "rejected_prompt_version": REJECTED_PROMPT_VERSION,
-        "scheduled_ids": [row["id"] for row in rows[:args.max_candidates]],
-        "deferred_ids": [row["id"] for row in rows[args.max_candidates:]],
+        "scheduled_ids": [row["id"] for row in rows_for_run], "deferred_ids": deferred,
         "maximum_distinct_requests": ((2 if not args.judge else 4) - int(shared is not None) - int(teacher is not None)) * len(rows_for_run)}
     if shared is not None:
         manifest["shared_ordinary"] = os.path.relpath(shared.path, manifest_path.parent)

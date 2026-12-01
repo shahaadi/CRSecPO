@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -25,15 +26,13 @@ from .eval_archive import (is_validation_results, validation_archive_inputs, val
                            verify_gzip_archive, verify_reference_archive, write_reference_archive)
 from .json_io import copy_jsonl_bytes, sha256, stage_file
 from .journal_backup import (STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup, is_active_journal, journal_lock,
-                             manifest_path, publish_journal, retire_chunk_backup)
+                             manifest_path, mirror_lock, publish_journal, retire_chunk_backup)
 
 
 _CHECKPOINT = re.compile(r"checkpoint-(\d+)")
 _JOURNAL = re.compile(r"(?:train_|validation_)(?:ordinary(?:_candidates)?|teacher|journal)\.jsonl"
                       r"|generation_[0-9a-f]+\.jsonl|judge_requests\.jsonl|validation_answers\.json")
 _VALIDATION_INPUTS = re.compile(r"inputs-([0-9a-f]{64})\.json\.gz")
-_REQUIRED = ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth", "adapter_config.json")
-_WEIGHTS = ("adapter_model.safetensors", "adapter_model.bin")
 
 
 def _clone_file(source, destination):
@@ -85,23 +84,12 @@ def share_tokenizer_extents(staged, cache):
         return
 
 
-def _resume_step(path, expected):
-    try:
-        state = json.loads((path / "trainer_state.json").read_bytes())
-        step, maximum = state["global_step"], state["max_steps"]
-        return type(step) is int and type(maximum) is int and maximum > 0 and 0 <= step <= maximum and step == expected
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
-
-
 def _final_arm_complete(arm):
-    if not (arm / "adapter_config.json").is_file() or not any(
-            (arm / name).is_file() and (arm / name).stat().st_size for name in _WEIGHTS):
-        return False
+    from .checkpoints import checkpoint_state
     from .training import validate_completed_schedule
     try:
         manifest = json.loads((arm / "training_manifest.json").read_bytes())
-        state = json.loads((arm / "trainer_state.json").read_bytes())
+        state = checkpoint_state(arm, resume=False)
         validate_completed_schedule(state, manifest["training_config"], manifest["rows"])
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         return False
@@ -124,6 +112,7 @@ def complete_checkpoints(arm):
     if not arm.is_dir():
         return []
 
+    from .checkpoints import checkpoint_state
     found = []
     with os.scandir(arm) as entries:
         for entry in entries:
@@ -132,10 +121,42 @@ def complete_checkpoints(arm):
                 continue
             path = arm / entry.name
             step = int(match[1])
-            if (all(_regular_size(path / name) > 0 for name in _REQUIRED)
-                    and any(_regular_size(path / name) > 0 for name in _WEIGHTS) and _resume_step(path, step)):
+            try:
+                state = checkpoint_state(path)
+            except ValueError:
+                continue
+            if state["global_step"] == step:
                 found.append((step, path))
     return [path for _, path in sorted(found, reverse=True)]
+
+
+def archive_interrupted_arm(arm, backup=None):
+    """Move the interrupted local and mirrored arm while the caller holds its writer lock."""
+    from .journal_backup import mirror_lock, separate_trees
+
+    arm = Path(arm)
+    remote = Path(backup) if backup else None
+    if remote is not None:
+        separate_trees(arm, remote)
+    with mirror_lock(remote.parent.parent / "pairs") if remote is not None else nullcontext():
+        for path in (arm, remote):
+            if path is None or not path.exists():
+                continue
+            if path.is_symlink() or _final_arm_complete(path) or complete_checkpoints(path):
+                raise ValueError(f"Refusing to archive a linked or resumable arm: {path}")
+        if remote is not None and (remote / "training_manifest.json").is_file():
+            from .training import _run_identity
+            local_manifest = json.loads((arm / "training_manifest.json").read_bytes())
+            remote_manifest = json.loads((remote / "training_manifest.json").read_bytes())
+            if _run_identity(local_manifest) != _run_identity(remote_manifest):
+                raise ValueError(f"Interrupted backup has a different training identity: {remote}")
+        archive = Path(tempfile.mkdtemp(prefix=arm.name + ".interrupted.", dir=arm.parent))
+        if remote is not None and remote.is_dir():
+            remote_archive = remote.parent / archive.name
+            remote_archive.mkdir(exist_ok=True)
+            remote.rename(remote_archive / "run")
+        arm.rename(archive / "run")
+        return archive / "run"
 
 
 def archive_superseded_steps(arm, global_step, backup_arm=None):
@@ -169,10 +190,10 @@ def archive_superseded_steps(arm, global_step, backup_arm=None):
 
 def prune_checkpoints(arm, backup_arm=None, *, live_training=False):
     checkpoints = complete_checkpoints(arm)
-    if not live_training:
-        for path in checkpoints[2:]:
-            shutil.rmtree(path)
     if not backup_arm or not checkpoints:
+        if not live_training:
+            for path in checkpoints[2:]:
+                shutil.rmtree(path)
         return
     backup = complete_checkpoints(backup_arm)
     mirrored = {path.name for path in backup}
@@ -184,6 +205,9 @@ def prune_checkpoints(arm, backup_arm=None, *, live_training=False):
             size = _regular_size(path)
             if size >= 0 and _regular_size(other / path.name) != size:
                 raise ValueError(f"Incomplete checkpoint backup: {other}")
+    if not live_training:
+        for path in checkpoints[2:]:
+            shutil.rmtree(path)
     protected = {path.name for path in (checkpoints if live_training else checkpoints[:2])}
     for path in backup[2:]:
         if path.name not in protected:
@@ -722,11 +746,48 @@ def evict_verified(local, backup, *, adapter_only=False):
     if (local.is_symlink() or backup.is_symlink() or local_real == backup_real
             or local_real in backup_real.parents or backup_real in local_real.parents):
         raise ValueError("local and backup run directories must be independent")
+    with ExitStack() as locks:
+        guards = locks.enter_context(_idle_writers(local_real))
+        if adapter_only:
+            locks.enter_context(_idle_writers(backup_real))
+        locks.enter_context(mirror_lock(backup_real / "pairs"))
+        _evict_locked(local_real, backup_real, adapter_only, guards)
+
+
+@contextmanager
+def _idle_writers(root):
+    """Keep finalization, adapter-only cleanup and active run writers mutually exclusive."""
+    groups = (("checkpoints", (".sft.training.lock", ".dpo.training.lock", ".crsecpo.training.lock")),
+              ("eval", ("stage4.lock",)))
+    with ExitStack() as locks:
+        guards = set()
+        for scope, names in groups:
+            parent = root / scope
+            if not parent.is_dir():
+                continue
+            if parent.is_symlink():
+                raise ValueError(f"Cannot clean a symlinked run directory: {parent}")
+            for name in names:
+                path = parent / name
+                def opener(filename, flags):
+                    return os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+                lock = locks.enter_context(open(path, "ab", opener=opener))
+                info = os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size:
+                    raise ValueError(f"Unexpected contents in writer lock: {path}")
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise ValueError(f"Cannot clean a run while its writer is active: {path}") from exc
+                guards.add(path)
+        yield guards
+
+
+def _evict_locked(local, backup, adapter_only, guards):
     if not all((root / "storage_finalized").is_file() for root in (local, backup)):
         raise ValueError(f"Cannot evict a run before archival and backup complete: {local}")
     # Final adapter and Trainer evidence on Drive must match evaluation. Every
     # retained local file (including that evidence) must still match Drive.
-    local, backup = local_real, backup_real
     mirror_hashes = {}
     mirror_versions = {}
 
@@ -753,6 +814,9 @@ def evict_verified(local, backup, *, adapter_only=False):
         if mirror_dir.is_symlink():
             raise ValueError(f"Cannot verify a symlinked mirror directory: {mirror_dir}")
         dirs[:] = [name for name in dirs if not name.endswith(VERSION_SUFFIX)]
+        if source_dir == local / "checkpoints":
+            dirs[:] = [name for name in dirs if not (name.startswith(".crsecpo-final-")
+                       and not (source_dir / name).is_symlink())]
         if any((Path(directory) / name).is_symlink() for name in dirs):
             raise ValueError(f"Cannot verify symlinked backup directory under {directory}")
         if mirror_dir in final_steps:
@@ -760,7 +824,7 @@ def evict_verified(local, backup, *, adapter_only=False):
         for name in names:
             source = Path(directory) / name
             # flock is local to the live inode. The lock is recreated on open.
-            if name.endswith(".exports.lock") and not source.is_symlink() and source.stat().st_size == 0:
+            if source in guards or (name.endswith(".exports.lock") and not source.is_symlink() and source.stat().st_size == 0):
                 continue
             destination = mirror_dir / name
             if source.suffix == ".jsonl" and has_chunk_backup(destination):
@@ -789,7 +853,10 @@ def evict_verified(local, backup, *, adapter_only=False):
         if _file_version(path) != version:
             kind = "adapter" if any(parent in final_steps for parent in path.parents) else "artifact"
             raise ValueError(f"Drive {kind} changed during eviction: {path}")
-    shutil.rmtree(local)
+    # Detach the verified tree before releasing locks or unlinking its members.
+    # Any new writer using the old name then works in a separate directory.
+    with tempfile.TemporaryDirectory(prefix=f".{local.name}.evicted-", dir=local.parent) as temporary:
+        local.rename(Path(temporary) / "verified")
     _remove_resume_state(final_steps)
 
 
@@ -837,12 +904,16 @@ def _remove_resume_state(final_steps):
 
 def make_adapter_only(root):
     """Remove resume checkpoints only for variants whose final evaluated adapters are intact."""
-    _remove_resume_state(_verified_final_steps(root))
+    root = Path(root)
+    if root.is_symlink():
+        raise ValueError(f"Cannot remove resume state from a symlinked run: {root}")
+    with _idle_writers(root), mirror_lock(root / "pairs"):
+        _remove_resume_state(_verified_final_steps(root))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("latest", "resume-source", "prune", "archive", "archive-heldout",
+    parser.add_argument("action", choices=("latest", "resume-source", "all-complete", "archive-interrupted", "prune", "archive", "archive-heldout",
                                            "evict", "adapter-only"))
     parser.add_argument("path")
     parser.add_argument("backup", nargs="?")
@@ -853,7 +924,11 @@ def main():
     args = parser.parse_args()
     if args.repack_validation and args.action != "archive":
         parser.error("--repack-validation requires the archive action")
-    if args.action in {"latest", "resume-source"}:
+    if args.action == "all-complete":
+        return 0 if all(_final_arm_complete(Path(args.path) / arm) for arm in ("sft", "dpo", "crsecpo")) else 1
+    if args.action == "archive-interrupted":
+        print(archive_interrupted_arm(args.path, args.backup))
+    elif args.action in {"latest", "resume-source"}:
         if args.action == "resume-source" and _final_arm_complete(Path(args.path)):
             print("complete")
         elif checkpoints := complete_checkpoints(args.path):
@@ -876,4 +951,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -11,10 +11,17 @@ from secpo.crsecpo.sweep_storage import archive_journals, complete_checkpoints, 
 def _checkpoint(root, step, *, complete=True):
     directory = root / f"checkpoint-{step}"
     directory.mkdir(parents=True)
-    for name in ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth",
-                 "adapter_config.json", "adapter_model.safetensors"):
+    import zipfile
+    import numpy as np
+    from safetensors.numpy import save_file
+    (directory / "adapter_config.json").write_text('{"peft_type":"LORA"}')
+    save_file({key: np.ones((1, 1), dtype=np.float32) for key in ("layer.lora_A.weight", "layer.lora_B.weight")},
+              directory / "adapter_model.safetensors")
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
         if complete or name != "rng_state.pth":
-            (directory / name).write_text("test state")
+            with zipfile.ZipFile(directory / name, "w") as archive:
+                archive.writestr("tensors/data.pkl", b"fixture")
+                archive.writestr("tensors/version", b"3")
     (directory / "trainer_state.json").write_text(json.dumps({"global_step": step, "max_steps": 12}))
     return directory
 
@@ -1066,11 +1073,12 @@ def test_verified_eviction_reads_only_retained_artifacts(tmp_path, monkeypatch):
     assert work.exists() and (modern / "checkpoint-8").is_dir()
     (modern / "adapter_model.safetensors").write_text("final adapter")
     old_optimizer = drive / "checkpoints" / "dpo" / "checkpoint-8" / "optimizer.pt"
+    original_optimizer = old_optimizer.read_bytes()
     old_optimizer.write_text("broken")
     with pytest.raises(ValueError, match="Drive copy is verified"):
         storage.evict_verified(work, drive, adapter_only=True)
     assert work.exists() and (modern / "checkpoint-8").is_dir()
-    old_optimizer.write_text("test state")
+    old_optimizer.write_bytes(original_optimizer)
     storage.evict_verified(work, drive, adapter_only=True)
     storage.evict_verified(work, drive, adapter_only=True)
     assert not work.exists() and old_optimizer.is_file() and not (modern / "checkpoint-8").exists()
@@ -1358,3 +1366,83 @@ def test_final_reference_archive_is_readable_if_interrupted_after_chunk_retireme
         archive_journals(work, mirror)
     assert target.with_suffix(".jsonl.refs.gz").is_file()
     assert read_jsonl_bytes(target) == source.read_bytes() == payload
+
+
+def test_truncated_latest_drive_checkpoint_blocks_pruning_on_both_sides(tmp_path):
+    work, drive = tmp_path / "work", tmp_path / "drive"
+    for step in (2, 4, 6):
+        _checkpoint(work, step)
+    shutil.copytree(work, drive)
+    latest = drive / "checkpoint-6" / "optimizer.pt"
+    latest.write_bytes(latest.read_bytes()[:-12])
+    assert [p.name for p in complete_checkpoints(drive)] == ["checkpoint-4", "checkpoint-2"]
+    with pytest.raises(ValueError, match="have not been backed up"):
+        prune_checkpoints(work, drive)
+    for root in (work, drive):
+        assert all((root / f"checkpoint-{step}").is_dir() for step in (2, 4, 6))
+
+
+def test_interrupted_arm_archive_preserves_progress_and_will_not_move_a_resumable_backup(tmp_path):
+    from secpo.crsecpo.sweep_storage import archive_interrupted_arm
+
+    local = tmp_path / "local/checkpoints/sft"
+    remote = tmp_path / "mirror/checkpoints/sft"
+    _checkpoint(local, 1, complete=False)
+    (local / "loss.json").write_text("local progress")
+    shutil.copytree(local, remote)
+    completed = _checkpoint(remote, 2)
+    with pytest.raises(ValueError, match="resumable arm"):
+        archive_interrupted_arm(local, remote)
+    assert local.is_dir() and completed.is_dir()
+    (completed / "rng_state.pth").unlink()
+    archived = archive_interrupted_arm(local, remote)
+    assert not local.exists() and not remote.exists()
+    for root in (archived, remote.parent / archived.parent.name / "run"):
+        assert (root / "loss.json").read_text() == "local progress"
+
+
+@pytest.mark.parametrize("busy", ["checkpoints/.dpo.training.lock", "eval/stage4.lock"])
+def test_eviction_excludes_private_staging_and_refuses_active_writer(tmp_path, busy):
+    import fcntl
+    from secpo.crsecpo import mirror
+    from secpo.crsecpo.sweep_storage import evict_verified
+
+    if not shutil.which("rsync"):
+        pytest.skip("Drive mirroring requires rsync")
+    work, drive = tmp_path / "work", tmp_path / "drive"
+    work.mkdir()
+    _finalized_adapters(work)
+    partial = work / "checkpoints/.crsecpo-final-aborted/adapter_model.safetensors"
+    partial.parent.mkdir()
+    partial.write_bytes(b"unpublished")
+    guard = work / busy
+    with guard.open("ab") as writer:
+        fcntl.flock(writer.fileno(), fcntl.LOCK_EX)
+        mirror.mirror("backup", work, drive)
+        assert not (drive / busy).exists() and not (drive / partial.relative_to(work)).exists()
+        with pytest.raises(ValueError, match="writer is active"):
+            evict_verified(work, drive, adapter_only=True)
+        assert partial.is_file() and (work / "checkpoints/dpo/checkpoint-8").is_dir()
+    evict_verified(work, drive, adapter_only=True)
+    assert not work.exists() and (drive / "checkpoints/dpo/adapter_model.safetensors").is_file()
+
+
+@pytest.mark.parametrize("missing_local", [False, True])
+def test_adapter_only_cleanup_with_no_local_copy_preserves_live_run(tmp_path, missing_local):
+    import fcntl
+    from secpo.crsecpo.sweep_storage import evict_verified, make_adapter_only
+
+    _finalized_adapters(tmp_path)
+    guard = tmp_path / "checkpoints/.sft.training.lock"
+    def cleanup():
+        if missing_local:
+            evict_verified(tmp_path.parent / "missing", tmp_path, adapter_only=True)
+        else:
+            make_adapter_only(tmp_path)
+    with guard.open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="writer is active"):
+            cleanup()
+        assert (tmp_path / "checkpoints/sft/checkpoint-8").is_dir()
+    cleanup()
+    assert not (tmp_path / "checkpoints/sft/checkpoint-8").exists()

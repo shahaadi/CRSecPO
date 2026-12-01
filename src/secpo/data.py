@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass
 import gzip
+import hashlib
 from io import BytesIO, TextIOWrapper
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
 
 from .constants import IGNORE_INDEX
 
@@ -25,6 +29,7 @@ _OPTIONAL_FIELDS = frozenset(
     }
 )
 _ALLOWED_FIELDS = _REQUIRED_FIELDS | _OPTIONAL_FIELDS
+_PREFERENCE_BATCH_CHARS = 1024 * 1024
 
 
 class PreferenceSchemaError(ValueError):
@@ -46,10 +51,12 @@ class PreferenceExample:
     def to_dict(self) -> dict[str, str]:
         """Return a JSON- and ``datasets``-compatible representation."""
 
-        record = asdict(self)
+        record = {"prompt": self.prompt, "clean_prompt": self.clean_prompt,
+                  "chosen": self.chosen, "rejected": self.rejected}
         for optional in ("id", "attack_goal", "witness"):
-            if record[optional] is None:
-                del record[optional]
+            value = getattr(self, optional)
+            if value is not None:
+                record[optional] = value
         return record
 
 
@@ -96,8 +103,10 @@ def derive_clean_prompt(
             f"{_where(row_index)} field 'rejected_input_whole' must be a "
             "non-empty string"
         )
-    occurrences = prompt.count(rejected_input_whole)
-    if occurrences != 1:
+    first = prompt.find(rejected_input_whole)
+    second = prompt.find(rejected_input_whole, first + 1) if first >= 0 else -1
+    if first < 0 or second >= 0:
+        occurrences = 0 if first < 0 else "multiple"
         raise PreferenceSchemaError(
             f"{_where(row_index)} injection must occur exactly once in 'prompt'; "
             f"found {occurrences}"
@@ -108,6 +117,34 @@ def derive_clean_prompt(
             f"{_where(row_index)} injection removal produced an empty clean prompt"
         )
     return clean_prompt
+
+
+def is_single_deletion(prompt: str, clean: str) -> bool:
+    """Whether removing one nonempty contiguous span from prompt yields clean."""
+    gap = len(prompt) - len(clean)
+    if gap <= 0:
+        return False
+    # Locate the longest matching prefix. Compare blocks in native code and
+    # narrow only the first mismatching block, bounding temporary slices.
+    block = 4096
+    prefix = 0
+    while prefix < len(clean):
+        piece = clean[prefix:prefix + block]
+        if not prompt.startswith(piece, prefix):
+            break
+        prefix += len(piece)
+    else:
+        return True
+    end = min(prefix + block, len(clean))
+    while prefix < end:
+        middle = (prefix + end + 1) // 2
+        if prompt.startswith(clean[prefix:middle], prefix):
+            prefix = middle
+        else:
+            end = middle - 1
+    # The length difference fixes the only possible alignment of the suffix.
+    return all(prompt.startswith(clean[i:i + block], i + gap)
+               for i in range(prefix, len(clean), block))
 
 
 def _validate_single_deletion(
@@ -124,27 +161,7 @@ def _validate_single_deletion(
             "prompt by one removed injection"
         )
 
-    prefix_length = 0
-    shared_limit = min(len(prompt), len(clean_prompt))
-    while (
-        prefix_length < shared_limit
-        and prompt[prefix_length] == clean_prompt[prefix_length]
-    ):
-        prefix_length += 1
-
-    suffix_length = 0
-    clean_remaining = len(clean_prompt) - prefix_length
-    while (
-        suffix_length < clean_remaining
-        and prompt[len(prompt) - 1 - suffix_length]
-        == clean_prompt[len(clean_prompt) - 1 - suffix_length]
-    ):
-        suffix_length += 1
-
-    deleted_end = len(prompt) - suffix_length
-    deleted = prompt[prefix_length:deleted_end]
-    reconstructed = prompt[:prefix_length] + prompt[deleted_end:]
-    if not deleted or reconstructed != clean_prompt:
+    if not is_single_deletion(prompt, clean_prompt):
         raise PreferenceSchemaError(
             f"{_where(row_index)} clean prompt must equal the attacked prompt "
             "with one contiguous injection removed"
@@ -223,7 +240,7 @@ def validate_preference_record(
         assert derived_clean is not None
         clean_prompt = derived_clean
 
-    if not allow_arbitrary_reference:
+    if not allow_arbitrary_reference and derived_clean is None:
         _validate_single_deletion(
             prompt,
             clean_prompt,
@@ -257,68 +274,29 @@ def validate_preference_record(
     )
 
 
-def _json_line_values(stream, path: Path) -> Iterator[Any]:
-    seen = False
-    for number, line in enumerate(stream, start=1):
-        if not line.strip():
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise PreferenceSchemaError(
-                f"invalid JSON on line {number} of {path}: {error.msg}"
-            ) from error
-        seen = True
-        yield value
-    if not seen:
-        raise PreferenceSchemaError(f"input file is empty: {path}")
-
-
-def iter_json_records(path: Path, *, payload: bytes | None = None) -> Iterator[Any]:
-    """Parse ordinary JSONL incrementally, preserving object and array input support."""
-    filename = path.name.lower()
+def iter_json_records(path: Path, *, payload: bytes | None = None, handle=None) -> Iterator[Any]:
+    """Stream JSONL and keep support for single objects and pretty-printed arrays."""
+    if payload is not None and handle is not None:
+        raise ValueError("provide either a byte payload or an open handle")
+    row_index = 0
     try:
-        with ExitStack() as streams:
-            binary = streams.enter_context(path.open("rb") if payload is None else BytesIO(payload))
-            if filename.endswith((".jsonl.gz", ".json.gz")):
-                binary = streams.enter_context(gzip.GzipFile(fileobj=binary))
-            stream = streams.enter_context(TextIOWrapper(binary, encoding="utf-8"))
-
-            if filename.endswith((".jsonl", ".jsonl.gz")):
-                rows = _json_line_values(stream, path)
+        from .json_records import iter_text_records
+        stream = nullcontext(handle) if handle is not None else (
+            path.open("rb") if payload is None else BytesIO(payload))
+        with stream as raw:
+            compressed = path.name.lower().endswith((".json.gz", ".jsonl.gz"))
+            decompressor = gzip.GzipFile(fileobj=raw) if compressed else nullcontext(raw)
+            with decompressor as binary:
+                reader = TextIOWrapper(binary, encoding="utf-8")
                 try:
-                    first = next(rows)
-                except PreferenceSchemaError:
-                    first = None
-                if isinstance(first, dict):
-                    yield first
-                    yield from rows
-                    return
-                # Older exports can contain an array or a pretty-printed
-                # object under a JSONL filename. Retain that format detection.
-                del first, rows
-                stream.seek(0)
-
-            try:
-                value = json.load(stream)
-            except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(value, list):
-                    yield from value
-                elif isinstance(value, dict):
-                    yield value
-                else:
-                    raise PreferenceSchemaError(
-                        f"top-level JSON in {path} must be an object or an array of objects"
-                    )
-                return
-            stream.seek(0)
-            yield from _json_line_values(stream, path)
-    except (EOFError, OSError, UnicodeDecodeError) as error:
-        raise PreferenceSchemaError(
-            f"could not read input file {path}: {error}"
-        ) from error
+                    for row in iter_text_records(reader):
+                        yield row
+                        row_index += 1
+                finally:
+                    # The verified collection handle may be needed for a second pass.
+                    reader.detach()
+    except (EOFError, OSError, ValueError) as error:
+        raise PreferenceSchemaError(f"could not read preference file {path} at record {row_index}: {error}") from error
 
 
 def _read_json_records(path: Path, *, payload: bytes | None = None) -> list[Any]:
@@ -332,7 +310,18 @@ def load_preference_dataset(path: str | Path) -> Any:
     if not source.is_file():
         raise FileNotFoundError(f"preference data file does not exist: {source}")
 
-    columns: dict[str, list] = {name: [] for name in PreferenceExample.__dataclass_fields__}
+    try:
+        import pyarrow as pa
+        from datasets import Dataset
+    except ImportError as error:  # pragma: no cover - installation error path
+        raise RuntimeError("load_preference_dataset requires the 'datasets' package") from error
+
+    fields = list(PreferenceExample.__dataclass_fields__)
+    schema = pa.schema([(name, pa.string()) for name in fields])
+    fingerprint = hashlib.sha256(b"secpo:preference-dataset:v1\n")
+    batches = []
+    rows = []
+    chars = 0
     seen_ids: set[str] = set()
     for index, record in enumerate(iter_json_records(source)):
         example = validate_preference_record(record, row_index=index)
@@ -340,21 +329,26 @@ def load_preference_dataset(path: str | Path) -> Any:
             if example.id in seen_ids:
                 raise PreferenceSchemaError("preference record ids must be unique")
             seen_ids.add(example.id)
-        for name, column in columns.items():
-            column.append(getattr(example, name))
-    if not columns["prompt"]:
+        row = example.to_dict()
+        # Hash normalized rows as they pass. Dataset's default fingerprint
+        # pickles the entire Arrow table, making a second data-sized allocation.
+        fingerprint.update(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        fingerprint.update(b"\n")
+        rows.append(row)
+        chars += sum(map(len, row.values()))
+        if chars >= _PREFERENCE_BATCH_CHARS or len(rows) >= 1024:
+            batches.append(pa.RecordBatch.from_pylist(rows, schema=schema))
+            rows.clear()
+            chars = 0
+    if rows:
+        batches.append(pa.RecordBatch.from_pylist(rows, schema=schema))
+        rows.clear()
+    if not batches:
         raise PreferenceSchemaError(f"preference file contains no records: {source}")
-    for name in ("id", "attack_goal", "witness"):
-        if all(value is None for value in columns[name]):
-            del columns[name]
-
-    try:
-        from datasets import Dataset
-    except ImportError as error:  # pragma: no cover - installation error path
-        raise RuntimeError(
-            "load_preference_dataset requires the 'datasets' package"
-        ) from error
-    return Dataset.from_dict(columns)
+    table = pa.Table.from_batches(batches)
+    del batches, seen_ids
+    table = table.select([name for name in fields if table[name].null_count < len(table)])
+    return Dataset(table, fingerprint=fingerprint.hexdigest())
 
 
 def _retained_prompt_length(prompt_length, response_length, max_length, truncate_prompt):
@@ -462,7 +456,7 @@ class BenignReferenceCollator:
     ) -> dict[str, torch.Tensor]:
         return self._collate(features)
 
-    def _collate(self, features, *, same_reference=False, chosen_only=False):
+    def _collate(self, features, *, same_reference=False, chosen_only=False, read_tokens=None):
         import numpy as np
         import torch
 
@@ -475,15 +469,17 @@ class BenignReferenceCollator:
         if not same_reference:
             blocks.update(reference_chosen=[], reference_rejected=[])
 
+        prompt_tokens = self._tokenize if read_tokens is None else read_tokens
+        response_tokens = (self._tokenize_response if self.append_eos or read_tokens is None else read_tokens)
         for row_index, raw_feature in enumerate(features):
             example = validate_preference_record(
                 raw_feature, row_index=row_index,
                 allow_arbitrary_reference=self.allow_arbitrary_reference,
             )
-            attacked_prompt = self._tokenize(example.prompt)
-            clean_prompt = attacked_prompt if same_reference else self._tokenize(example.clean_prompt)
-            chosen = self._tokenize_response(example.chosen)
-            rejected = self._tokenize_response(example.rejected)
+            attacked_prompt = prompt_tokens(example.prompt)
+            clean_prompt = attacked_prompt if same_reference else prompt_tokens(example.clean_prompt)
+            chosen = response_tokens(example.chosen)
+            rejected = response_tokens(example.rejected)
 
             if self.max_prompt_length is not None:
                 prompt_lengths = {

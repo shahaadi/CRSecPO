@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import AbstractContextManager
 import hashlib
+import math
 from inspect import signature
 from pathlib import Path
 import statistics
@@ -24,6 +25,63 @@ _FORWARD_NAMES = (
     "reference_chosen",
     "reference_rejected",
 )
+
+
+_BATCH_KEYS = frozenset(f"{name}_{field}" for name in _FORWARD_NAMES
+                        for field in ("input_ids", "attention_mask", "labels"))
+# Recomputing a frozen LM head is worthwhile for large, gradient-bearing
+# response logits; smaller blocks use the standard single projection.
+_RECOMPUTE_HEAD_ELEMENTS = 64 * 1024 * 1024
+
+
+def _checkpoint_large_head(model, base, input_ids, attention_mask, labels, positions):
+    from peft import PeftModelForCausalLM
+    from transformers import LlamaForCausalLM, LlamaModel
+    from torch.utils.checkpoint import checkpoint
+
+    head = getattr(base, "lm_head", None)
+    if (type(model) not in (PeftModelForCausalLM, LlamaForCausalLM) or type(base) is not LlamaForCausalLM
+            or type(base.model) is not LlamaModel or type(head) is not torch.nn.Linear
+            or type(head.weight) is not torch.nn.Parameter or head.weight.requires_grad
+            or head.bias is not None or input_ids.device.type not in {"cpu", "cuda"}
+            or head.weight.device != input_ids.device or base.config.tie_word_embeddings
+            or head.weight is base.get_input_embeddings().weight or getattr(base, "hf_device_map", None)
+            or base.config.output_hidden_states or base.config.output_attentions or not base.config.return_dict):
+        return None
+    hooks = torch.nn.modules.module
+    modules = (model, base, base.model, head)
+    if (torch.compiler.is_compiling() or hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+            or hooks._global_backward_hooks or hooks._global_backward_pre_hooks
+            or any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                   or getattr(m, "_hf_hook", None) or ("forward" in m.__dict__ and not hasattr(m, "_original_forward"))
+                   for m in modules)):
+        return None
+    device = input_ids.device.type
+    hidden = None
+    amp_enabled, amp_dtype = False, None
+
+    def capture(_module, _args, output):
+        nonlocal hidden, amp_enabled, amp_dtype
+        hidden = output.last_hidden_state
+        amp_enabled = torch.is_autocast_enabled(device)
+        amp_dtype = torch.get_autocast_dtype(device)
+
+    with base.model.register_forward_hook(capture):
+        # Preserve the normal decoder, PEFT context, and output dtype chosen
+        # by the model wrapper, while skipping its now-deferred projection.
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False,
+                        logits_to_keep=positions[:0])
+    output_dtype = outputs.logits.dtype
+    features = hidden[:, positions, :]
+
+    def score(features):
+        # Use the same projection shape, precision and padded reduction as the
+        # regular selective forward. Only this deterministic head is replayed.
+        with torch.autocast(device, enabled=amp_enabled, dtype=amp_dtype):
+            logits = head(features)
+        return selected_sequence_logps(logits.to(output_dtype), labels, positions)
+
+    return checkpoint(score, features, use_reentrant=False, preserve_rng_state=False)
 
 
 def _selective_llama(model):
@@ -69,10 +127,17 @@ def model_sequence_logps(
     """Run a causal-LM forward pass and sum response-token log-probabilities."""
 
     positions = None
-    if selective_logits and _selective_llama(model) is not None:
+    base = _selective_llama(model) if selective_logits else None
+    if base is not None:
         positions = _response_positions(labels)
         if not positions.numel():
             raise ValueError("no response tokens to score")
+        vocab = getattr(getattr(base, "config", None), "vocab_size", 0)
+        if (model.training and torch.is_grad_enabled() and
+                input_ids.shape[0] * positions.numel() * vocab >= _RECOMPUTE_HEAD_ELEMENTS):
+            scores = _checkpoint_large_head(model, base, input_ids, attention_mask, labels, positions)
+            if scores is not None:
+                return scores
     options = {} if positions is None else {"logits_to_keep": positions}
     outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **options)
     if not hasattr(outputs, "logits"):
@@ -133,7 +198,7 @@ class SecPOTrainer(Trainer):
                  benchmark_policy_pairs=False, policy_pair_max_tokens=4096, selective_logits=False,
                  eval_baseline_batch_size=None, eval_policy_pair_batching=False,
                  reference_first=False, **kwargs: Any) -> None:
-        if not isinstance(beta, (int, float)) or isinstance(beta, bool) or beta <= 0:
+        if not isinstance(beta, (int, float)) or isinstance(beta, bool) or not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"beta must be positive, got {beta!r}")
         self.beta = float(beta)
         self.cache_reference_eval = cache_reference_eval
@@ -149,15 +214,23 @@ class SecPOTrainer(Trainer):
         self._eval_fused_verified = False
         super().__init__(*args, **kwargs)
         self._reference_first = reference_first and _stateless_llama_reference(self.model)
+        self.model_accepts_loss_kwargs = True
+
+    def _get_num_items_in_batch(self, batch_samples, device):
+        if not batch_samples:
+            return None
+        count = sum(batch["policy_chosen_labels"].shape[0] for batch in batch_samples)
+        if getattr(self.args, "average_tokens_across_devices", False) and self.accelerator.num_processes > 1:
+            # Distributed gradients are averaged, so divide by the average
+            # rank's pair count to obtain the global mean even on short batches.
+            counts = self.accelerator.gather(torch.tensor([count], device=device))
+            return counts.float().mean()
+        return count
 
     @staticmethod
     def _validate_inputs(inputs: dict[str, Any]) -> None:
-        expected = {
-            f"{name}_{suffix}"
-            for name in _FORWARD_NAMES
-            for suffix in ("input_ids", "attention_mask", "labels")
-        }
-        missing = expected - set(inputs)
+        expected = _BATCH_KEYS
+        missing = expected - inputs.keys()
         if missing:
             raise ValueError(f"SecPO batch is missing tensors: {sorted(missing)}")
         unexpected = set(inputs) - expected
@@ -311,9 +384,8 @@ class SecPOTrainer(Trainer):
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Return the mean sigmoid SecPO loss for ``transformers.Trainer``."""
 
-        del num_items_in_batch  # SecPO is defined as a mean over preference pairs.
         output = self.compute_secpo_output(model, inputs)
-        loss = output.losses.mean()
+        loss = output.losses.mean() if num_items_in_batch is None else output.losses.sum() / num_items_in_batch
         if not return_outputs:
             return loss
         return loss, {

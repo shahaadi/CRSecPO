@@ -30,6 +30,10 @@ def verified_status(path, checkpoint, split, config_path, applied_path, *, inclu
     from secpo.crsecpo.evaluation import (_checkpoint_identity, _configured_victim, _hash, _judge_template_sha256, _validate_checkpoint_config,
                                           _verify_protocol, checked_evaluation_rows, summarize_evaluation, validate_test_rows)
 
+    from dataclasses import asdict
+    from secpo.crsecpo.inference import GenerationConfig
+    from secpo.crsecpo.prompts import RUBRIC
+
     config = json.loads(Path(config_path).read_bytes())
     applied = json.loads(Path(applied_path).read_bytes())
     # A restored experiment may keep the same adapter at a new location. Its
@@ -40,6 +44,18 @@ def verified_status(path, checkpoint, split, config_path, applied_path, *, inclu
     if _hash(config) != _hash(applied):
         raise ValueError("generated evaluation config differs from the applied config")
     protocol = _verify_protocol(path.parent)
+    if "seed" in config and config["seed"] != protocol["seed"]:
+        raise CheckpointMismatch("configured evaluation seed differs from the published protocol")
+    for key, published in (("generation", "generation_config"), ("judge_generation", "judge_config")):
+        if key in config and asdict(GenerationConfig(**config[key])) != protocol[published]:
+            raise CheckpointMismatch(f"configured {key} differs from the published protocol")
+    if "judge_model" in config and (config["judge_model"] != protocol["judge"]["model"]
+                                     or _hash(config.get("rubric", RUBRIC)) != protocol["rubric_sha256"]):
+        raise JudgeTemplateMismatch("configured judge or rubric differs from the published protocol")
+    if "judge_max_completion_tokens" in protocol:
+        from secpo.crsecpo.openai_judge import DEFAULT_MAX_COMPLETION_TOKENS
+        if protocol["judge_max_completion_tokens"] != config.get("judge_max_completion_tokens", DEFAULT_MAX_COMPLETION_TOKENS):
+            raise CheckpointMismatch("configured hosted judge budget differs from the published protocol")
     if protocol.get("judge_template_sha256") != _judge_template_sha256():
         raise JudgeTemplateMismatch("saved grades use a different judge template; set EVAL_REGRADE=1 to regrade the saved answers")
     candidates = validate_test_rows(load_jsonl(split))
@@ -82,7 +98,8 @@ def verified_status(path, checkpoint, split, config_path, applied_path, *, inclu
     # Older protocols use separate attempt keys and the existing adoption path
     # already runs generation for any unfinished answers.
     if include_unfinished:
-        return (*status, unfinished if protocol.get("compact_answers") else 0)
+        return (*status, unfinished if protocol.get("compact_answers") else 0,
+                protocol.get("judge_max_completion_tokens", "unknown"))
     return status
 
 

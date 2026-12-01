@@ -131,3 +131,64 @@ def test_frozen_scores_bound_vocabulary_buffers_and_preserve_causal_layout(monke
                     actual = _token_logps(logits, ids)
                 assert len(sizes) > 1 and max(sizes) <= budget
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_checkpointed_frozen_head_matches_exact_scores_gradients_and_rng(monkeypatch):
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from secpo import trainer as training
+
+    torch.manual_seed(7)
+    v = 113
+    model = get_peft_model(LlamaForCausalLM(LlamaConfig(vocab_size=v, hidden_size=16,
+        intermediate_size=32, num_attention_heads=2, num_key_value_heads=2, num_hidden_layers=1)),
+        LoraConfig(r=2, lora_alpha=4, lora_dropout=.25, target_modules=["q_proj", "v_proj"],
+                   task_type=TaskType.CAUSAL_LM)).train()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=.02)
+    ids = torch.arange(64).reshape(2, 32)
+    labels = torch.full_like(ids, IGNORE_INDEX)
+    labels[0, 4:20] = ids[0, 4:20]
+    labels[1, 12:30] = ids[1, 12:30]
+    kwargs = dict(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels,
+                  selective_logits=True)
+    params = [p for p in model.parameters() if p.requires_grad]
+    for amp in (False, True):
+        results = []
+        for limit in (1 << 20, 1):
+            monkeypatch.setattr(training, "_RECOMPUTE_HEAD_ELEMENTS", limit)
+            saved = []
+            def pack(t):
+                if t.ndim == 3 and t.shape[-1] == v:
+                    saved.append(t.numel())
+                return t
+            torch.manual_seed(42)
+            with torch.autocast("cpu", enabled=amp, dtype=torch.bfloat16):
+                with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                    scores = training.model_sequence_logps(model, **kwargs)
+                grads = torch.autograd.grad(scores.sum(), params)
+            results.append((scores, grads, torch.random.get_rng_state(), saved))
+        assert results[0][3] and not results[1][3]
+        assert torch.equal(results[0][0], results[1][0])
+        for before, after in zip(results[0][1], results[1][1], strict=True):
+            assert torch.equal(before, after)
+        assert torch.equal(results[0][2], results[1][2])
+
+def test_pair_loss_weights_short_microbatches_by_their_pair_count():
+    from types import SimpleNamespace
+    from secpo.trainer import SecPOTrainer
+
+    trainer = object.__new__(SecPOTrainer)
+    trainer.args = SimpleNamespace(average_tokens_across_devices=False)
+    p = torch.tensor(0.5, requires_grad=True)
+    trainer.compute_secpo_output = lambda model, batch: SimpleNamespace(losses=p * batch["scores"])
+    batches = [{"policy_chosen_labels": torch.zeros(n, 2), "scores": torch.tensor(scores)}
+               for n, scores in [(2, [1., 2.]), (1, [8.])]]
+    count = trainer._get_num_items_in_batch(batches, None)
+    assert count == 3
+    result = sum(trainer.compute_loss(None, b, num_items_in_batch=count) for b in batches)
+    expected = (torch.cat([b["scores"] for b in batches]) * p).mean()
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(torch.autograd.grad(result, p)[0], torch.autograd.grad(expected, p)[0])

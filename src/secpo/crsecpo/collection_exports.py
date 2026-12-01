@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
+from typing import Any
 
-from .artifact_versions import (VERSION_SUFFIX, committed_version, is_version_view,
+from .artifact_versions import (VERSION_SUFFIX, _has_stored_members, committed_version, copy_version_member,
+                                discard_interrupted_staging, has_regular_members, is_version_view, version_fingerprint, version_root,
                                 logical_artifact_path, publish_version, version_view_target)
 from .prompts import digest
-from .json_io import atomic_write_json, atomic_write_jsonl, logical_jsonl_sha256, read_jsonl_bytes, sha256
+from .json_io import (atomic_write_json, atomic_write_jsonl, copy_jsonl_bytes, encode_jsonl_row, has_chunked_journal,
+                      logical_jsonl_sha256, read_jsonl_bytes, sha256)
 
 EXPORT_SCHEMA = "crsecpo-collection-exports-v1"
 
@@ -230,7 +235,7 @@ def reserve_collection_exports(pairs_path, outcomes_path, *, prepare_manifest):
         return manifest
 
 
-def write_standalone_export(rows, path, *, verify_source=None):
+def write_standalone_export(rows, path, *, verify_source=None, return_sha256=False):
     validate_data_path(path)
     path = logical_artifact_path(path)
     with lock_data_paths(path):
@@ -240,7 +245,86 @@ def write_standalone_export(rows, path, *, verify_source=None):
             raise ValueError(f"standalone export would overwrite a paired collection: {path}")
         if current.get("role") != "standalone":
             atomic_write_json(export_reservation_path(path), {"role": "standalone"})
-        atomic_write_jsonl(rows, path, before_replace=verify_source)
+        return atomic_write_jsonl(rows, path, before_replace=verify_source, return_sha256=return_sha256)
+
+
+def _record_bytes(record):
+    # Match atomic_write_json's UTF-8 encoding for the version fingerprint.
+    return (json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+@dataclass
+class _JSONLPrefix:
+    source: Path
+    size: int
+    row_count: int
+    checksum: Any
+    complete: bool
+
+    def stage(self, rows, destination):
+        copy_version_member(self.source, destination)
+        checksum = self.checksum.copy()
+        if not self.complete:
+            # Keep independent bytes, including on filesystems without reflinks.
+            # Publication hashes the complete staged file against this digest.
+            with destination.open("r+b") as handle:
+                handle.seek(self.size)
+                handle.truncate()
+                for index in range(self.row_count, len(rows)):
+                    line = encode_jsonl_row(rows[index])
+                    handle.write(line)
+                    checksum.update(line)
+        return checksum.hexdigest()
+
+
+def _matching_jsonl(path, rows):
+    if not isinstance(rows, (list, tuple)):
+        return None  # Do not consume one-shot iterables before staging.
+    checksum = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stored:
+        for index, row in enumerate(rows):
+            line = encode_jsonl_row(row)
+            if stored.read(len(line)) != line:
+                break
+            size += len(line)
+            checksum.update(line)
+        else:
+            index = len(rows)
+            if not stored.read(1):
+                return _JSONLPrefix(path, size, index, checksum, True)
+        # Copying a long verified prefix avoids encoding the same rows twice.
+        # Early differences and small files are cheaper to write from scratch.
+        if size >= 1024 * 1024 and size >= os.fstat(stored.fileno()).st_size // 2:
+            return _JSONLPrefix(path, size, index, checksum, False)
+    return None
+
+
+def _matching_collection(anchor, views, members, files, manifest_hash):
+    """Identify independently reusable JSONL members, or an entire verified generation."""
+    version = committed_version(anchor)
+    if (version is None or not has_regular_members(version, views.values()) or
+            any(not path.is_symlink() or os.readlink(path) != version_view_target(anchor, path, name)
+                for path, name in views.items())):
+        return False, {}
+    matches = {}
+    try:
+        for role, rows in members:
+            path = version / (role + ".jsonl")
+            match = _matching_jsonl(path, rows)
+            if match is not None:
+                matches[role] = match
+        if len(matches) != len(members) or any(not match.complete for match in matches.values()):
+            return False, matches
+        hashes = {role: match.checksum.hexdigest() for role, match in matches.items()}
+        expected = _record_bytes(_completion_record(files, hashes, manifest_hash))
+        if (version / "record.json").read_bytes() != expected:
+            return False, matches
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return False, {}
+    digests = {role + ".jsonl": bytes.fromhex(value) for role, value in hashes.items()}
+    digests["record.json"] = hashlib.sha256(expected).digest()
+    return version_fingerprint(digests) == version.name.split("-", 1)[0], matches
 
 
 def write_collection_exports(pairs, outcomes, pairs_path, outcomes_path, *, manifest=None, verify_source=None):
@@ -260,11 +344,21 @@ def write_collection_exports(pairs, outcomes, pairs_path, outcomes_path, *, mani
         files = _reserve_collection_exports(pairs_path, outcomes_path, manifest_hash=manifest_hash)
         views = {pairs_path: "pairs.jsonl", outcomes_path: "outcomes.jsonl", record_path: "record.json"}
 
+        members = (("pairs", pairs), ("outcomes", outcomes))
+        unchanged, matches = _matching_collection(pairs_path, views, members, files, manifest_hash)
+
         def write_files(stage):
-            atomic_write_jsonl(pairs, stage / "pairs.jsonl")
-            atomic_write_jsonl(outcomes, stage / "outcomes.jsonl")
-            hashes = {role: sha256(stage / f"{role}.jsonl") for role in ("pairs", "outcomes")}
-            atomic_write_json(stage / "record.json", _completion_record(files, hashes, manifest_hash))
+            hashes = {}
+            for role, rows in members:
+                destination = stage / (role + ".jsonl")
+                if role in matches:
+                    hashes[role] = matches[role].stage(rows, destination)
+                else:
+                    hashes[role] = atomic_write_jsonl(rows, destination, return_sha256=True)
+            record = _completion_record(files, hashes, manifest_hash)
+            atomic_write_json(stage / "record.json", record)
+            return {**{role + ".jsonl": value for role, value in hashes.items()},
+                    "record.json": hashlib.sha256(_record_bytes(record)).hexdigest()}
 
         def verify_legacy(stage):
             legacy = json.loads((stage / "record.json").read_text(encoding="utf-8"))
@@ -280,6 +374,10 @@ def write_collection_exports(pairs, outcomes, pairs_path, outcomes_path, *, mani
             if manifest is not None and json.loads(manifest_file.read_text(encoding="utf-8")) != manifest:
                 raise ValueError(f"collection manifest changed before publishing: {manifest_file}")
 
+        if unchanged:
+            discard_interrupted_staging(version_root(pairs_path), views.values())
+            check()
+            return
         publish_version(pairs_path, views, write_files, legacy=verify_legacy, verify_source=check)
 
 
@@ -295,7 +393,7 @@ def collection_input_path(path):
     return path
 
 
-def _paired_export_binding(path, role):
+def _paired_export_binding(path, role, watch=lambda *paths: None):
     """Pin both exports and their checksums to a single completion record."""
     record_path = export_record_path(path)
     reference_path = export_reference_path(path)
@@ -313,7 +411,11 @@ def _paired_export_binding(path, role):
     anchor = record_path.with_name(record_path.name.removesuffix(suffix))
     version = committed_version(anchor)
     record_file = version / "record.json" if version is not None else record_path
-    record = json.loads(record_file.read_text(encoding="utf-8"))
+    watch(anchor, record_path, record_file)
+    if version is not None and not _has_stored_members(version, ("pairs.jsonl", "outcomes.jsonl", "record.json")):
+        raise ValueError("corrupt committed artifact version")
+    record_bytes = record_file.read_bytes()
+    record = json.loads(record_bytes.decode("utf-8"))
     files = {name: logical_artifact_path(record_path.parent / record["files"][name])
              for name in ("pairs", "outcomes")}
     if (record["schema_version"] != EXPORT_SCHEMA or
@@ -321,15 +423,24 @@ def _paired_export_binding(path, role):
         raise ValueError("invalid collection export binding")
     counterpart = export_reference_path(files["outcomes"])
     expected = os.path.relpath(record_path, counterpart.parent)
+    watch(counterpart)
     if json.loads(counterpart.read_text(encoding="utf-8")).get("completion") != expected:
         raise ValueError("invalid outcomes export reference")
     if "manifest_sha256" in record:
         manifest_file = collection_manifest_path(files["pairs"])
+        watch(manifest_file)
         if digest(json.loads(manifest_file.read_text(encoding="utf-8"))) != record["manifest_sha256"]:
             raise ValueError("collection manifest does not match the export record")
     hashes = record["sha256"]
     if hashes is None:
         raise ValueError("collection exports have not completed")
+    if version is not None:
+        if set(hashes) != {"pairs", "outcomes"}:
+            raise ValueError("invalid collection member hashes")
+        digests = {role + ".jsonl": bytes.fromhex(value) for role, value in hashes.items()}
+        digests["record.json"] = hashlib.sha256(record_bytes).digest()
+        if version_fingerprint(digests) != version.name.split("-", 1)[0]:
+            raise ValueError("corrupt committed artifact version")
     return files, hashes, version
 
 
@@ -359,9 +470,12 @@ def collection_export_sha256(path, role):
     return _read_collection_export(path, role, hash_only=True)
 
 
-def _read_collection_export(path, role, *, hash_only):
+def _read_collection_export(path, role, *, hash_only, open_member=None, watch=lambda *paths: None, other_digest=logical_jsonl_sha256):
     path = collection_input_path(path)
+    watch(path, export_record_path(path), export_reference_path(path), export_reservation_path(path), collection_manifest_path(path))
     def read(member, *, raw_gzip=False):
+        if open_member is not None:
+            return open_member(member, raw_gzip)
         if hash_only:
             return sha256(member) if raw_gzip else logical_jsonl_sha256(member)
         return member.read_bytes() if raw_gzip else read_jsonl_bytes(member)
@@ -388,7 +502,7 @@ def _read_collection_export(path, role, *, hash_only):
         return payload
 
     try:
-        files, hashes, version = _paired_export_binding(path, role)
+        files, hashes, version = _paired_export_binding(path, role, watch)
         other_role = "outcomes" if role == "pairs" else "pairs"
         if version is not None:
             payload = read(version / f"{role}.jsonl")
@@ -400,8 +514,65 @@ def _read_collection_export(path, role, *, hash_only):
                 raise ValueError("collection export has no committed generation")
             other_path = files[other_role]
         actual = payload if hash_only else hashlib.sha256(payload).hexdigest()
-        if actual != hashes[role] or logical_jsonl_sha256(other_path) != hashes[other_role]:
+        if actual != hashes[role] or other_digest(other_path) != hashes[other_role]:
             raise ValueError("collection exports do not match their completion record")
     except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Cannot use collection {role} at {path}: {error}. Resume collection.") from error
     return payload
+
+
+@contextmanager
+def verified_collection_file(path, role):
+    """Yield seekable verified bytes and their digest, binding the source throughout use."""
+    snapshots, archived = {}, {}
+    def identity(path):
+        try:
+            item = path.stat()
+        except FileNotFoundError:
+            return None
+        return item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns
+
+    def watch(*paths):
+        for item in paths:
+            if item not in snapshots:
+                snapshots[item] = identity(item)
+
+    def logical_archive(member):
+        return not member.is_file() or has_chunked_journal(member) or member.name == "results.jsonl"
+
+    def check():
+        if any(identity(item) != before for item, before in snapshots.items()) or any(
+                logical_jsonl_sha256(item) != expected for item, expected in archived.items()):
+            raise ValueError(f"collection input changed during preparation: {path}")
+
+    watch(Path(path))
+    with ExitStack() as stack:
+        handle = None
+        def open_member(member, raw_gzip):
+            nonlocal handle
+            watch(member)
+            if not raw_gzip and logical_archive(member):
+                handle = stack.enter_context(tempfile.TemporaryFile("w+b"))
+                copy_jsonl_bytes(member, handle)
+                handle.seek(0)
+                checksum = hashlib.file_digest(handle, "sha256").hexdigest()
+                archived[member] = checksum
+            else:
+                handle = stack.enter_context(member.open("rb"))
+                checksum = hashlib.file_digest(handle, "sha256").hexdigest()
+            handle.seek(0)
+            return checksum
+
+        def other_digest(member):
+            watch(member)
+            checksum = logical_jsonl_sha256(member)
+            if logical_archive(member):
+                archived[member] = checksum
+            return checksum
+
+        checksum = _read_collection_export(path, role, hash_only=True, open_member=open_member,
+                                           watch=watch, other_digest=other_digest)
+        if any(identity(item) != before for item, before in snapshots.items()):
+            raise ValueError(f"collection input changed during preparation: {path}")
+        yield handle, checksum
+        check()

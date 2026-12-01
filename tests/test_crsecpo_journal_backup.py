@@ -87,13 +87,13 @@ def test_growth_reuses_sealed_chunks_and_checks_prefix_edits(pair_journal, monke
     writes.clear()
     with source.open("ab") as handle:
         handle.write(b" grows")
-    open_path = Path.open
+    open_path = chunks._open_regular
     with monkeypatch.context() as patch:
         def forbid_remote_prefix_read(path, *args, **kwargs):
             if path.suffix == ".chunk":
                 pytest.fail(f"Warm append reread sealed chunk {path}")
             return open_path(path, *args, **kwargs)
-        patch.setattr(Path, "open", forbid_remote_prefix_read)
+        patch.setattr(chunks, "_open_regular", forbid_remote_prefix_read)
         chunks.publish_journal(source, remote, verify_existing=False)
     assert writes == [10]
     assert restored(remote) == source.read_bytes()
@@ -250,3 +250,49 @@ def test_chunk_paths_cannot_escape_store(pair_journal):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="Invalid journal backup manifest"):
         restored(remote)
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "fifo"])
+def test_journal_replaced_while_opening_preserves_previous_backup(pair_journal, monkeypatch, replacement):
+    import os
+    source, remote = pair_journal
+    source.write_bytes(b"last complete publication")
+    chunks.publish_journal(source, remote)
+    source.write_bytes(b"new bytes")
+    handle = chunks._open_regular
+
+    def rotate(path):
+        if path == source:
+            path.unlink()
+            if replacement == "symlink":
+                other = source.with_suffix(".different")
+                other.write_bytes(b"unrelated file")
+                path.symlink_to(other)
+            else:
+                os.mkfifo(path)
+        return handle(path)
+
+    monkeypatch.setattr(chunks, "_open_regular", rotate)
+    with pytest.raises((OSError, ValueError)):
+        chunks.publish_journal(source, remote)
+    assert restored(remote) == b"last complete publication"
+
+
+@pytest.mark.skipif(not shutil.which("rsync"), reason="Drive mirroring requires rsync")
+def test_mirror_ignores_unpublished_adapter_and_only_sweep_locks(tmp_path):
+    source, remote = tmp_path / "local", tmp_path / "mirror"
+    unpublished = source / "checkpoints/.crsecpo-final-temporary/adapter_model.safetensors"
+    lock = source / "checkpoints/.sft.training.lock"
+    heldout = source / "eval/stage4.lock"
+    retained = source / "checkpoints/sft/adapter_model.safetensors"
+    for path in (unpublished, lock, heldout, retained):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+    assert set(mirror._snapshot(source, "backup")) == {str(retained.relative_to(source))}
+    mirror.mirror("backup", source, remote)
+    assert (remote / retained.relative_to(source)).read_bytes() == b"fixture"
+    assert all(not (remote / p.relative_to(source)).exists() for p in (unpublished, lock, heldout))
+    for a, b in ((source, source), (source, source / "unexpected"), (source / "nested", source)):
+        with pytest.raises(ValueError, match="separate directories"):
+            mirror.mirror("backup", a, b)
+    assert not (source / "unexpected").exists()

@@ -13,9 +13,8 @@ Env in: REPO_ROOT, CFG_DIR, MODEL_ID, MODEL_REVISION, TRAIN_OUT, FROZEN_DIR,
 import json, os
 from pathlib import Path
 
-from secpo.crsecpo.json_io import atomic_write_json
 from secpo.crsecpo.inference import ModelSpec
-from _model_settings import apply_model_settings
+from _model_settings import apply_model_settings, write_generated_config
 
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
@@ -103,5 +102,5 @@ for env_key, config_key, cast in (("TRAIN_BETA", "beta", float),
 
 # Preserve the existing choice when resuming a run made before rotation.
 template["save_total_limit"] = saved.get("save_total_limit") if saved is not None else 2
-atomic_write_json(out, template, sort_keys=False)
+write_generated_config(out, template)
 print("wrote", out)

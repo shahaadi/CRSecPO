@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 import uuid
 
+from .collection_exports import lock_data_paths
 from .evaluation import _backend_from_config, grade_deferred_evaluation, write_validation_counts
 from .json_io import atomic_write_json
 
@@ -29,6 +30,20 @@ def submit_validation_arm(queue, arm, config):
 
 def drain(queue, *, parent=None, poll_interval=0.15):
     queue = Path(queue)
+    with lock_data_paths(queue / "grade_worker"):
+        _drain(queue, parent, poll_interval)
+
+
+def _finish_test_job(done):
+    destination = Path(json.loads(done.read_text())["destination"])
+    (destination / "test_answers.json").unlink(missing_ok=True)
+    done.unlink()
+
+
+def _drain(queue, parent, poll_interval):
+    # A completed marker survives interruption during snapshot retirement.
+    for done in queue.glob("*.graded"):
+        _finish_test_job(done)
     backend = backend_key = None
     original_cache = os.environ.get("CRSECPO_JUDGE_CACHE")
     while True:
@@ -72,9 +87,11 @@ def drain(queue, *, parent=None, poll_interval=0.15):
             report = grade_deferred_evaluation(destination, backend, validation=validation)
             if validation:
                 write_validation_counts(destination, report)
+                job.unlink()
             else:
-                (destination / "test_answers.json").unlink()
-            job.unlink()
+                done = job.with_suffix(".graded")
+                job.replace(done)
+                _finish_test_job(done)
         if finished:
             (queue / "drained").touch()
             return

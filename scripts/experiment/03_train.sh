@@ -101,9 +101,7 @@ all_arms_complete() {
   for method in sft dpo crsecpo; do
     [ -s "$TRAIN_OUT/$method/trainer_state.json" ] || return 1
   done
-  for method in sft dpo crsecpo; do
-    [ "$(python -m secpo.crsecpo.sweep_storage resume-source "$TRAIN_OUT/$method")" = complete ] || return 1
-  done
+  python -m secpo.crsecpo.sweep_storage all-complete "$TRAIN_OUT"
 }
 
 train_arm() {
@@ -121,14 +119,17 @@ train_arm() {
   else
     # Keep losses and judgments from interrupted runs that never saved a checkpoint.
     if [ -d "${OUT}" ]; then
-      archive="$(mktemp -d "${TRAIN_OUT}/${METHOD}.interrupted.XXXXXX")"
-      if [ -n "${DRIVE_BACKUP:-}" ] && [ -d "$DRIVE_BACKUP/checkpoints/$METHOD" ]; then
-        backup_archive="$DRIVE_BACKUP/checkpoints/${archive##*/}"
-        mkdir -p "$backup_archive"
-        mv "$DRIVE_BACKUP/checkpoints/$METHOD" "$backup_archive/run"
-      fi
-      mv "${OUT}" "${archive}/run"
-      echo "--- ${METHOD}: preserved previous progress at ${archive}/run ---"
+      # Direct trainers and sweep drivers share this stable lock. Verify the
+      # full training identity before moving previous losses or paid grades.
+      (
+        exec 9>>"${TRAIN_OUT}/.${METHOD}.training.lock"
+        python -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+        train_method "${METHOD}" --prepare >/dev/null
+        backup_archive=""
+        if [ -n "${DRIVE_BACKUP:-}" ]; then backup_archive="$DRIVE_BACKUP/checkpoints/$METHOD"; fi
+        archive="$(python -m secpo.crsecpo.sweep_storage archive-interrupted "$OUT" "$backup_archive")"
+        echo "--- ${METHOD}: preserved previous progress at ${archive} ---"
+      )
     fi
     echo "--- ${METHOD}: training from scratch ---"
     train_method "${METHOD}"

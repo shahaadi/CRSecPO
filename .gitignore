@@ -10,6 +10,8 @@ dist/
 *.egg-info/
 
 outputs/
+/experiment_out_75_10_15/
+/crsecpo_out/
 CRSecPO Dataset Filtering/
 checkpoints/
 logs/
@@ -20,14 +22,12 @@ adaptive_runs/
 wandb/
 
 data/*
-!data/README.md
-!data/DATASET_CARD.md
-!data/dtap_qwen36_non_vm_tasks.jsonl
-!data/example_preferences.jsonl
-!data/qwen36_offline_dataset/
-!data/qwen36_offline_dataset/**
 !data/crsecpo_preview/
-!data/crsecpo_preview/**
+data/crsecpo_preview/*
+!data/crsecpo_preview/train.jsonl
+!data/crsecpo_preview/validation.jsonl
+!data/crsecpo_preview/test.jsonl
+!data/crsecpo_preview/preview_manifest.json
 
 *.env
 *.key

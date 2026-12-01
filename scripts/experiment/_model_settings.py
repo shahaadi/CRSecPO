@@ -51,3 +51,14 @@ def apply_model_settings(config, previous=None, *, training_run=None):
                 if key in previous:
                     config[key] = previous[key]
     config.update(model=model, judge_model=judge)
+
+def write_generated_config(path, config):
+    """Keep the current config and mirror timestamps when its bytes already match."""
+    from secpo.crsecpo.json_io import atomic_write_json
+    payload = (json.dumps(config, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    try:
+        if not path.is_symlink() and path.read_bytes() == payload:
+            return
+    except FileNotFoundError:
+        pass
+    atomic_write_json(path, config, sort_keys=False)

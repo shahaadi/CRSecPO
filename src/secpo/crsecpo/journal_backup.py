@@ -24,6 +24,13 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _HELD = threading.local()
 
 
+def separate_trees(source, destination):
+    source, destination = Path(source).resolve(), Path(destination).resolve()
+    if source.is_relative_to(destination) or destination.is_relative_to(source):
+        raise ValueError(f"Backup and work must be separate directories: {source}, {destination}")
+    return source, destination
+
+
 def is_active_journal(relative_path, mode="backup"):
     path = Path(relative_path)
     if mode == "shared_teacher":
@@ -106,6 +113,17 @@ def chunk_backup_sha256(journal):
         return bytes.fromhex(_read_manifest(journal)["sha256"])
 
 
+@contextmanager
+def _open_regular(path):
+    # Never follow an entry rotated to a symlink or wait on a replacement FIFO.
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(path, "rb", opener=opener) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(f"Expected a regular journal backup file: {path}")
+        yield handle
+
+
 def _blocks(journal, manifest):
     store = manifest_path(journal).parent
     remaining = manifest["size"]
@@ -116,7 +134,7 @@ def _blocks(journal, manifest):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != length:
             raise ValueError(f"Invalid journal backup chunk: {path}")
-        with path.open("rb") as handle:
+        with _open_regular(path) as handle:
             data = handle.read(length)
         if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Journal backup checksum mismatch: {path}")
@@ -230,7 +248,7 @@ def publish_journal(source, journal, *, verify_existing=True):
         block = previous["chunk_size"] if previous else CHUNK_SIZE
         old_chunks = set(previous["chunks"]) if previous else set()
         store.mkdir(parents=True, exist_ok=True)
-        with source.open("rb") as handle:
+        with _open_regular(source) as handle:
             initial = _file_version(os.fstat(handle.fileno()))
             whole, ids, offsets = _inventory(source, handle, initial[2], block)
             _verify_snapshot(source, handle, initial, whole.digest())
@@ -245,7 +263,7 @@ def publish_journal(source, journal, *, verify_existing=True):
                 if digest in old_chunks and info is not None and info.st_size == length:
                     if not verify_existing:
                         continue
-                    with chunk.open("rb") as cached:
+                    with _open_regular(chunk) as cached:
                         if hashlib.file_digest(cached, "sha256").hexdigest() == digest:
                             continue
                 handle.seek(offset)

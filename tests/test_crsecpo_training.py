@@ -260,7 +260,8 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     raw = dict(template, model_name_or_path=spec.model_id, model_revision=spec.model_revision,
                data_file=str(frozen / "train_pairs.jsonl"), output_dir=str(adapter),
                torch_dtype="float32", bf16=False, gradient_checkpointing=False, lora_r=2,
-               max_steps=1, per_device_train_batch_size=2, gradient_accumulation_steps=1, optim="adamw_torch")
+               max_steps=3, per_device_train_batch_size=1, gradient_accumulation_steps=1,
+               save_steps=1, save_total_limit=3, optim="adamw_torch")
     baseline = _training_config_snapshot(parse_training_config(raw))
     assert "tokenizer_id" not in baseline and "tokenizer_revision" not in baseline
     assert _training_config_snapshot(parse_training_config(dict(
@@ -272,7 +273,23 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     config_path.write_text(json.dumps(raw | spec.tokenizer_overrides()))
     main(["--config", str(config_path), "--freeze-pairs", "--data-file", source,
           "--output-dir", str(frozen), "--pair-limit", "2"])
-    main(["--config", str(config_path), "--method", "sft", "--output-dir", str(adapter)])
+    sweep = tmp_path / "scratch"
+    sweep.mkdir(mode=0o700)
+    monkeypatch.setenv("CRSECPO_SWEEP_SCRATCH", str(sweep))
+    train = ["--config", str(config_path), "--method", "sft", "--resume-only-checkpoints"]
+    main([*train, "--output-dir", str(adapter)])
+    interior = tmp_path / "interior"
+    main([*train, "--output-dir", str(interior), "--resume-from-checkpoint", str(adapter / "checkpoint-1")])
+    terminal = tmp_path / "terminal"
+    with monkeypatch.context() as recovery:
+        recovery.setattr("secpo.crsecpo.training._build_prepared_trainer",
+                         lambda *_a, **_k: pytest.fail("finished checkpoint reloaded a base model"))
+        main([*train, "--output-dir", str(terminal), "--resume-from-checkpoint", str(adapter / "checkpoint-3")])
+    for restored in (interior, terminal):
+        state = json.loads((restored / "trainer_state.json").read_text())
+        assert state["global_step"] == state["max_steps"] == 3
+        for name in ("adapter_model.safetensors", "tokenizer.json"):
+            assert (restored / name).read_bytes() == (adapter / name).read_bytes()
     manifest = json.loads((adapter / "training_manifest.json").read_text())
     for descriptor in (manifest, manifest["common_selection"], manifest["training_config"]):
         assert all(descriptor[key] == value for key, value in spec.tokenizer_overrides().items())
@@ -723,10 +740,18 @@ def run_manifest():
 
 
 def resume_checkpoint(path, *, weights="adapter_model.safetensors"):
+    from safetensors.torch import save_file
     path.mkdir(parents=True)
-    for name in ("trainer_state.json", "optimizer.pt", "scheduler.pt",
-                 "rng_state.pth", "adapter_config.json", weights):
-        (path / name).write_bytes(b"fixture")
+    step = int(path.name.rsplit("-", 1)[1])
+    (path / "trainer_state.json").write_text(json.dumps({"global_step": step, "max_steps": step, "epoch": 1.}))
+    (path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "target_modules": ["q_proj"]}))
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
+        torch.save({}, path / name)
+    state = {"q_proj.lora_A.weight": torch.ones(2, 8), "q_proj.lora_B.weight": torch.ones(8, 2)}
+    if weights.endswith(".safetensors"):
+        save_file(state, path / weights)
+    else:
+        torch.save(state, path / weights)
     return path
 
 
@@ -808,6 +833,31 @@ def test_resume_rejects_foreign_dataset_before_new_output_created(tmp_path):
     with pytest.raises(ValueError, match="differs"):
         guard_output(cfg, manifest, resume_from_checkpoint=str(checkpoint))
     assert not (tmp_path / "new").exists()
+
+
+def test_resume_checks_adapter_structure_and_step_number(tmp_path):
+    from safetensors.torch import save_file
+    from secpo.crsecpo.checkpoints import checkpoint_state
+    cp = resume_checkpoint(tmp_path / "checkpoint-1")
+    save_file({"q_proj.lora_A.weight": torch.ones(1, 4)}, cp / "adapter_model.safetensors")
+    with pytest.raises(ValueError, match="incomplete LoRA"):
+        checkpoint_state(cp)
+    (cp / "trainer_state.json").write_text(json.dumps({"global_step": 2, "max_steps": 2}))
+    with pytest.raises(ValueError, match="checkpoint number"):
+        checkpoint_state(cp)
+
+
+def test_relocated_best_checkpoint_and_exclusive_writer(tmp_path):
+    from secpo.crsecpo.training import _selected_checkpoint, _training_writer
+    best = resume_checkpoint(tmp_path / "arm" / "checkpoint-1")
+    last = resume_checkpoint(tmp_path / "arm" / "checkpoint-2")
+    state = {"global_step": 2, "max_steps": 2, "best_global_step": 1, "best_model_checkpoint": "/old/checkpoint-1"}
+    (best / "trainer_state.json").write_text(json.dumps({"global_step": 1, "max_steps": 2}))
+    assert _selected_checkpoint(last, state, SimpleNamespace(load_best_model_at_end=True), {}) == best
+    with _training_writer(last.parent):
+        with pytest.raises(ValueError, match="another trainer"):
+            with _training_writer(last.parent):
+                pass
 
 
 def test_cli_prepare_overrides_and_method_specific_default(tmp_path, monkeypatch):
@@ -1063,8 +1113,7 @@ def test_terminal_resume_publishes_checkpoint_without_training(tmp_path, monkeyp
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
     from secpo.crsecpo.training import _publish_terminal_checkpoint
     out = tmp_path / "dpo"
-    cp = out / "checkpoint-2"
-    cp.mkdir(parents=True)
+    cp = resume_checkpoint(out / "checkpoint-2")
     state = cp / "trainer_state.json"
     config = SimpleNamespace(output_dir=str(out), eval_data_file=None, load_best_model_at_end=False)
     manifest = dict(training_config=dict(num_train_epochs=0.5, per_device_train_batch_size=1,
@@ -1077,8 +1126,9 @@ def test_terminal_resume_publishes_checkpoint_without_training(tmp_path, monkeyp
     assert not _publish_terminal_checkpoint(cp, config, manifest, tokenizer, [])
     assert not (out / state.name).exists()
     state.write_text(json.dumps(dict(global_step=2, max_steps=2, epoch=0.8)))
-    for name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "optimizer.pt", "README.md"):
-        (cp / name).write_text(name)
+    torch.save({"fallback": torch.ones(1)}, cp / "adapter_model.bin")
+    (cp / "README.md").write_text("fixture")
+    original = {name: (cp / name).read_bytes() for name in ("adapter_model.safetensors", "adapter_model.bin")}
     if unsupported:
         import errno
         import fcntl
@@ -1097,7 +1147,7 @@ def test_terminal_resume_publishes_checkpoint_without_training(tmp_path, monkeyp
         assert (out / name).read_bytes() == (cp / name).read_bytes()
         assert not (out / name).samefile(cp / name)
         (out / name).write_bytes(b"new final")
-        assert (cp / name).read_text() == name
+        assert (cp / name).read_bytes() == original[name]
     assert (out / state.name).read_bytes() == state.read_bytes()
     assert not (out / "optimizer.pt").exists()
     assert (out / "tokenizer.json").read_text() == tokenizer.backend_tokenizer.to_str(pretty=False)
@@ -1196,8 +1246,9 @@ def test_batched_prepare_checks_each_completed_arm_with_one_tokenizer(tmp_path, 
     for method in arms:
         main(["--config", "fixture", "--method", method, "--prepare"])
         arm = Path(cfg.output_dir) / method
-        (arm / "adapter_config.json").write_text("{}")
-        (arm / "adapter_model.safetensors").write_bytes(b"weights")
+        from safetensors.torch import save_file
+        (arm / "adapter_config.json").write_text('{"peft_type":"LORA"}')
+        save_file({"weight": torch.ones(2)}, arm / "adapter_model.safetensors")
         (arm / "trainer_state.json").write_text(json.dumps({"epoch": 1, "global_step": 1, "max_steps": 1}))
     expected = [path.read_bytes() for path in paths]
     loaded.clear()
@@ -1266,3 +1317,33 @@ def test_frozen_references_resolve_once_per_export_and_preserve_inputs(tmp_path,
     invalid = {"metadata_ref": {"path": str(tmp_path / "absolute")}}
     with pytest.raises(ValueError, match="relative path"):
         list(shared.iter_rebased_generations([outcome, invalid], source, destination))
+
+
+def test_frozen_mixed_compact_jsonl_and_gzip_array_preserve_row_order(tmp_path):
+    import gzip
+    import hashlib
+    from secpo.crsecpo.prompts import digest
+    from secpo.crsecpo.training import freeze_pairs
+    records = [row(), row(id="other", family_id="other", target_policy="limited",
+                          selection_group="harmful_benign_framing")]
+    cfg = config(tmp_path, records)
+    defaults = {"deployment_system": records[1]["pair_metadata"].pop("deployment_system")}
+    records[1]["metadata_ref"] = {"path": "defaults.json", "sha256": digest(defaults)}
+    (tmp_path / "defaults.json").write_text(json.dumps({"pair_metadata_defaults": defaults}))
+    plain_path = Path(cfg.data_file)
+    plain_path.write_text("\n".join(json.dumps(item) for item in records) + "\n")
+    zipped = tmp_path / "pairs.json.gz"
+    with gzip.open(zipped, "wt", encoding="utf-8") as handle:
+        json.dump(records, handle, indent=2)
+    manifests = []
+    for source, destination in ((plain_path, "plain"), (zipped, "zipped")):
+        cfg.data_file = str(source)
+        result = freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=tmp_path / destination, pair_limit=2)
+        assert result["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        manifests.append(result)
+        cfg.data_file = str(tmp_path / destination / "train_pairs.jsonl")
+        restored, _, _ = prepare(cfg, "sft", tokenizer=Tokenizer(), require_selection=True)
+        assert [item["id"] for item in restored] == result["ordered_ids"]
+        assert all("metadata_ref" not in item for item in restored)
+    for key in ("ordered_ids", "output_sha256", "audit_sha256"):
+        assert manifests[0][key] == manifests[1][key]

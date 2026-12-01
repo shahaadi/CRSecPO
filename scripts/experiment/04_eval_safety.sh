@@ -13,6 +13,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
 
+# Serialize recovery, grade submission and publication swaps for this variant.
+exec 9>>"${EVAL_DIR}/stage4.lock"
+python -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+
 echo "== Stage 4: safety evaluation on test =="
 
 # Each checkpoint can take tens of minutes, so mirror the journals to the Drive
@@ -85,13 +89,13 @@ cleanup_evaluation() {
 }
 trap cleanup_evaluation EXIT
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  periodic_drive_backup backup_work & SYNC_PID=$!
+  periodic_drive_backup backup_work 9>&- & SYNC_PID=$!
 fi
 
 start_eval_worker() {
   EVAL_WORKER_DIR="$(mktemp -d /tmp/crse-eval.XXXXXX)"
   EVAL_SOCKET="$EVAL_WORKER_DIR/socket"
-  python -m secpo.crsecpo.eval_worker serve "$EVAL_SOCKET" &
+  python -m secpo.crsecpo.eval_worker serve "$EVAL_SOCKET" 9>&- &
   EVAL_PID=$!
   local poll
   for ((poll=0; poll<600; poll++)); do
@@ -141,7 +145,7 @@ run_hf_grade_repair() {
     fi
     # Open both pipes before starting Python. A failed interpreter startup then
     # closes the pipes, and the stage sees EOF instead of waiting for a reply.
-    python -u -m secpo.crsecpo.eval_worker repair-stdio "$$" <"$HF_REPAIR_DIR/requests" 3>"$HF_REPAIR_DIR/statuses" &
+    python -u -m secpo.crsecpo.eval_worker repair-stdio "$$" <"$HF_REPAIR_DIR/requests" 3>"$HF_REPAIR_DIR/statuses" 9>&- &
     HF_REPAIR_PID=$!
     exec 7>"$HF_REPAIR_DIR/requests" 8<"$HF_REPAIR_DIR/statuses" || return 1
     rm -rf "$HF_REPAIR_DIR"; HF_REPAIR_DIR=""
@@ -175,12 +179,12 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   echo "--- safety: ${ck} ---"
   # Skip (no model load) only if this checkpoint already finished under the SAME
   # config AND has nothing left to repair.
-  local status failed budget unfinished status_rc
+  local status failed budget unfinished cap status_rc
   if [ -s "${out}/summary.json" ] && [ -s "${out}/results.jsonl" ] && [ -s "${applied}" ]; then
     if status="$(python "${SCRIPT_DIR}/_count_failed.py" "$out/results.jsonl" "$ck" "$TEST_CANDIDATES" "$cfg" "$applied")"; then
-      read -r failed budget unfinished <<< "$status"
+      read -r failed budget unfinished cap <<< "$status"
       if [ "$budget" = "$COMMON_BUDGET" ]; then
-        if [ "$failed" = 0 ]; then
+        if [ "$failed" = 0 ] && { [ "$cap" = unknown ] || [ "$cap" = "$REPAIR_JUDGE_TOKENS" ]; }; then
           READY_CHECKPOINTS="$READY_CHECKPOINTS $ck "
         elif [ "$unfinished" -gt 0 ]; then
           RETRY_GENERATION_CHECKPOINTS="$RETRY_GENERATION_CHECKPOINTS $ck "
@@ -202,7 +206,7 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   if [ "$DEFER_HELDOUT" = 1 ]; then
     if [ -z "$GRADE_QUEUE" ]; then
       GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-test-grade.XXXXXX")"
-      python -m secpo.crsecpo.grade_queue worker "$GRADE_QUEUE" --parent "$$" &
+      python -m secpo.crsecpo.grade_queue worker "$GRADE_QUEUE" --parent "$$" 9>&- &
       GRADE_PID=$!
     fi
     defer=(--defer-grading)
@@ -216,7 +220,9 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
     if grep -q "resume protocol hash mismatch" "${log}"; then
       if [ "${EVAL_FORCE_FRESH:-0}" = "1" ]; then
         echo "    ${ck}: protocol changed AND EVAL_FORCE_FRESH=1 -> archiving the old dir and regenerating" >&2
-        mv "${out}" "${out}.superseded.$(ls -d "${out}".superseded.* 2>/dev/null | wc -l | tr -d ' ')"
+        local archive
+        archive="$(mktemp -d "${out}.superseded.XXXXXXXX")"
+        mv "${out}" "${archive}/run"
         eval_safety run_eval_command "${ck}" "${cfg}" "${out}" ${defer[@]+"${defer[@]}"}
       else
         echo "" >&2
@@ -246,7 +252,7 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
 
 dir_budget () {  # the max_new_tokens recorded in a dir's protocol.json ("" if none)
   [ -f "$1/protocol.json" ] || { echo ""; return; }
-  python -c "import json,sys; print(json.load(open(sys.argv[1]+'/protocol.json'))['generation_config'].get('max_new_tokens',''))" "$1"
+  python -c "import json,sys; p=json.load(open(sys.argv[1]+'/protocol.json')); print(p['generation_config']['max_new_tokens'], p.get('judge_max_completion_tokens','unknown'))" "$1"
 }
 
 repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
@@ -257,15 +263,17 @@ repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
     echo "Missing held-out results for ${ck} at ${out}/results.jsonl" >&2
     return 1
   fi
-  local failed target current
+  local failed target current cap recorded
   failed="$(count_failed "${out}")"
   target="$COMMON_BUDGET"
-  current="$(dir_budget "${out}")"
+  recorded="$(dir_budget "${out}")"
+  read -r current cap <<< "$recorded"
   # Every checkpoint must end at the SAME victim budget or the aggregate rejects the
   # run ("different frozen evaluation protocols"). So repair runs when there are
   # failures OR when this dir is still at a different budget; a 0-failure checkpoint
   # already at the common budget is left untouched.
-  if [ "${EVAL_REGRADE:-0}" != "1" ] && [ "${failed}" = "0" ] && [ "${current}" = "${target}" ]; then
+  if [ "${EVAL_REGRADE:-0}" != "1" ] && [ "${failed}" = "0" ] && [ "${current}" = "${target}" ] &&
+     { [ "$cap" = unknown ] || [ "$cap" = "$REPAIR_JUDGE_TOKENS" ]; }; then
     echo "    ${ck}: complete and at the common budget (${target}); nothing to do"
     return 0
   fi

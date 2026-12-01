@@ -73,7 +73,10 @@ def _relative_source(parent, relative):
 
 
 def replay_answer(entries, request):
-    key = digest(request)
+    return replay_answer_id(entries, digest(request))
+
+
+def replay_answer_id(entries, key):
     try:
         entry = entries[key]
     except KeyError as error:
@@ -178,7 +181,7 @@ def iter_expanded_generations(rows, export_path):
     def source(relative):
         return _relative_source(parent, relative)
 
-    if not isinstance(rows, (list, tuple)):
+    if iter(rows) is rows:
         rows = list(rows)
     # All prompt versions append to the same journal. Keep only the exact
     # requests this export pins. Historical journals can have multiple

@@ -18,7 +18,7 @@ import os
 
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 
-!test -d /content/CRSecPO/.git || git clone --branch crsecpo-preview-splits https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
+!test -d /content/CRSecPO/.git || git clone --depth 1 --branch crsecpo-preview-splits https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
 !cd /content/CRSecPO && git switch crsecpo-preview-splits && git pull --ff-only origin crsecpo-preview-splits && bash scripts/experiment/00_setup.sh
 ```
 
@@ -94,6 +94,8 @@ replaces the live chunks with the usual verified archive.
 
 Intermediate training checkpoints store the adapter and training state. On resume, Stage 3 reloads the tokenizer at its pinned
 revision and reuses a validation loss when the checkpoint and per-step log agree.
+If training reaches its last optimizer step and publication is interrupted, Stage 3
+can recover the final adapter and validation records directly from a verified checkpoint.
 When all three training arms are complete, Stage 3 loads the tokenizer once and
 checks each arm's frozen data, training schedule, and manifest before skipping it.
 Missing safety snapshots can still be recovered. Each final adapter directory
@@ -199,7 +201,9 @@ loss and gradient-accumulation denominator. Each training arm caches its
 fixed validation prompts and exact token IDs in CPU memory. Frozen-reference
 and validation scoring normalize vocabulary logits in blocks targeting 64 MiB
 per softmax output. This bounds that temporary allocation even for a large
-vocabulary.
+vocabulary. On compatible Llama models, large DPO and CRSecPO batches also
+recompute the frozen output projection during backpropagation to reduce the
+memory held between forward and backward passes.
 For the standard Llama configuration with frozen base weights and zero attention
 dropout, DPO and CRSecPO can run both reference forwards before retaining policy
 activations for backpropagation.

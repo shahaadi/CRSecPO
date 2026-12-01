@@ -1,0 +1,11 @@
+include CITATION.bib CITATION.cff requirements.txt
+include configs/train_crsecpo_llama31.json configs/crsecpo_evaluation.json
+include scripts/experiment/config.sh scripts/experiment/run_prompt_sweep.sh
+include scripts/experiment/00_setup.sh scripts/experiment/01_generate_pairs.sh
+include scripts/experiment/02_freeze_pairs.sh scripts/experiment/03_train.sh
+include scripts/experiment/04_eval_safety.sh scripts/experiment/05_aggregate.sh
+include scripts/experiment/_cache_model.py scripts/experiment/_count_failed.py
+include scripts/experiment/_make_eval_config.py scripts/experiment/_make_train_config.py
+include scripts/experiment/_model_settings.py
+include data/crsecpo_preview/train.jsonl data/crsecpo_preview/validation.jsonl
+include data/crsecpo_preview/test.jsonl data/crsecpo_preview/preview_manifest.json

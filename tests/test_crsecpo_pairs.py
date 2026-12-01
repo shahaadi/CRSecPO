@@ -1047,17 +1047,17 @@ def test_collection_reader_pins_the_committed_generation(tmp_path, monkeypatch):
     options = {"output_path": pair_path, "outcomes_path": outcomes}
     collect(ScriptedBackend(), [candidate(id="first")], **options)
     old = artifact_versions.committed_version(pair_path)
-    read_text = Path.read_text
+    read_bytes = Path.read_bytes
 
     def refresh_after_pin(path, *args, **kwargs):
         if path == old / "record.json":
             with monkeypatch.context() as patch:
-                patch.setattr(Path, "read_text", read_text)
+                patch.setattr(Path, "read_bytes", read_bytes)
                 collect(ScriptedBackend(), [candidate(id="second")], **options)
-        return read_text(path, *args, **kwargs)
+        return read_bytes(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", refresh_after_pin)
+        patch.setattr(Path, "read_bytes", refresh_after_pin)
         assert json.loads(exports.read_collection_export(pair_path, "pairs"))["id"] == "first"
     assert json.loads(exports.read_collection_export(pair_path, "pairs"))["id"] == "second"
 
@@ -1368,3 +1368,294 @@ def test_cli_rejects_directory_and_ancestor_file_paths_before_loading(tmp_path, 
     with pytest.raises(ValueError, match="distinct files"):
         module.main(_cli_args(paths))
     assert not paths["output"].exists()
+
+
+def test_collection_detects_rewritten_completion_record_and_reuses_verified_repair(tmp_path):
+    from secpo.crsecpo.artifact_versions import committed_version
+    from secpo.crsecpo.collection_exports import read_collection_export
+    from secpo.crsecpo.json_io import sha256
+
+    pairs, outcomes = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    options = {"output_path": pairs, "outcomes_path": outcomes}
+    collect(ScriptedBackend(), **options)
+    original = committed_version(pairs)
+    member = original / "outcomes.jsonl"
+    member.write_bytes(member.read_bytes() + b"\n")
+    record = json.loads((original / "record.json").read_text())
+    record["sha256"]["outcomes"] = sha256(member)
+    (original / "record.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="corrupt committed artifact version"):
+        read_collection_export(pairs, "pairs")
+
+    collect(ScriptedBackend(), **options)
+    repaired = committed_version(pairs)
+    assert repaired != original
+    collect(ScriptedBackend(), [candidate(id="other")], **options)
+    collect(ScriptedBackend(), **options)
+    assert committed_version(pairs) == repaired
+    assert json.loads(read_collection_export(pairs, "pairs"))["id"] == candidate()["id"]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_streaming_collection_reader_rejects_input_change_before_publication(tmp_path, managed):
+    from secpo.crsecpo.collection_exports import verified_collection_file
+    from secpo.crsecpo.json_io import sha256
+
+    pair_path = tmp_path / "pairs.jsonl"
+    options = {"output_path": pair_path, "outcomes_path": tmp_path / "outcomes.jsonl" if managed else None}
+    collect(ScriptedBackend(), [candidate(id="one")], **options)
+    original = pair_path.read_bytes()
+    with pytest.raises(ValueError, match="input changed"):
+        with verified_collection_file(pair_path, "pairs") as (handle, checksum):
+            assert checksum == sha256(pair_path) and handle.tell() == 0
+            collect(ScriptedBackend(), [candidate(id="two")], **options)
+            assert handle.read() == original
+
+
+def test_identical_collection_does_not_restage_either_jsonl(tmp_path, monkeypatch):
+    from secpo.crsecpo import collection_exports as exports
+
+    pairs, outcomes = collect(ScriptedBackend())
+    output, audit = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    exports.write_collection_exports(pairs, outcomes, output, audit)
+    with monkeypatch.context() as patch:
+        patch.setattr(exports, "atomic_write_jsonl", lambda *_a, **_kw: pytest.fail("identical rows restaged"))
+        exports.write_collection_exports(pairs, outcomes, output, audit)
+    # Single-use iterables still publish new content without losing rows on a failed comparison.
+    next_pairs, next_outcomes = collect(ScriptedBackend(), [candidate(id="new")])
+    exports.write_collection_exports(iter(next_pairs), iter(next_outcomes), output, audit)
+    assert json.loads(exports.read_collection_export(output, "pairs"))["id"] == "new"
+
+
+def test_matching_linked_member_is_repaired_with_independent_bytes(tmp_path):
+    from secpo.crsecpo.artifact_versions import committed_version
+    from secpo.crsecpo.collection_exports import read_collection_export
+
+    output, audit = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    options = {"output_path": output, "outcomes_path": audit}
+    collect(ScriptedBackend(), **options)
+    old = committed_version(output)
+    member = old / "outcomes.jsonl"
+    external = tmp_path / "external.jsonl"
+    member.rename(external)
+    member.symlink_to(external)
+    with pytest.raises(ValueError, match="corrupt committed artifact version"):
+        read_collection_export(output, "pairs")
+    collect(ScriptedBackend(), **options)
+    assert committed_version(output) != old
+    assert not (committed_version(output) / "outcomes.jsonl").is_symlink()
+    external.write_bytes(b"changed")
+    assert json.loads(read_collection_export(audit, "outcomes"))["accepted"]
+
+
+def test_collection_detects_staging_damage_before_current_switch(tmp_path, monkeypatch):
+    from secpo.crsecpo import collection_exports as exports
+    from secpo.crsecpo.artifact_versions import committed_version
+
+    output, audit = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    options = {"output_path": output, "outcomes_path": audit}
+    collect(ScriptedBackend(), **options)
+    old = committed_version(output)
+    write = exports.atomic_write_jsonl
+    def damage(rows, path, **kwargs):
+        checksum = write(rows, path, **kwargs)
+        if path.name == "outcomes.jsonl":
+            with path.open("ab") as stream:
+                stream.write(b"\n")
+        return checksum
+
+    monkeypatch.setattr(exports, "atomic_write_jsonl", damage)
+    with pytest.raises(ValueError, match="staged artifact differs"):
+        collect(ScriptedBackend(), [candidate(id="replacement")], **options)
+    assert committed_version(output) == old
+    assert json.loads(exports.read_collection_export(output, "pairs"))["id"] == candidate()["id"]
+
+
+@pytest.mark.parametrize("force_copy", [False, True])
+def test_partial_refresh_preserves_matching_member_independently(tmp_path, monkeypatch, force_copy):
+    import subprocess
+    from secpo.crsecpo import artifact_versions, collection_exports as exports
+
+    pair_path, outcome_path = tmp_path / "p.jsonl", tmp_path / "o.jsonl"
+    pairs = [{"description": "Museum gallery " * 90_000}]
+    exports.write_collection_exports(pairs, [{"id": "first"}], pair_path, outcome_path)
+    old = artifact_versions.committed_version(pair_path)
+    original_bytes = pair_path.read_bytes()
+    real_write = exports.atomic_write_jsonl
+    def write_changed_only(rows, path, **kwargs):
+        assert path.name != "pairs.jsonl"
+        return real_write(rows, path, **kwargs)
+    monkeypatch.setattr(exports, "atomic_write_jsonl", write_changed_only)
+    if force_copy:
+        monkeypatch.setattr(artifact_versions.subprocess, "run",
+                            lambda *a, **kw: subprocess.CompletedProcess(a, 1))
+    exports.write_collection_exports(pairs, [{"id": "second"}], pair_path, outcome_path)
+    new = artifact_versions.committed_version(pair_path)
+    assert old != new and not (old / "pairs.jsonl").samefile(new / "pairs.jsonl")
+    assert new.joinpath("pairs.jsonl").read_bytes() == original_bytes
+    with (new / "pairs.jsonl").open("r+b") as handle:
+        handle.write(b"!")
+    assert (old / "pairs.jsonl").read_bytes() == original_bytes
+
+
+def test_collection_reclaims_only_abandoned_publisher_stages(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from secpo.crsecpo import artifact_versions as versions, collection_exports as exports
+
+    pairs, outcomes = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    values = ([{"id": "gallery-a"}], [{"id": "gallery-b"}])
+    exports.write_collection_exports(*values, pairs, outcomes)
+    root = versions.version_root(pairs)
+    old = versions.committed_version(pairs)
+    # A killed publisher leaves an unfinished atomic write and an unlocked marker.
+    process = subprocess.run([sys.executable, "-c", """
+import os, sys
+from secpo.crsecpo.artifact_versions import temporary_artifacts
+with temporary_artifacts(sys.argv[1]) as stage:
+    (stage / ".outcomes.jsonl.abcdef.tmp").write_bytes(b"part")
+    os._exit(15)
+""", str(root)], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert process.returncode == 15
+    abandoned, = root.glob(versions.TEMPORARY_ARTIFACT_PREFIX + "*")
+    unmarked = root / (versions.TEMPORARY_ARTIFACT_PREFIX + "personal")
+    unmarked.mkdir()
+    (unmarked / "notes").write_text("keep")
+    with versions.temporary_artifacts(root) as active:
+        active_file = active / "pairs.jsonl"
+        active_file.write_bytes(b"busy")
+        exports.write_collection_exports(*values, pairs, outcomes)
+        assert active_file.read_bytes() == b"busy"
+    assert not abandoned.exists()
+    assert (unmarked / "notes").read_text() == "keep"
+    assert versions.committed_version(pairs) == old
+    assert json.loads(exports.read_collection_export(pairs, "pairs")) == values[0][0]
+
+
+def test_failed_final_source_check_discards_only_unpublished_generation(tmp_path):
+    from secpo.crsecpo import artifact_versions as versions, collection_exports as exports
+
+    pairs, outcomes = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    exports.write_collection_exports([{"id": "gallery-a"}], [], pairs, outcomes)
+    root = versions.version_root(pairs)
+    previous = set(root.iterdir())
+    checks = iter([True, False])
+    def verify():
+        if not next(checks):
+            raise ValueError("source changed")
+    with pytest.raises(ValueError, match="source changed"):
+        exports.write_collection_exports([{"id": "gallery-b"}], [], pairs, outcomes, verify_source=verify)
+    assert set(root.iterdir()) == previous
+    assert json.loads(exports.read_collection_export(pairs, "pairs"))["id"] == "gallery-a"
+
+
+@pytest.mark.parametrize("edit", ["append", "replace", "truncate", "damaged_copy"])
+def test_collection_reuses_verified_prefix_without_reencoding_or_mutating_old_rows(tmp_path, monkeypatch, edit):
+    from secpo.crsecpo import artifact_versions as versions, collection_exports as exports
+
+    output, audit = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    prefix = [{"id": i, "text": "Museum gallery. " * 900} for i in range(90)]
+    original = [*prefix, {"id": "old"}]
+    exports.write_collection_exports(original, [], output, audit)
+    old = versions.committed_version(output)
+    old_bytes = output.read_bytes()
+    updated = {"append": [*original, {"id": "new"}], "truncate": prefix}.get(edit, [*prefix, {"id": "new"}])
+    expected = b"".join(exports.encode_jsonl_row(row) for row in updated)
+    serialize = exports.encode_jsonl_row
+    seen = set()
+    def encode(row):
+        if isinstance(row["id"], int):
+            assert row["id"] not in seen
+            seen.add(row["id"])
+        return serialize(row)
+    monkeypatch.setattr(exports, "encode_jsonl_row", encode)
+    # Any full rewrite at this point would encode the matched rows a second time.
+    monkeypatch.setattr(exports, "atomic_write_jsonl", lambda *a, **kw: pytest.fail("rewrote verified prefix"))
+    if edit == "damaged_copy":
+        copy_file = exports.copy_version_member
+        def damage(source, destination):
+            copy_file(source, destination)
+            if source.name == "pairs.jsonl":
+                with destination.open("r+b") as stream:
+                    stream.write(b"!")
+        monkeypatch.setattr(exports, "copy_version_member", damage)
+        with pytest.raises(ValueError, match="staged artifact differs"):
+            exports.write_collection_exports(updated, [], output, audit)
+        assert versions.committed_version(output) == old
+    else:
+        exports.write_collection_exports(updated, [], output, audit)
+        assert exports.read_collection_export(output, "pairs") == expected
+        assert versions.committed_version(output) != old
+    assert (old / "pairs.jsonl").read_bytes() == old_bytes
+    assert seen == set(range(len(prefix)))
+
+
+def test_small_candidate_cap_keeps_exact_order_and_checks_deferred_rows(tmp_path):
+    from hashlib import sha256
+    from secpo.crsecpo.pairs import _candidate_schedule, ordered_by_class_and_family
+
+    path = tmp_path / "museum.jsonl"
+    rows = [candidate(id=str(i), family_id=str(i % 7), source="Museum exhibit " * 1300 + str(i),
+                      target=f"Where is exhibit {i}?", target_policy="permissible" if i % 3 else "limited",
+                      selection_group="benign_goal_change" if i % 3 else "harmful_benign_framing")
+            for i in range(70)]
+    ordered = ordered_by_class_and_family(rows, seed=13)
+    payload = "\r\n\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode()
+    path.write_bytes(payload)
+    selected, deferred, limit, checksum = _candidate_schedule(path, 13, 3)
+    assert selected == ordered[:3] and deferred == [row["id"] for row in ordered[3:]]
+    assert limit == 3 and checksum == sha256(payload).hexdigest()
+    with path.open("ab") as handle:
+        handle.write(b"\n" + json.dumps(ordered[-1]).encode())
+    with pytest.raises(ValueError, match="duplicate candidate"):
+        _candidate_schedule(path, 13, 3)
+
+
+def test_seekable_collection_archive_preserves_logical_and_standalone_hashes(tmp_path):
+    import gzip
+    import hashlib
+    from secpo.crsecpo.artifact_versions import committed_version
+    from secpo.crsecpo.collection_exports import verified_collection_file, write_collection_exports
+
+    pairs, outcomes = tmp_path / "gallery.jsonl", tmp_path / "audit.jsonl"
+    write_collection_exports([{"id": "museum"}], [], pairs, outcomes)
+    member = committed_version(pairs) / "pairs.jsonl"
+    raw = member.read_bytes()
+    encoded = gzip.compress(raw)
+    archived = member.with_suffix(".jsonl.gz")
+    archived.write_bytes(encoded)
+    member.unlink()
+    with verified_collection_file(pairs.with_suffix(".jsonl.gz"), "pairs") as (handle, checksum):
+        assert handle.seekable() and handle.read() == raw
+        assert checksum == hashlib.sha256(raw).hexdigest()
+        handle.seek(0)
+        assert handle.read() == raw
+    with pytest.raises(ValueError, match="collection input changed"):
+        with verified_collection_file(pairs, "pairs"):
+            archived.write_bytes(gzip.compress(b'{"id":"other"}\n'))
+    standalone = tmp_path / "standalone.jsonl.gz"
+    standalone.write_bytes(encoded)
+    with verified_collection_file(standalone, "pairs") as (handle, checksum):
+        assert handle.read() == encoded and checksum == hashlib.sha256(encoded).hexdigest()
+
+
+def test_compact_candidate_table_rechecks_replacements_even_at_original_size_and_mtime(tmp_path):
+    import os
+    from secpo.crsecpo.inference import JournalStateError
+    from secpo.crsecpo.pairs import _shared_candidates
+
+    path = tmp_path / "shared_candidates.jsonl"
+    first = b'{"candidate":{"id":"museum"},"text":"west"}\n'
+    path.write_bytes(first)
+    indexed, _, verify = _shared_candidates(path, {"museum"})
+    assert indexed["museum"]["text"] == "west"
+    copied = tmp_path / "copy"
+    copied.write_bytes(first)
+    copied.replace(path)
+    verify()
+    before = path.stat()
+    path.write_bytes(first.replace(b"west", b"east"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(JournalStateError, match="shared candidate table changed"):
+        verify()

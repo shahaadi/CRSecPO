@@ -204,7 +204,7 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
     # This verifies response origins, both swapped decisions, and exact prompts
     # without maintaining a second implementation of the acceptance rule.
     from .inference import GenerationConfig, RecordedGenerationError
-    from .pairs import generate_pairs
+    from .pairs import _ReplayLookup, generate_pairs
     try:
         # Judge-free pairs record only the two answer calls; judged pairs add two
         # judgment calls. The empty judgment list distinguishes them.
@@ -218,8 +218,8 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
             raise ValueError("pair needs its distinct, hash-verified recorded calls and valid retry provenance")
         observed_retries = max(len(entry.get("prior_samples", ())) for entry in entries)
 
-        def replay(request):
-            sample = responses[digest(request)]
+        def replay(request_id, request):
+            sample = responses[request_id]
             if "response" not in sample:
                 raise RecordedGenerationError(sample["error"])
             return sample["response"]
@@ -229,7 +229,7 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
         same_answer_seed = all(
             sample["request"]["seed"] == entry["request"]["seed"]
             for entry in entries[:2] for sample in entry.get("prior_samples", ()))
-        rebuilt, _ = generate_pairs([row], backend=replay,
+        rebuilt, _ = generate_pairs([row], backend=_ReplayLookup(replay),
             tokenizer=tokenizer, model_spec=ModelSpec(**model), seed=metadata["seed"],
             generation_config=GenerationConfig(**metadata["generation_config"]),
             judge_config=GenerationConfig(**metadata["judge_config"]),

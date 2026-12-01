@@ -46,6 +46,8 @@ Upstream = "https://github.com/Sizhe-Chen/SecPO"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["secpo", "secpo.*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

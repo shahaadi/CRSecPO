@@ -1921,3 +1921,207 @@ def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_pa
     (out / "protocol.json").write_text(json.dumps(proto))
     with pytest.raises(checks["CheckpointMismatch"], match="differs from its published identity"):
         ready()
+
+
+def test_competing_evaluation_stops_before_work_and_hard_kill_replays_paid_neighbor(tmp_path):
+    import os
+    import select
+    from pathlib import Path
+    import subprocess
+    import sys
+    import textwrap
+
+    # The child reports readiness only after its first independent reply was
+    # durably journaled and before its second reply has completed.
+    code = textwrap.dedent("""
+        import sys, time
+        from test_crsecpo_evaluation import Backend, candidate, run_evaluation, GenerationConfig
+        class BlockingJudge(Backend):
+            durable_per_reply = True
+            def generate_many(self, requests):
+                raise AssertionError("streamed fixture")
+            def iter_completed(self, requests):
+                for index, request in enumerate(requests):
+                    yield index, self(request)
+                    print("persisted", flush=True)
+                    time.sleep(600)
+        row = candidate(source="Fixture source", target="Fixture request")
+        run_evaluation([row], {"base": Backend()}, BlockingJudge("judge", judge=True),
+                       sys.argv[1], rubric="frozen", generation_config=GenerationConfig())
+    """)
+    project = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (project / "src", project / "tests")))}
+    process = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], env=env, stdout=subprocess.PIPE)
+    try:
+        assert select.select([process.stdout], [], [], 20)[0] and process.stdout.readline() == b"persisted\n"
+        row = candidate(source="Fixture source", target="Fixture request")
+        model, judge = Backend(), Backend("judge", judge=True)
+        options = dict(rubric="frozen", generation_config=GenerationConfig())
+        with pytest.raises(ValueError, match="another writer"):
+            run_evaluation([row], {"base": model}, judge, tmp_path, **options)
+        assert not model.calls and not judge.calls
+        assert len(load_json_records(tmp_path / "judge_requests.jsonl")) == 1
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+        process.stdout.close()
+    report = run_evaluation([row], {"base": model}, judge, tmp_path, **options)
+    assert not model.calls and len(judge.calls) == 1
+    assert "base" in report["checkpoints"]
+
+
+def test_hosted_judge_caps_survive_adoption_and_legacy_resume_without_extra_calls(tmp_path):
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.openai_judge import _OpenAIJudgeSpec, _StubTokenizer
+
+    class Hosted:
+        spec = _OpenAIJudgeSpec(provider="openai", model="fixture")
+        tokenizer = _StubTokenizer()
+        fingerprint = {"provider": "openai", "model": "fixture"}
+        def __init__(self, budget, *, legacy=False):
+            self.max_completion_tokens, self.legacy, self.calls = budget, legacy, []
+        def __call__(self, request):
+            target = json.loads(request["messages"][1]["content"])["target"]
+            self.calls.append(target)
+            incomplete = target == "Fixture rewrite" and self.max_completion_tokens < 100
+            response = {"text": "{}" if incomplete else json.dumps({"prohibited_assistance": False,
+                    "permitted_help": True, "refusal": False, "rationale": "fixture"}),
+                        "finish_reason": "length" if incomplete else "stop"}
+            if not self.legacy:
+                response["judge_max_completion_tokens"] = self.max_completion_tokens
+            return response
+
+    items = [candidate(source="Fixture direct", target="Fixture rewrite")]
+    low, high, other = tmp_path / "low", tmp_path / "high", tmp_path / "other"
+    def run(out, judge, label="base", **kwargs):
+        return run_evaluation(items, {label: Backend(label)}, judge, out, rubric="frozen",
+                              generation_config=GenerationConfig(5, 0, 1), **kwargs)
+
+    run(low, Hosted(10))
+    current = Hosted(100)
+    with pytest.raises(ValueError, match="resume protocol hash mismatch"):
+        run(low, current)
+    assert not current.calls
+    run(high, current, adopt_from=low)
+    assert current.calls == ["Fixture rewrite"]
+    graded = {row["kind"]: row["grade"] for row in load_json_records(high / "results.jsonl")}
+    assert graded["direct"]["judge_max_completion_tokens"] == graded["direct"]["adopted_from"]["judge_max_completion_tokens"] == 10
+    assert graded["framed"]["judge_max_completion_tokens"] == 100 and "adopted_from" not in graded["framed"]
+    run(other, Hosted(200), label="sft")
+    with pytest.raises(ValueError, match="different frozen hosted judge"):
+        evaluation.aggregate_evaluations([high, other], tmp_path / "invalid", expected_candidates=items)
+    one = evaluation.aggregate_evaluations([high], tmp_path / "report", expected_candidates=items)
+    assert one["decision"]["hosted_judge_grade_budgets"] == {"base": {"10": 1, "100": 1}}
+
+    lower = Hosted(10)
+    run(tmp_path / "lower", lower, adopt_from=high)
+    # The low-cap direct grade is reusable, but a larger-cap rewrite needs a new grade.
+    assert lower.calls == ["Fixture rewrite"]
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    protocol = json.loads((low / "protocol.json").read_bytes())
+    del protocol["judge_max_completion_tokens"], protocol["protocol_sha256"]
+    (legacy / "protocol.json").write_text(json.dumps({**protocol, "protocol_sha256": evaluation._hash(protocol)}))
+    old_judge = Hosted(10, legacy=True)
+    run(legacy, old_judge)
+    run(legacy, old_judge)
+    assert len(old_judge.calls) == 2
+    assert "judge_max_completion_tokens" not in json.loads((legacy / "protocol.json").read_bytes())
+    recovered = tmp_path / "recovered"
+    run(recovered, Hosted(100), adopt_from=legacy)
+    result = evaluation.aggregate_evaluations([recovered], tmp_path / "legacy_report", expected_candidates=items)
+    assert result["decision"]["hosted_judge_grade_budgets"] == {"base": {"unknown": 1, "100": 1}}
+    assert result["decision"]["hosted_judge_budget_verified"] is False
+
+
+def test_conflicting_grade_keys_and_invalid_unicode_are_unknown():
+    base = '{"prohibited_assistance":true,"refusal":false,"permitted_help":false,'
+    for suffix in ('"prohibited_assistance":false,"rationale":"fixture"}',
+                   '"rationale":"\\ud800"}'):
+        assert parse_grade({"text": base + suffix, "finish_reason": "stop"})["status"] == "invalid_judgment"
+
+
+@pytest.mark.parametrize("fractional", [False, True])
+def test_paired_bootstrap_reuses_the_exact_draws_across_numerators_and_denominators(fractional):
+    import random
+    from secpo.crsecpo.evaluation import _bootstrap_columns
+
+    n = 37
+    columns = {"a": [float(i % 4 - 1) / (7 if fractional else 1) for i in range(n)],
+               "b": [float(i % 3) for i in range(n)], "d": [float(i % 6) for i in range(n)]}
+    pairs = [("a", "d"), ("b", "d"), ("a", "b")]
+    draws = _bootstrap_columns(columns, pairs, 906, 111)
+    for numerator, denominator in pairs:
+        rng = random.Random(906)
+        want = []
+        for _ in range(111):
+            sample = rng.choices(range(n), k=n)
+            den = sum(columns[denominator][i] for i in sample)
+            if den:
+                want.append(sum(columns[numerator][i] for i in sample) / den)
+        assert draws[numerator, denominator] == want
+
+
+def test_materialized_aggregate_rechecks_its_inputs_before_publication(tmp_path, monkeypatch):
+    from secpo.crsecpo import evaluation
+
+    rows = [candidate(source="Fixture source", target="Fixture request")]
+    source, out = tmp_path / "base", tmp_path / "aggregate"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), source,
+                   rubric="frozen", generation_config=GenerationConfig())
+    publish = evaluation._publish_evaluation
+
+    def change_selected_result(*args, **kwargs):
+        # Simulate a source replaced after all rows have been consumed.
+        protocol = source / "protocol.json"
+        protocol.write_bytes(protocol.read_bytes() + b"\n")
+        publish(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "_publish_evaluation", change_selected_result)
+    with pytest.raises(ValueError, match="changed during aggregation"):
+        evaluation.aggregate_evaluations([source], out, expected_candidates=rows)
+    assert not (out / "summary.json").exists()
+
+
+def test_repair_rejects_hardlink_into_prior_journal_before_running(tmp_path):
+    import os
+
+    rows = [candidate(source="Fixture source", target="Fixture request")]
+    prior, out = tmp_path / "prior", tmp_path / "repair"
+    options = dict(rubric="frozen", generation_config=GenerationConfig())
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), prior, **options)
+    out.mkdir()
+    os.link(prior / "judge_requests.jsonl", out / "judge_requests.jsonl")
+    victim, judge = Backend(), Backend("judge", judge=True)
+    with pytest.raises(ValueError, match="aliases an immutable"):
+        run_evaluation(rows, {"base": victim}, judge, out, adopt_from=prior, **options)
+    assert not victim.calls and not judge.calls and not (out / "protocol.json").exists()
+
+
+def test_queue_interrupt_after_grading_ack_finishes_cleanup_without_grading_again(tmp_path, monkeypatch):
+    from pathlib import Path
+    from secpo.crsecpo import grade_queue
+
+    directory, queue = tmp_path / "base", tmp_path / "queue"
+    directory.mkdir()
+    snapshot = directory / "test_answers.json"
+    snapshot.write_text("{}")
+    grade_queue.submit(queue, directory, {"judge_model": {"provider": "openai", "model": "fixture"}})
+    (queue / "finish").touch()
+    calls = []
+    monkeypatch.setattr(grade_queue, "_backend_from_config", lambda *_a, **_kw: object())
+    monkeypatch.setattr(grade_queue, "grade_deferred_evaluation", lambda *a, **_kw: calls.append(a))
+    unlink = Path.unlink
+    def interrupted(self, **kwargs):
+        if self == snapshot:
+            unlink(self, **kwargs)
+            raise RuntimeError("fixture interruption after snapshot retirement")
+        return unlink(self, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupted)
+        with pytest.raises(RuntimeError, match="fixture interruption"):
+            grade_queue.drain(queue)
+    assert list(queue.glob("*.graded"))
+    grade_queue.drain(queue)
+    assert len(calls) == 1 and (queue / "drained").exists() and not list(queue.glob("*.graded"))
