@@ -251,9 +251,10 @@ Stage 1 generates separate train and validation pair exports. Stage 2 freezes
 training pairs only. A refreeze validates its replacement before moving the previous
 selection to a sibling directory, preserving its relative references.
 Stage 3 logs validation loss on eligible preference pairs
-before training and after every optimizer update. Fresh sweeps generate
-answers on all validation targets after every optimizer update, including the
-last. An optimizer update follows gradient accumulation, not each microbatch.
+before training and after every optimizer update. By default, fresh sweeps generate
+and grade answers on all validation targets every eight optimizer updates and at the
+final update. For a 29-update arm, the judged points are 8, 16, 24, and 29.
+Each optimizer update follows gradient accumulation.
 Set `VALIDATION_JUDGE_STEPS` to override the interval (`0` disables validation
 generation and grading). With the OpenAI judge, one CPU worker grades the
 saved answers while training proceeds across all three arms of a variant.

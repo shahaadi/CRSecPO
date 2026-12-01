@@ -359,8 +359,8 @@ class ValidationPolicy(HFBackend):
 
 
 def _previous_validation_lengths(root, step):
-    # Most sweeps validate every update. Probe the previous step before
-    # traversing history, including after a restart or checkpoint rewind.
+    # Check the adjacent step first, then search earlier judged steps.
+    # Hints can be sparse after a restart or with a longer grading interval.
     def hint_file(directory):
         return max(directory.glob("*/length_hints.json"), default=None)
 

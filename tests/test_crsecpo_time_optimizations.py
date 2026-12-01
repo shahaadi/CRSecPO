@@ -676,12 +676,13 @@ def test_colab_optimization_defaults_enable_only_fresh_runs(tmp_path):
     }}
     env.update(REPO_ROOT=str(repo), CFG_DIR=str(tmp_path), MODEL_ID="model", MODEL_REVISION="a" * 40,
                TRAIN_OUT="train", FROZEN_DIR="frozen", PAIRS_DIR="pairs", VAL_CANDIDATES="held-out",
-               SAVE_STEPS="1", SEED="42", OPENAI_JUDGE_MODEL="", VALIDATION_JUDGE_STEPS="2",
+               SAVE_STEPS="1", SEED="42", OPENAI_JUDGE_MODEL="", VALIDATION_JUDGE_STEPS="8",
                VALIDATION_JUDGE_BATCH_SIZE="32", TRAIN_BATCH="1", GRAD_ACCUM="64")
     path = tmp_path / "train_experiment.json"
     command = [sys.executable, str(repo / "scripts" / "experiment" / "_make_train_config.py")]
     subprocess.run(command, env=env, check=True, capture_output=True)
     fresh = json.loads(path.read_text())
+    assert fresh["validation_judge_steps"] == 8 and fresh["eval_steps"] == 1
     assert fresh["selective_policy_logits"] and fresh["validation_verify_batching"]
     assert fresh["validation_length_bucketing"] and fresh["validation_adaptive_batching"]
     assert fresh["eval_policy_pair_batching"] and fresh["preference_eval_batch_size"] == 2
