@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import fcntl
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -19,7 +19,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from secpo.crsecpo.json_io import archived_jsonl_path, has_chunked_journal, atomic_write_jsonl, jsonl_objects, sha256
-from .artifact_versions import logical_artifact_path
+from .artifact_versions import _sync_directory, copy_version_member, logical_artifact_path, temporary_artifacts
 from .collection_exports import (claim_journal_destination, is_claimed_journal, lock_data_paths,
                                  validate_data_path, validate_journal_destination)
 from .prompts import digest
@@ -43,7 +43,8 @@ class ModelSpec:
                 raise ValueError(f"{name} must be an immutable 40-character commit SHA")
 
     def to_dict(self):
-        return asdict(self)
+        return {"model_id": self.model_id, "model_revision": self.model_revision,
+                "tokenizer_id": self.tokenizer_id, "tokenizer_revision": self.tokenizer_revision}
 
     @classmethod
     def from_training_config(cls, config):
@@ -72,7 +73,7 @@ class GenerationConfig:
             raise ValueError("invalid temperature/top_p")
 
     def to_dict(self):
-        return asdict(self)
+        return {"max_new_tokens": self.max_new_tokens, "temperature": self.temperature, "top_p": self.top_p}
 
 
 def render_messages(tokenizer, messages):
@@ -242,6 +243,32 @@ class _JournalOffsets(Mapping):
                 yield key, self._read_row(handle, key)
 
 
+def _stage_repaired_journal(backup, staged, valid_bytes, append_newline):
+    """Copy exactly the validated prefix from the immutable backup."""
+    if valid_bytes >= 1024 * 1024 and valid_bytes >= backup.stat().st_size // 2:
+        copy_version_member(backup, staged)
+        with staged.open("r+b") as target:
+            target.truncate(valid_bytes)
+            if append_newline:
+                target.seek(valid_bytes)
+                target.write(b"\n")
+            target.flush()
+            os.fsync(target.fileno())
+        return
+    with backup.open("rb") as source, staged.open("xb") as target:
+        remaining = valid_bytes
+        while remaining:
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise JournalStateError("short journal backup during repair")
+            target.write(chunk)
+            remaining -= len(chunk)
+        if append_newline:
+            target.write(b"\n")
+        target.flush()
+        os.fsync(target.fileno())
+
+
 class JournalBackend:
     """Append every request attempt, flushing once per submitted batch.
 
@@ -328,26 +355,35 @@ class JournalBackend:
                 for row in jsonl_objects(hashed_lines(), self.path):
                     self._load_row(row, offset=offset, raw=raw)
                 return
-            self._recover(handle, lock_replacement)
+            self._recover(lock_replacement)
 
-    def _recovered_rows(self, handle):
+    def _recovery_prefix(self, handle):
+        valid_bytes, append_newline = 0, False
+        repaired_hash = hashlib.sha256()
         for number, raw in enumerate(handle, 1):
+            self._content_hash.update(raw)
+            complete = raw.endswith(b"\n")
+            if complete and not raw.strip():
+                repaired_hash.update(raw)
+                valid_bytes += len(raw)
+                continue
             try:
-                line = raw.decode("utf-8")
-                if raw.endswith(b"\n") and not line.strip():
-                    continue
-                row = json.loads(line)
+                row = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
-                if raw.endswith(b"\n"):
+                if complete:
                     raise ValueError(f"{self.path}:{number}: invalid journal record") from error
                 if not _journal_tail_is_torn(raw, error, known_journal=bool(self.entries)
                                              or is_claimed_journal(self.path)):
                     raise JournalStateError(f"unrecognized or corrupt final journal record: {self.path}") from error
-                return
+                break
             if not isinstance(row, dict):
                 raise ValueError(f"{self.path}:{number}: row must be a JSON object")
-            self._load_row(row, offset=handle.tell() - len(raw), raw=raw)
-            yield row
+            append_newline = not complete
+            stored = raw if complete else raw + b"\n"
+            self._load_row(row, offset=valid_bytes, raw=stored)
+            repaired_hash.update(stored)
+            valid_bytes += len(raw)
+        return valid_bytes, append_newline, repaired_hash
 
     def _staged_state(self, staged):
         """A rewrite changes offsets even for rows with identical JSON values."""
@@ -366,37 +402,36 @@ class JournalBackend:
             snapshot = self._snapshot_from_stat(os.fstat(handle.fileno()))
         return content_hash, snapshot, entries
 
-    def _recover(self, source, lock_replacement):
-        # Keep an independent, byte-exact snapshot even when another path
-        # links to the source inode. Large journals can exceed available RAM.
-        with tempfile.TemporaryDirectory(dir=self.path.parent) as temporary:
-            staged_backup = Path(temporary) / "backup"
-            with staged_backup.open("wb") as handle:
-                while chunk := source.read(1024 * 1024):
-                    handle.write(chunk)
-                    self._content_hash.update(chunk)
-                handle.flush()
-                os.fsync(handle.fileno())
-            self._verify_snapshot()
-            staged = Path(temporary) / "repaired.jsonl"
+    def _recover(self, lock_replacement):
+        # Preserve the exact source independently of any writable hard links.
+        # Index the validated prefix at its original byte offsets, including legacy whitespace.
+        with temporary_artifacts(self.path.parent, members=("backup", "repaired.jsonl")) as temporary:
+            staged_backup = temporary / "backup"
+            copy_version_member(self.path, staged_backup)
             with staged_backup.open("rb") as handle:
-                atomic_write_jsonl(self._recovered_rows(handle), staged)
+                os.fsync(handle.fileno())
+                valid_bytes, append_newline, repaired_hash = self._recovery_prefix(handle)
+            self._verify_content()
+            staged = temporary / "repaired.jsonl"
+            _stage_repaired_journal(staged_backup, staged, valid_bytes, append_newline)
             lock_replacement(staged)
-            content_hash, snapshot, entries = self._staged_state(staged)
+            if sha256(staged) != repaired_hash.hexdigest():
+                raise JournalStateError("repaired journal differs from the validated prefix")
+            snapshot = self._snapshot_from_stat(staged.stat())
             self._verify_content()
             claim_journal_destination(self.path)
             backup = self.path.with_name(self.path.name + ".interrupted-" + self.loaded_sha256)
             try:
                 os.link(staged_backup, backup)
             except FileExistsError:
-                if sha256(backup) != self.loaded_sha256:
+                if backup.is_symlink() or not backup.is_file() or sha256(backup) != self.loaded_sha256:
                     raise ValueError("interrupted journal backup differs from original")
             self._verify_content()
+            _sync_directory(self.path.parent)
             os.replace(staged, self.path)
+            _sync_directory(self.path.parent)
             self._snapshot = snapshot
-            self._content_hash = content_hash
-            if entries is not None:
-                self.entries = entries
+            self._content_hash = repaired_hash
 
     def _file_snapshot(self):
         try:
@@ -530,14 +565,20 @@ class JournalBackend:
 
     def completed(self, request):
         """Return the recorded successful response for ``request``, or None."""
+        return self.completed_id(digest(json.loads(json.dumps(request, allow_nan=False))))
+
+    def completed_id(self, request_id):
         self._verify_snapshot()
-        previous = self.entries.get(digest(json.loads(json.dumps(request, allow_nan=False))))
+        previous = self.entries.get(request_id)
         return deepcopy(previous["response"]) if previous and previous["status"] == "ok" else None
 
     def failure(self, request):
         """Return the latest recorded error when the request has no successful response."""
+        return self.failure_id(digest(json.loads(json.dumps(request, allow_nan=False))))
+
+    def failure_id(self, request_id):
         self._verify_snapshot()
-        previous = self.entries.get(digest(json.loads(json.dumps(request, allow_nan=False))))
+        previous = self.entries.get(request_id)
         return previous["error"] if previous and previous["status"] == "error" else None
 
     def fill_answers(self, requests, *, backend, usable, batch_size=None):
@@ -669,7 +710,7 @@ class JournalBackend:
         requests = self._prepare_requests(requests, "streamed", normalized=normalized)
         buffered, seen = [], set()
         started = last_flush = time.perf_counter()
-        stream = iter(iter_completed(requests))
+        stream = iter(iter_completed(deepcopy(requests)))
         try:
             for index, result in stream:
                 if type(index) is not int or not 0 <= index < len(requests) or index in seen:
@@ -712,7 +753,7 @@ class JournalBackend:
         started = time.perf_counter()
         batch_error = None
         try:
-            results = list(generate_many(requests))
+            results = list(generate_many(deepcopy(requests)))
         except JournalStateError:
             raise
         except Exception as error:  # noqa: BLE001 - journal the failed engine submission
@@ -740,7 +781,7 @@ class JournalBackend:
             return deepcopy(previous["response"])
         started = time.perf_counter()
         try:
-            response = validate_response(self.backend(request))
+            response = validate_response(self.backend(deepcopy(request)))
         except Exception as error:
             self._append({"request_id": request_id, "request": request,
                           "status": "error", "error": format_error(error),
@@ -1031,6 +1072,9 @@ class VLLMBackend:
             except Exception as error:  # noqa: BLE001 - per-request validation failure
                 results[index] = error
         if prepared:
+            verify = getattr(self, "_verify_adapter", None)
+            if verify is not None:
+                verify()  # vLLM opens LoRA files lazily on the first request.
             try:
                 # Only pass lora_request when an adapter is attached, so the bare base
                 # engine calls generate() exactly as before (no LoRA machinery).
@@ -1057,6 +1101,8 @@ class VLLMBackend:
                 if unfinished:
                     raise BatchEngineUnavailable("vLLM has unfinished requests after a failed batch") from error
                 raise
+            if verify is not None:
+                verify()
             if len(outputs) != len(prepared):
                 raise BatchEngineUnavailable("vLLM returned a different number of outputs")
             for (index, prompt_ids, _), output in zip(prepared, outputs):
@@ -1106,16 +1152,23 @@ class AdapterBackend(HFBackend):
     """
     def __init__(self, spec: ModelSpec, adapter_path: str | Path, *, device="cpu",
                  dtype="auto", expected_adapter_sha256: str | None = None):
-        adapter_path, adapter_sha256, _ = _validate_adapter_against_base(
+        adapter_path, adapter_sha256, _, verify = _bind_adapter_to_base(
             spec, adapter_path, expected_adapter_sha256=expected_adapter_sha256)
         super().__init__(spec, device=device, dtype=dtype)
         from peft import PeftModel
-        self.model = PeftModel.from_pretrained(self.model, str(adapter_path),
-                                               is_trainable=False, local_files_only=True)
+        import warnings
+        # PEFT otherwise initializes absent adapter parameters and continues.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*Found missing adapter keys while loading the checkpoint.*",
+                                    category=UserWarning)
+            try:
+                self.model = PeftModel.from_pretrained(self.model, str(adapter_path), is_trainable=False,
+                                                       local_files_only=True)
+            except UserWarning as error:
+                raise ValueError("adapter checkpoint is missing trained parameters") from error
         self.model.eval()
         self.model.requires_grad_(False)
-        if adapter_content_sha256(adapter_path) != adapter_sha256:
-            raise ValueError("adapter contents changed while loading")
+        verify()
         self.fingerprint = {"schema_version": ADAPTER_IDENTITY_VERSION,
                             "adapter_sha256": adapter_sha256}
 
@@ -1125,9 +1178,38 @@ class AdapterBackend(HFBackend):
 
 
 def _validate_adapter_against_base(spec, adapter_path, *, expected_adapter_sha256):
-    """Shared adapter provenance guard (base revision/model, content digest)."""
+    path, checksum, config, _ = _bind_adapter_to_base(
+        spec, adapter_path, expected_adapter_sha256=expected_adapter_sha256)
+    return path, checksum, config
+
+
+def _bind_adapter_to_base(spec, adapter_path, *, expected_adapter_sha256):
+    """Bind all identity checks for this load to verified local adapter files."""
     adapter_path = Path(adapter_path).resolve(strict=True)
-    adapter_sha256 = adapter_content_sha256(adapter_path)
+    verified = {}
+
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def hash_member(path):
+        current = stamp(path.stat())
+        cached = verified.get(path)
+        if cached is None or cached[0] != current:
+            with path.open("rb") as handle:
+                if stamp(os.fstat(handle.fileno())) != current:
+                    raise ValueError("adapter contents changed while hashing")
+                value = hashlib.file_digest(handle, "sha256").hexdigest()
+                if stamp(os.fstat(handle.fileno())) != current or stamp(path.stat()) != current:
+                    raise ValueError("adapter contents changed while hashing")
+            verified[path] = current, value
+        return verified[path][1]
+
+    adapter_sha256 = adapter_content_sha256(adapter_path, hash_file=hash_member)
+
+    def verify():
+        if adapter_content_sha256(adapter_path, hash_file=hash_member) != adapter_sha256:
+            raise ValueError("adapter contents changed while loading")
+
     if expected_adapter_sha256 is not None and adapter_sha256 != expected_adapter_sha256:
         raise ValueError("local adapter content differs from expected immutable digest")
     adapter_config = json.loads((adapter_path / "adapter_config.json").read_text())
@@ -1138,7 +1220,7 @@ def _validate_adapter_against_base(spec, adapter_path, *, expected_adapter_sha25
         if not (Path(adapter_base).is_dir() and Path(spec.model_id).is_dir()
                 and Path(adapter_base).resolve() == Path(spec.model_id).resolve()):
             raise ValueError("adapter base model differs from pinned base model")
-    return adapter_path, adapter_sha256, adapter_config
+    return adapter_path, adapter_sha256, adapter_config, verify
 
 
 class VLLMEvalAdapterPool:
@@ -1204,7 +1286,7 @@ class VLLMEvalAdapterPool:
         from copy import copy
         from vllm.lora.request import LoRARequest
 
-        adapter_path, adapter_hash, config = _validate_adapter_against_base(
+        adapter_path, adapter_hash, config, verify = _bind_adapter_to_base(
             spec, adapter_path, expected_adapter_sha256=expected_adapter_sha256)
         rank = config.get("r")
         if type(rank) is not int or rank < 1:
@@ -1230,8 +1312,8 @@ class VLLMEvalAdapterPool:
             **self.engine.identity,
             "adapter": {"schema_version": ADAPTER_IDENTITY_VERSION, "adapter_sha256": adapter_hash},
         }
-        if adapter_content_sha256(adapter_path) != adapter_hash:
-            raise ValueError("adapter contents changed while loading")
+        verify()
+        backend._verify_adapter = verify
         return backend
 
 
@@ -1248,7 +1330,7 @@ class VLLMAdapterBackend(VLLMBackend):
     def __init__(self, spec: ModelSpec, adapter_path, *, dtype: str = "bfloat16",
                  max_model_len: int = 8192, gpu_memory_utilization: float = 0.9,
                  expected_adapter_sha256: str | None = None):
-        adapter_path, adapter_sha256, adapter_config = _validate_adapter_against_base(
+        adapter_path, adapter_sha256, adapter_config, verify = _bind_adapter_to_base(
             spec, adapter_path, expected_adapter_sha256=expected_adapter_sha256)
         rank = adapter_config.get("r")
         if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
@@ -1261,5 +1343,5 @@ class VLLMAdapterBackend(VLLMBackend):
                                                      "adapter_sha256": adapter_sha256}})
         from vllm.lora.request import LoRARequest
         self._lora_request = LoRARequest("crsecpo_eval_adapter", 1, self._adapter_path)
-        if adapter_content_sha256(adapter_path) != adapter_sha256:
-            raise ValueError("adapter contents changed while loading")
+        verify()
+        self._verify_adapter = verify

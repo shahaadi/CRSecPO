@@ -260,17 +260,22 @@ def load_jsonl(path: str | Path, *, payload: bytes | None = None) -> list[dict[s
     return list(iter_jsonl(path, payload=payload))
 
 
+def encode_jsonl_row(row):
+    return (_canonical_json(row) + "\n").encode("utf-8")
+
+
 def atomic_write_jsonl(rows: Iterable[Mapping[str, Any]], path: str | Path, *,
-                       before_replace: Callable[[], None] | None = None) -> None:
+                       before_replace: Callable[[], None] | None = None,
+                       return_sha256: bool = False) -> str | None:
     """Atomically write deterministic UTF-8 JSONL."""
 
+    checksum = hashlib.sha256() if return_sha256 else None
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=destination.parent,
             prefix=f".{destination.name}.",
             suffix=".tmp",
@@ -278,8 +283,10 @@ def atomic_write_jsonl(rows: Iterable[Mapping[str, Any]], path: str | Path, *,
         ) as handle:
             temporary_name = handle.name
             for row in rows:
-                handle.write(_canonical_json(row))
-                handle.write("\n")
+                encoded = encode_jsonl_row(row)
+                handle.write(encoded)
+                if checksum is not None:
+                    checksum.update(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         if before_replace is not None:
@@ -289,6 +296,7 @@ def atomic_write_jsonl(rows: Iterable[Mapping[str, Any]], path: str | Path, *,
     finally:
         if temporary_name is not None:
             Path(temporary_name).unlink(missing_ok=True)
+    return checksum.hexdigest() if checksum is not None else None
 
 
 def atomic_write_json(path: str | Path, value: Mapping[str, Any], *, sort_keys: bool = True) -> None:

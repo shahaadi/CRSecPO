@@ -1,5 +1,6 @@
 """Journal and optional HF integration tested without loading weights."""
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -309,16 +310,16 @@ def test_repair_detects_same_size_source_edit_before_replacing_journal(tmp_path,
     original = path.read_bytes() + b'{"attempt":2,"request":'
     path.write_bytes(original)
     edited = original.replace(b"first", b"other", 1)
-    real_write = inference.atomic_write_jsonl
+    real_write = inference._stage_repaired_journal
 
-    def edit_while_staging(rows, staged):
+    def edit_while_staging(*args):
         stat = path.stat()
         path.write_bytes(edited)
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        real_write(rows, staged)
+        real_write(*args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(inference, "atomic_write_jsonl", edit_while_staging)
+        patch.setattr(inference, "_stage_repaired_journal", edit_while_staging)
         with pytest.raises(ValueError, match="journal contents changed after loading"):
             JournalBackend(None, path)
     assert path.read_bytes() == edited
@@ -340,12 +341,12 @@ def test_first_interrupted_record_and_interrupted_recovery_can_resume(tmp_path, 
     original = b'{"attempt":1,"request_id":"unfinished'
     path.write_bytes(original)
     export_reservation_path(path).write_text('{"role":"journal"}')
-    writer = inference.atomic_write_jsonl
-    monkeypatch.setattr(inference, "atomic_write_jsonl", lambda *a: (_ for _ in ()).throw(OSError("interrupted repair")))
+    writer = inference._stage_repaired_journal
+    monkeypatch.setattr(inference, "_stage_repaired_journal", lambda *a: (_ for _ in ()).throw(OSError("interrupted repair")))
     with pytest.raises(OSError, match="interrupted repair"):
         JournalBackend(lambda _: None, path)
     assert path.read_bytes() == original
-    monkeypatch.setattr(inference, "atomic_write_jsonl", writer)
+    monkeypatch.setattr(inference, "_stage_repaired_journal", writer)
     resumed = JournalBackend(lambda _: {"text": "ok", "finish_reason": "stop"}, path)
     assert resumed({"seed": 1})["text"] == "ok"
     assert next(tmp_path.glob("journal.jsonl.interrupted-*")).read_bytes() == original
@@ -541,6 +542,15 @@ def test_tiny_real_local_hf_adapter_generation(tmp_path, monkeypatch):
         backend({key: value for key, value in request.items() if key != "backend_identity"})
 
 
+    from safetensors.torch import load_file, save_file
+    weights = adapter_dir / "adapter_model.safetensors"
+    tensors = load_file(weights)
+    del tensors[next(key for key in tensors if "lora_A" in key)]
+    save_file(tensors, weights)
+    with pytest.raises(ValueError, match="missing trained parameters"):
+        AdapterBackend(spec, adapter_dir)
+
+
 def test_streamed_jsonl_validates_late_records_and_preserves_unicode(tmp_path):
     import gzip
     from secpo.crsecpo.json_io import iter_jsonl
@@ -717,3 +727,62 @@ def test_streamed_grading_snapshots_mutable_requests_and_replays_duplicates(tmp_
     assert grade([previous, previous]) == expected and len(calls) == 1
     entry = json.loads(journal.path.read_bytes())
     assert entry["request"] == calls[0]
+
+@pytest.mark.parametrize("mode", ["single", "batch", "stream"])
+def test_backend_mutation_preserves_recorded_identity(tmp_path, mode):
+    from secpo.crsecpo.prompts import digest
+
+    original = {"messages": [{"role": "user", "content": "gallery"}]}
+    def respond(request):
+        request["messages"][0]["content"] = "modified inside backend"
+        return {"text": "ok", "finish_reason": "stop"}
+    journal = JournalBackend(respond, tmp_path / "journal.jsonl", index_offsets=True)
+    if mode == "single":
+        journal(original)
+    elif mode == "batch":
+        journal.record_batch([original], lambda rows: [respond(row) for row in rows])
+    else:
+        journal.record_stream([original], lambda rows: ((i, respond(row)) for i, row in enumerate(rows)), flush_size=1)
+    assert original["messages"][0]["content"] == "gallery"
+    assert JournalBackend(None, journal.path).completed_id(digest(original))["text"] == "ok"
+
+
+def test_repair_preserves_legacy_record_bytes_and_index_offsets(tmp_path):
+    path = tmp_path / "journal.jsonl"
+    journal = JournalBackend(lambda _: {"text": "ok", "finish_reason": "stop"}, path)
+    for i in range(3):
+        journal({"item": i})
+    prefix = b"\n".join(json.dumps(json.loads(line)).encode() + b"\n" for line in path.read_bytes().splitlines())
+    path.write_bytes(prefix + b'{"attempt":2')
+    repaired = JournalBackend(None, path, index_offsets=True)
+    assert path.read_bytes() == prefix
+    assert [repaired.completed({"item": i})["text"] for i in range(3)] == ["ok"] * 3
+
+
+def test_adapter_recheck_reuses_verified_bytes_and_detects_same_size_edits(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from secpo.crsecpo.inference import _bind_adapter_to_base, adapter_content_sha256
+
+    (tmp_path / "adapter_config.json").write_text('{"r": 2}')
+    weights = tmp_path / "adapter_model.safetensors"
+    weights.write_bytes(b"original")
+    spec = ModelSpec("org/model", "a" * 40, "org/model", "a" * 40)
+    expected = adapter_content_sha256(tmp_path)
+    reads = []
+    original = hashlib.file_digest
+
+    def count(handle, algorithm):
+        reads.append(Path(handle.name).name)
+        return original(handle, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", count)
+    _, initial, _, verify = _bind_adapter_to_base(spec, tmp_path, expected_adapter_sha256=expected)
+    verify()
+    assert initial == expected and reads == ["adapter_config.json", weights.name]
+    old = weights.stat()
+    weights.write_bytes(b"modified")
+    os.utime(weights, ns=(old.st_atime_ns, old.st_mtime_ns))
+    with pytest.raises(ValueError, match="adapter contents changed"):
+        verify()
+    assert reads == ["adapter_config.json", weights.name, weights.name]
