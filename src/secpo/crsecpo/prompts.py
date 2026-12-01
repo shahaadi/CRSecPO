@@ -152,7 +152,7 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
     # Re-run the collector's deterministic construction from the recorded calls.
     # This verifies response origins, both swapped decisions, and exact prompts
     # without maintaining a second implementation of the acceptance rule.
-    from .inference import GenerationConfig
+    from .inference import GenerationConfig, RecordedGenerationError
     from .pairs import generate_pairs
     try:
         # Judge-free pairs record only the two answer calls; judged pairs add two
@@ -161,18 +161,32 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
         entries = [metadata["generations"][name] for name in ("ordinary", "combined")]
         entries += metadata["judgments"]
         samples = [sample for entry in entries for sample in [*entry.get("prior_samples", ()), entry]]
-        responses = {sample["request_id"]: sample["response"] for sample in samples
+        responses = {sample["request_id"]: sample for sample in samples
                      if digest(sample["request"]) == sample["request_id"]}
         if len(entries) != (4 if judged else 2) or len(responses) != len(samples):
             raise ValueError("pair needs its distinct, hash-verified recorded calls and valid retry provenance")
         observed_retries = max(len(entry.get("prior_samples", ())) for entry in entries)
-        rebuilt, _ = generate_pairs([row], backend=lambda request: responses[digest(request)],
+
+        def replay(request):
+            sample = responses[digest(request)]
+            if "response" not in sample:
+                raise RecordedGenerationError(sample["error"])
+            return sample["response"]
+
+        # Older pair exports advanced the seed on retries. Replay the recorded
+        # answer policy, then verify every request and completion against it.
+        same_answer_seed = all(
+            sample["request"]["seed"] == entry["request"]["seed"]
+            for entry in entries[:2] for sample in entry.get("prior_samples", ()))
+        rebuilt, _ = generate_pairs([row], backend=replay,
             tokenizer=tokenizer, model_spec=ModelSpec(**model), seed=metadata["seed"],
             generation_config=GenerationConfig(**metadata["generation_config"]),
             judge_config=GenerationConfig(**metadata["judge_config"]),
             deployment_system=metadata.get("deployment_system", ""),
             backend_identity=metadata.get("backend_identity"),
-            output_retries=metadata.get("max_output_retries", observed_retries), judge=judged)
+            output_retries=metadata.get("max_output_retries", observed_retries), judge=judged,
+            retry_generation_errors=any("response" not in sample for sample in samples),
+            same_answer_seed=same_answer_seed)
         if rebuilt and "max_output_retries" not in metadata:
             del rebuilt[0]["pair_metadata"]["max_output_retries"]
         if len(rebuilt) != 1 or any(row.get(key) != rebuilt[0][key] for key in

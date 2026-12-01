@@ -55,7 +55,7 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
     echo "    already evaluated with the current config; skipping"
     return 0
   fi
-  # Journaled resume: a matching dir REPLAYS (no regeneration). If the stored
+  # Journaled resume replays complete answers and fills incomplete ones. If the stored
   # protocol does NOT match (e.g. vLLM/transformers was upgraded, the judge model
   # changed, or the eval config was edited), the dir cannot be resumed. We NEVER
   # silently delete it -- doing so would scrap finished generations. By default we
@@ -120,7 +120,7 @@ repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   if [ "${failed}" = "0" ]; then
     echo "    ${ck}: aligning to the common budget ${target} (was ${current:-?}); re-keys finished answers, no regeneration"
   else
-    echo "    ${ck}: ${failed} failed item(s); regenerating those + aligning to the common budget ${target} (reusing the rest)"
+    echo "    ${ck}: ${failed} incomplete item(s); repairing grades and aligning to the common budget ${target}"
   fi
   local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" repair)"
   local repair="${out}.repair"; rm -rf "${repair}"

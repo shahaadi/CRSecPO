@@ -3,9 +3,7 @@
 # generated pairs. harmful = harmful_benign_framing; everything else is benign.
 # This is the frozen common selection every arm trains on.
 #
-# Input: merged_pairs.jsonl ONLY -- the one set reuse_pairs.sh produces by folding
-# train + validation together. Freezing from train_pairs.jsonl alone would silently
-# drop the validation pairs, so reuse_pairs.sh is a hard prerequisite here.
+# Validation pairs stay in their own export and never enter this selection.
 set -euo pipefail
 # Capture the script dir before config.sh changes the working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,17 +18,14 @@ if [ -s "${FROZEN_DIR}/train_pairs.jsonl" ]; then
   exit 0
 fi
 
-FREEZE_INPUT="${PAIRS_DIR}/merged_pairs.jsonl"
+FREEZE_INPUT="${PAIRS_DIR}/train_pairs.jsonl"
 if [ ! -s "${FREEZE_INPUT}" ]; then
-  echo "ERROR: ${FREEZE_INPUT} is missing. Run 'bash reuse_pairs.sh' first to fold" >&2
-  echo "       train + validation pairs into one set before freezing." >&2
+  echo "ERROR: ${FREEZE_INPUT} is missing. Run bash 01_generate_pairs.sh first." >&2
   exit 1
 fi
 echo "freezing from: ${FREEZE_INPUT}"
 
 # --freeze-pairs reads config.data_file; we override it to the pair export.
-# FROZEN_DIR must NOT already exist (freeze refuses to overwrite a selection).
-rm -rf "${FROZEN_DIR}"
 python -m secpo.crsecpo.training \
   --config "${CFG_DIR}/train_experiment.json" \
   --freeze-pairs \

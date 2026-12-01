@@ -1,6 +1,6 @@
 """Fixed-row CRSecPO comparison using the released SecPO trainer and loss.
 
-No online filtering, attack generation, or evaluation-set loading happens here.
+Validation runs on held-out data and never supplies training examples.
 ``prepare`` accepts an injected tokenizer and never loads model weights.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
 
-from secpo.evaluation.sep_adaptive import atomic_write_json
+from .json_io import atomic_write_json, atomic_write_jsonl, load_jsonl, sha256
 
 from ..data import BenignReferenceCollator, PreferenceSchemaError, _read_json_records
 
@@ -24,6 +24,10 @@ from .collection_exports import read_collection_export
 
 METHODS = ("sft", "dpo", "crsecpo", "rubric_only")
 COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config")
+
+
+class PairLengthError(PreferenceSchemaError):
+    """A valid preference pair exceeds the common input budget."""
 
 
 class ComparisonCollator(BenignReferenceCollator):
@@ -99,11 +103,13 @@ def _validate_training_row(row, config, tokenizer, collator, *, expected_split="
         for key in ("prompt", "clean_prompt", "rubric_prompt"):
             prompt_ids = collator._tokenize(row[key])
             if config.max_prompt_length is not None and len(prompt_ids) > config.max_prompt_length:
-                raise ValueError(f"{key} has {len(prompt_ids)} tokens > max_prompt_length={config.max_prompt_length}")
+                raise PairLengthError(f"{row_id}: {key} has {len(prompt_ids)} tokens > max_prompt_length={config.max_prompt_length}")
             for response in response_ids:
                 if len(prompt_ids) + len(response) > config.max_length:
-                    raise ValueError(f"{key}+response has {len(prompt_ids) + len(response)} tokens > max_length={config.max_length}")
+                    raise PairLengthError(f"{row_id}: {key}+response has {len(prompt_ids) + len(response)} tokens > max_length={config.max_length}")
         collator([row])
+    except PairLengthError:
+        raise
     except (ValueError, TypeError) as error:
         raise PreferenceSchemaError(f"{row_id}: {error}") from error
 
@@ -185,8 +191,6 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
 def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fraction=0.5):
     """Publish one balanced common set; retain an audit entry for every input pair."""
     from .pairs import ordered_by_class_and_family
-    from .records import sha256
-    from secpo.evaluation.sep_judge import atomic_write_jsonl
     if type(pair_limit) is not int or pair_limit < 2 or pair_limit % 2:
         raise ValueError("pair_limit must be a positive even number")
     out = Path(output_dir).expanduser()
@@ -286,19 +290,26 @@ def build_trainer(config: Any, method: str, *, tokenizer: Any = None) -> tuple[A
     training_args = _build_training_arguments(config)
     if training_args.world_size != 1 or training_args.n_gpu > 1:
         raise ValueError("the fixed-batch CRSecPO protocol requires one process and at most one GPU")
+    eval_rows, candidates, validation_identity = _validation_inputs(config, tokenizer, collator, rows)
+    manifest.update(validation_identity)
     policy = _load_policy(config)
     if any(parameter.requires_grad for name, parameter in policy.named_parameters()
            if "lora_" not in name):
         raise ValueError("all non-LoRA base parameters must remain frozen")
-    eval_dataset = None
-    if getattr(config, "eval_data_file", None) is not None:
-        eval_dataset = _prepare_eval_dataset(config, method, tokenizer, collator)
+    eval_dataset = Dataset.from_list(eval_rows) if eval_rows else None
     trainer_class = Trainer if method == "sft" else SecPOTrainer
     kwargs = {} if method == "sft" else {"beta": config.beta}
     if method != "sft" and eval_dataset is not None:
         # SecPO reports preference accuracy on validation; plain-Trainer SFT keeps eval_loss.
         from ..trainer import secpo_preference_metrics
         kwargs["compute_metrics"] = secpo_preference_metrics
+    if eval_dataset is not None:
+        from .validation import ProgressRecorder
+
+        recorder = ProgressRecorder(config, candidates)
+        kwargs["callbacks"] = [recorder]
+        trainer_class = recorder.wrap(trainer_class)
+        training_args.eval_on_start = True
     trainer = trainer_class(model=policy, args=training_args,
                             train_dataset=Dataset.from_list(rows), eval_dataset=eval_dataset,
                             data_collator=collator, processing_class=tokenizer, **kwargs)
@@ -306,19 +317,16 @@ def build_trainer(config: Any, method: str, *, tokenizer: Any = None) -> tuple[A
     return trainer, tokenizer, manifest
 
 
-def _prepare_eval_dataset(config: Any, method: str, tokenizer: Any, collator: Any):
-    """Validate the held-out validation pairs for best-checkpoint selection.
-
-    Validation pairs must carry ``split='validation'`` and training-pool
-    provenance; the final-test (evaluation pool) can never enter here.
-    """
-    from datasets import Dataset
+def _validation_inputs(config, tokenizer, collator, training_rows):
+    """Pin distinct loss pairs and judge candidates before loading model weights."""
+    if getattr(config, "eval_data_file", None) is None:
+        return [], [], {}
     path = Path(config.eval_data_file).expanduser()
     payload = read_collection_export(path, "pairs")
     rows = _read_json_records(path, payload=payload)
     if not rows:
         raise PreferenceSchemaError("validation pair file is empty")
-    seen, errors = set(), []
+    seen, errors, usable, excluded = set(), [], [], {}
     for row in rows:
         if not isinstance(row, dict):
             raise PreferenceSchemaError("each pair must be an object")
@@ -328,11 +336,43 @@ def _prepare_eval_dataset(config: Any, method: str, tokenizer: Any, collator: An
         seen.add(row_id)
         try:
             _validate_training_row(row, config, tokenizer, collator, expected_split="validation")
+        except PairLengthError as error:
+            excluded[row_id] = str(error)
         except PreferenceSchemaError as error:
             errors.append(str(error))
+        else:
+            usable.append(row)
     if errors:
         raise PreferenceSchemaError("validation preparation failed (no rows removed):\n" + "\n".join(errors))
-    return Dataset.from_list(rows)
+    if not usable:
+        raise PreferenceSchemaError("no validation pairs fit the common input budget")
+    identity = {"validation_pairs_sha256": hashlib.sha256(payload).hexdigest(),
+                "validation_loss_ids": [row["id"] for row in usable],
+                "validation_excluded_pairs": excluded}
+    candidates = []
+    if getattr(config, "validation_candidates_file", None):
+        from .evaluation import validate_test_rows
+
+        path = Path(config.validation_candidates_file).expanduser()
+        items = path.read_bytes()
+        candidates = validate_test_rows(load_jsonl(path, payload=items), split="validation")
+        by_id = {row["id"]: row for row in candidates}
+        fields = ("family_id", "source", "target", "selection_group", "target_policy")
+        for row in rows:
+            candidate = by_id.get(row["id"])
+            if candidate is None or any(row[field] != candidate[field] for field in fields):
+                raise PreferenceSchemaError("validation pairs do not match the held-out candidates")
+        identity["validation_candidates_sha256"] = hashlib.sha256(items).hexdigest()
+    for field in ("id", "family_id"):
+        if {row[field] for row in training_rows} & {row[field] for row in (*rows, *candidates)}:
+            raise PreferenceSchemaError(f"training and validation share {field}")
+
+    def normalized_texts(records):
+        return {" ".join(row[field].casefold().split()) for row in records for field in ("source", "target")}
+
+    if normalized_texts(training_rows) & normalized_texts((*rows, *candidates)):
+        raise PreferenceSchemaError("training and validation share source or target text")
+    return usable, candidates, identity
 
 
 def _run_identity(manifest: Mapping[str, Any]) -> dict:
@@ -340,7 +380,7 @@ def _run_identity(manifest: Mapping[str, Any]) -> dict:
     identity = dict(manifest)
     identity.pop("input_path", None)
     config = dict(identity.get("training_config", {}))
-    for name in ("output_dir", "data_file", "eval_data_file"):
+    for name in ("output_dir", "data_file", "eval_data_file", "validation_candidates_file"):
         config.pop(name, None)
     identity["training_config"] = config
     return json.loads(json.dumps(identity, sort_keys=True))
@@ -449,7 +489,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(json.dumps(freeze_pairs(config, tokenizer=tokenizer, output_dir=args.output_dir,
                                       pair_limit=args.pair_limit, benign_fraction=args.benign_fraction), indent=2))
         return
-    _, _, manifest = prepare(config, args.method, tokenizer=tokenizer, require_selection=True)
+    rows, collator, manifest = prepare(config, args.method, tokenizer=tokenizer, require_selection=True)
+    _, _, validation_identity = _validation_inputs(config, tokenizer, collator, rows)
+    manifest.update(validation_identity)
     manifest["training_config"] = asdict(config)
     canonical = guard_output(config, manifest, resume_from_checkpoint=args.resume_from_checkpoint,
                              prepare_only=args.prepare_only)

@@ -8,12 +8,10 @@ import json
 import os
 from pathlib import Path
 
-from secpo.evaluation.sep_adaptive import atomic_write_json
-from secpo.evaluation.sep_judge import atomic_write_jsonl
 from .artifact_versions import (VERSION_SUFFIX, committed_version, is_version_view,
                                 logical_artifact_path, publish_version, version_view_target)
 from .prompts import digest
-from .records import sha256
+from .json_io import atomic_write_json, atomic_write_jsonl, sha256
 
 EXPORT_SCHEMA = "crsecpo-collection-exports-v1"
 

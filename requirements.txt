@@ -3,6 +3,5 @@ transformers==5.5.4
 peft==0.19.1
 datasets==4.8.5
 accelerate==1.13.0
-deepspeed==0.18.9
 safetensors==0.7.0
 pytest>=8.0,<10

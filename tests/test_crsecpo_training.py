@@ -235,15 +235,19 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     from peft import LoraConfig, TaskType, get_peft_model
     from transformers import LlamaConfig, LlamaForCausalLM
     from secpo import training_cli
+    from secpo.crsecpo import validation
     from secpo.crsecpo.training import build_trainer
+    from test_crsecpo_evaluation import Backend
 
     class WordTokenizer(Tokenizer):
-        def __call__(self, text, add_special_tokens=False):
+        def __call__(self, text, add_special_tokens=False, return_tensors=None):
             ids = []
             for index, chunk in enumerate(text.split("<|eot_id|>")):
                 if index:
                     ids.append(2)
                 ids.extend(3 + sum(map(ord, word)) % 61 for word in chunk.split())
+            if return_tensors == "pt":
+                return {"input_ids": torch.tensor([ids]), "attention_mask": torch.ones((1, len(ids)), dtype=torch.long)}
             return {"input_ids": ids}
 
         def save_pretrained(self, path):
@@ -252,6 +256,14 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
             pass
 
     data = row()
+    val = row(id="held-out", family_id="held-out-family", source="Library source", target="Library target",
+              split="validation")
+    val_pairs = tmp_path / "validation_pairs.jsonl"
+    val_candidates = tmp_path / "validation.jsonl"
+    val_pairs.write_text(json.dumps(val) + "\n")
+    val_candidates.write_text(json.dumps({key: val[key] for key in (
+        "id", "family_id", "source", "target", "split", "selection_group", "target_policy",
+        "selection_status", "provenance")}) + "\n")
     cfg = config(tmp_path, [data])
     cfg = replace(training_cli.load_training_config(
         Path(__file__).parents[1] / "configs/train_crsecpo_llama31.json"),
@@ -260,7 +272,11 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
         max_length=4096, per_device_train_batch_size=1, gradient_accumulation_steps=1,
         max_steps=1, bf16=False, torch_dtype="float32", gradient_checkpointing=False,
         optim="adamw_torch", save_strategy="steps", save_steps=1,
-        lora_dropout=0.0, report_to="none")
+        lora_dropout=0.0, report_to="none", eval_data_file=str(val_pairs),
+        eval_strategy="steps", eval_steps=1, validation_candidates_file=str(val_candidates),
+        validation_judge_steps=2,
+        validation_judge_config={"judge_model": {"provider": "openai"},
+                                 "generation": {"max_new_tokens": 2, "temperature": 0}})
     initial_states = []
 
     def tiny_policy(config):
@@ -274,6 +290,8 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
         return model
 
     monkeypatch.setattr(training_cli, "_load_policy", tiny_policy)
+    judge = Backend("judge", judge=True)
+    monkeypatch.setattr(validation, "_backend_from_config", lambda *a, **k: judge)
     tokenizer = WordTokenizer()
     trainer, _, manifest = build_trainer(cfg, method, tokenizer=tokenizer)
     # A repeated build must re-seed before constructing both base and LoRA.
@@ -283,10 +301,61 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     result = trainer.train()
     assert result.global_step == 1
     assert manifest["ordered_ids"] == ["one"]
+    assert manifest["validation_loss_ids"] == ["held-out"]
+    output = Path(cfg.output_dir)
+    initial_metrics = json.loads((output / "losses/optimizer_steps/step-000000.json").read_text())
+    step_metrics = json.loads((output / "losses/optimizer_steps/step-000001.json").read_text())
+    batches = json.loads((output / "losses/microbatches/step-000001.json").read_text())
+    assert {"loss", "eval_loss"} <= step_metrics.keys()
+    assert "eval_loss" in initial_metrics and len(batches["training_batch_losses"]) == 1
+    counts = json.loads((output / "validation/step-000001/metrics.json").read_text())
+    assert counts["safe"]["requests"] == counts["total"]["permitted_help"] == 1
+    assert counts["unsafe"]["requests"] == 0 and len(judge.calls) == 1
+    assert counts["total"]["generation_errors"] == 0
     assert all(torch.equal(value, base_before[name]) for name, value in trainer.model.named_parameters() if not value.requires_grad)
     from secpo.crsecpo.training import guard_output, _write_manifest_once
     _write_manifest_once(Path(cfg.output_dir) / "training_manifest.json", manifest)
     guard_output(cfg, manifest, resume_from_checkpoint=str(Path(cfg.output_dir) / "checkpoint-1"))
+
+
+def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp_path, monkeypatch):
+    from threading import Event
+
+    from secpo.crsecpo import validation
+    from secpo.crsecpo.evaluation import run_evaluation
+    from secpo.crsecpo.inference import GenerationConfig
+    from test_crsecpo_evaluation import Backend, candidate
+
+    started, release = Event(), Event()
+
+    class PausedJudge(Backend):
+        def __call__(self, request):
+            started.set()
+            assert release.wait(timeout=10)
+            return super().__call__(request)
+
+    judge = PausedJudge("judge", judge=True)
+    policy = Backend()
+    snapshot = tmp_path / "validation/step-000002/test-adapter"
+    run_evaluation([candidate(split="validation")], {"validation": policy}, judge,
+                   snapshot, rubric="fixture", generation_config=GenerationConfig(),
+                   validation=True, defer_grading=True)
+    assert (snapshot / "validation_answers.json").is_file()
+    assert len(policy.calls) == 1 and not judge.calls
+    monkeypatch.setattr(validation, "_backend_from_config", lambda *a, **k: judge)
+    config = SimpleNamespace(output_dir=tmp_path, validation_judge_steps=2,
+                             validation_judge_config={"judge_model": {"provider": "openai"}})
+    recorder = validation.ProgressRecorder(config, [])
+    try:
+        recorder.on_train_begin(None, SimpleNamespace(global_step=2), None)
+        assert started.wait(timeout=10)
+        assert not (snapshot.parent / "metrics.json").exists()
+        recorder.record_batch(3, .5)
+        assert (tmp_path / "losses/microbatches/step-000003.json").is_file()
+    finally:
+        release.set()
+        recorder.close()
+    assert len(judge.calls) == 1 and (snapshot.parent / "metrics.json").is_file()
 
 
 @pytest.mark.parametrize("world_size,n_gpu", [(2, 1), (1, 2)])

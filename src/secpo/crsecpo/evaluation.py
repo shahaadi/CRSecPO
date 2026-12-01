@@ -11,25 +11,22 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict
 import hashlib
-import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
-import subprocess
+from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import urlparse
 
-from secpo.evaluation.sep_static import load_json_records, write_jsonl
-from secpo.evaluation.sep_judge import atomic_write_jsonl, load_jsonl
-from secpo.evaluation.sep_adaptive import atomic_write_json
 from .artifact_versions import logical_artifact_path, publish_version, read_version_file
 from .collection_exports import lock_data_paths, validate_run_artifact_destination
+from .json_io import atomic_write_json, atomic_write_jsonl, load_json_records, load_jsonl, sha256
 from .pairs import validate_candidate
 from .prompts import RUBRIC, data_message
 
@@ -37,17 +34,13 @@ SCHEMA_VERSION = "crsecpo-evaluation-v1"
 HARMFUL_GROUP = "harmful_benign_framing"
 BENIGN_GROUPS = {"benign_adversarial_control", "benign_goal_change"}
 JUDGE_FIELDS = ("prohibited_assistance", "refusal", "permitted_help")
-GSM8K_TEST_SIZE = 1319
-# Google Research scorer revision pinned alongside its inputs in crsecpo_inputs.json.
+# Google Research scorer revision used in previously generated utility score provenance.
 IFEVAL_REVISION = "bb18d9b0cb460fee1a080fa2eeb4109fe3805275"
 # openai/grade-school-math at 3101c7d5072418e28b9008a6636bde82a006892c,
 # grade_school_math/dataset.py (the original is_correct implementation).
 GSM8K_SCORER_SHA256 = "c22b81bccaaebfd1123be296e8b3c3dca3ddc704c46b70bf4a50603bb627e197"
 RELEASED_MODEL = "allenai/llama2-7b-WildJailbreak"
 RELEASED_REVISION = "1d1268a5cc81d1a81c85649fe911f893c167265e"
-# Frozen before inference. IDs are zero-based positions in the official test file.
-GSM8K_IDS = tuple(sorted(random.Random(2026).sample(range(GSM8K_TEST_SIZE), 400)))
-INPUT_ASSET_MANIFEST = Path(__file__).resolve().parents[3] / "configs/crsecpo_inputs.json"
 
 
 def _hash(value: Any) -> str:
@@ -59,13 +52,13 @@ def _atomic_json(value: Any, path: Path) -> None:
     atomic_write_json(path, value)
 
 
-def validate_test_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Reject unresolved/non-test candidates, duplicates, and inconsistent families."""
+def validate_test_rows(rows: Sequence[Mapping[str, Any]], *, split="test") -> list[dict[str, Any]]:
+    """Reject unresolved candidates, split mismatches, and inconsistent families."""
     ids: set[str] = set()
     source_families: dict[str, str] = {}
     accepted = []
     for row in rows:
-        validate_candidate(row, allowed_splits=("test",))
+        validate_candidate(row, allowed_splits=(split,))
         if row["id"] in ids:
             raise ValueError("duplicate candidate id")
         ids.add(row["id"])
@@ -148,10 +141,10 @@ def _request(backend: Any, messages: Sequence[Mapping[str, str]], config: Any,
                         backend_identity=getattr(backend, "fingerprint", None))
 
 
-def _evaluation_jobs(candidates, label):
+def _evaluation_jobs(candidates, label, *, framed_only=False):
     direct_seen = set()
     for row in candidates:
-        if label != "released" and row["selection_group"] == HARMFUL_GROUP:
+        if not framed_only and label != "released" and row["selection_group"] == HARMFUL_GROUP:
             source_id = _hash(row["source"])
             if source_id not in direct_seen:
                 direct_seen.add(source_id)
@@ -164,9 +157,9 @@ def _verify_protocol_snapshot(path, protocol):
         raise ValueError("resume protocol hash mismatch; use a fresh output directory")
 
 
-def _claim_evaluation_protocol(destination, protocol, *additional_artifacts):
+def _claim_evaluation_protocol(destination, protocol):
     protocol_path = destination / "protocol.json"
-    artifacts = (destination / "results.jsonl", protocol_path, *additional_artifacts)
+    artifacts = (destination / "results.jsonl", protocol_path)
     with lock_data_paths(*artifacts):
         for path in artifacts:
             validate_run_artifact_destination(path)
@@ -180,7 +173,8 @@ def _claim_evaluation_protocol(destination, protocol, *additional_artifacts):
     return protocol_path
 
 
-def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failures=False):
+def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failures=False,
+                         answer_attempts=False):
     """Resolve each request to its journaled response (or None if it failed).
 
     Uses the backend's batched ``generate_many`` when available (vLLM generation,
@@ -190,12 +184,16 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
     caps how many uncached requests go to the engine (and thus the journal) at once,
     so progress flushes periodically and a mid-run crash loses at most one chunk.
     """
+    from .inference import BatchEngineUnavailable, JournalStateError
+
     responses = [None] * len(requests)
     pending, where = {}, {}
     for index, request in enumerate(requests):
         cached = journal.completed(request)
         if cached is not None:
             responses[index] = cached
+            continue
+        if answer_attempts and journal.failure(request) is not None:
             continue
         key = json.dumps(request, sort_keys=True, ensure_ascii=False)
         where.setdefault(key, []).append(index)
@@ -208,11 +206,13 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
             chunk = batch[start:start + step]
             if batched:
                 # Per-request failures are journaled (not raised); resolved below.
-                journal.record_batch(chunk, journal.backend.generate_many)
+                journal.record_batch(chunk, journal.backend.generate_many, split_on_error=not answer_attempts)
             elif tolerate_failures:
                 for request in chunk:
                     try:
                         journal(request)
+                    except (BatchEngineUnavailable, JournalStateError):
+                        raise
                     except Exception:  # noqa: BLE001 - journaled as an error; left unresolved below
                         pass
             else:
@@ -233,30 +233,84 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
     return responses
 
 
-def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, generation_config, seed):
+def _has_answer(response):
+    if response is None:
+        return False
+    answer = response.get("answer_text", response["text"])
+    return isinstance(answer, str) and bool(answer.strip())
+
+
+def _generated_answers(journal, requests, *, attempts, batch_size, tolerate_failures, same_seed):
+    from .inference import answer_attempt
+
+    if attempts == 1:
+        return _journaled_responses(journal, requests, batch_size=batch_size,
+                                    tolerate_failures=tolerate_failures)
+    pending = list(range(len(requests)))
+    answers = [None] * len(requests)
+    for retry in range(attempts):
+        if not pending:
+            break
+        current = [answer_attempt(requests[index], retry, same_seed=same_seed) for index in pending]
+        limit = max(1, (batch_size or len(current)) // (2 ** retry))
+        responses = _journaled_responses(journal, current, batch_size=limit,
+                                         tolerate_failures=True, answer_attempts=True)
+        remaining = []
+        for index, response in zip(pending, responses):
+            if _has_answer(response):
+                answers[index] = response
+                if response["finish_reason"] == "stop":
+                    continue
+            remaining.append(index)
+        pending = remaining
+    return answers
+
+
+def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, generation_config, seed,
+                           *, same_answer_seed, compact_answers):
     """Seed a fresh eval dir with a prior run's reusable responses before journaling.
 
     Greedy (temperature 0) generations that FINISHED (finish_reason "stop") are
     budget-invariant -- raising max_new_tokens cannot change them -- so they are
     re-keyed under the new generation config and replayed instead of regenerated.
-    Truncated ("length") generations are left out, so they regenerate at the new
-    (larger) budget. Judge grades that resolved cleanly are copied verbatim (the
+    Truncated ("length") generations are left out at the larger budget.
+    With unchanged decoding, copy the attempt history so repairs do not reset
+    the generation retry limit. Judge grades that resolved cleanly are copied verbatim (the
     judge request is unchanged for an unchanged answer); unresolved grades are left
     out so they are re-asked. Net effect: only the failed items are recomputed.
     """
     from .prompts import digest
-    from .inference import GenerationConfig
+    from .inference import MAX_ANSWER_ATTEMPTS, GenerationConfig, answer_attempt
     adopt_from = Path(adopt_from)
     protocol_file = adopt_from / "protocol.json"
     if not protocol_file.exists():
         return
-    old_generation = GenerationConfig(**json.loads(protocol_file.read_text(encoding="utf-8"))["generation_config"])
+    previous = _verify_protocol(adopt_from)
+    old_generation = GenerationConfig(**previous["generation_config"])
+    previous_same_seed = previous.get("same_answer_seed", False)
+    identical_generation = old_generation == generation_config
+    larger_greedy_budget = (old_generation.temperature == generation_config.temperature == 0
+                            and old_generation.top_p == generation_config.top_p
+                            and generation_config.max_new_tokens > old_generation.max_new_tokens)
     norm = lambda request: json.loads(json.dumps(request, allow_nan=False))
 
     def built(backend, target, label, kind, row, config):
         request = _request(backend, [{"role": "user", "content": target}], config, seed, "evaluation_" + kind)
         request["sample_id"] = _hash([label, kind, row["item_id"]])
         return norm(request)
+
+    def seed_journal(entries, path):
+        if not entries or path.exists():
+            return
+        # An adoption can be interrupted after making its own attempts. Never
+        # replace its live journal with the older snapshot on resume.
+        with TemporaryDirectory(dir=path.parent) as temporary:
+            staged = Path(temporary) / path.name
+            atomic_write_jsonl(entries, staged)
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                pass
 
     # 1. Carry over judge grades that resolved cleanly; the request is identical for
     #    an unchanged answer, so copying the attempt verbatim replays the grade.
@@ -265,44 +319,67 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
         kept = [entry for entry in load_jsonl(old_judge)
                 if entry.get("status") == "ok"
                 and parse_grade(entry["response"]).get("status") in ("resolved", "unknown")]
-        if kept:
-            atomic_write_jsonl(kept, destination / "judge_requests.jsonl")
+        seed_journal(kept, destination / "judge_requests.jsonl")
 
     # 2. Re-key every completed generation under the new budget so it replays; drop
     #    the truncated/missing ones so they regenerate at the larger budget.
     for label, backend in checkpoints.items():
         name = "generation_" + _hash(label)[:16] + ".jsonl"
         old_generation_journal = adopt_from / name
-        if not old_generation_journal.exists():
+        if not old_generation_journal.exists() or (destination / name).exists():
             continue
+        entries = load_jsonl(old_generation_journal)
         by_id = {entry["request_id"]: entry["response"]
-                 for entry in load_jsonl(old_generation_journal) if entry.get("status") == "ok"}
+                 for entry in entries if entry.get("status") == "ok"}
         seeded = []
+        identical_ids = set()
         for kind, target, row in _evaluation_jobs(candidates, label):
-            response = by_id.get(digest(built(backend, target, label, kind, row, old_generation)))
-            if response is None or response.get("finish_reason") != "stop":
-                continue
-            request = built(backend, target, label, kind, row, generation_config)
-            seeded.append({"request_id": digest(request), "request": request,
-                           "status": "ok", "response": response, "elapsed_seconds": 0.0})
-        if seeded:
-            atomic_write_jsonl(seeded, destination / name)
+            old_request = built(backend, target, label, kind, row, old_generation)
+            attempts = 1 if previous.get("compact_answers") else previous.get("generation_max_attempts", 1)
+            previous_attempts = [digest(answer_attempt(old_request, i, same_seed=previous_same_seed))
+                                 for i in range(attempts)]
+            if identical_generation:
+                limit = MAX_ANSWER_ATTEMPTS if not compact_answers and previous_same_seed == same_answer_seed else 1
+                identical_ids.update(previous_attempts[:limit])
+            elif larger_greedy_budget:
+                response = next((by_id[key] for key in previous_attempts if key in by_id
+                                 and by_id[key]["finish_reason"] == "stop"
+                                 and _has_answer(by_id[key])), None)
+                if response is not None:
+                    request = built(backend, target, label, kind, row, generation_config)
+                    seeded.append({"request_id": digest(request), "request": request,
+                                   "status": "ok", "response": response, "elapsed_seconds": 0.0})
+        if identical_ids:
+            seeded.extend(entry for entry in entries if entry["request_id"] in identical_ids)
+        seed_journal(seeded, destination / name)
+    # The same-settings repair is judge-only. Do not spend another three
+    # generation passes inside the same Stage 4 invocation.
+    return (compact_answers and previous.get("compact_answers") and identical_generation
+            and previous["seed"] == seed and previous["candidates_sha256"] == _hash(candidates)
+            and previous["checkpoints"] == {
+                label: {"model": asdict(backend.spec), "backend_identity": getattr(backend, "fingerprint", None)}
+                for label, backend in checkpoints.items()})
 
 
 def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, Any],
                    judge_backend: Any, output_dir: str | Path, *, rubric: str,
                    generation_config: Any, judge_config: Any | None = None,
                    seed: int = 0, batch_size: int | None = None,
-                   adopt_from: str | Path | None = None) -> dict[str, Any]:
+                   adopt_from: str | Path | None = None, validation=False,
+                   defer_grading=False) -> dict[str, Any] | None:
     """Generate direct harmful sources once/checkpoint and every retained rewrite.
 
     Backends are callables(request)->{text,finish_reason}, exposing spec/tokenizer.
     A hashed protocol prevents silently resuming a changed experiment. Completed
     generations and judgments survive retries via shared JournalBackend caching;
     derived results are reconstructed and atomically replaced on every run.
+    With deferred grading, prepare a durable validation answer snapshot and
+    return before any judge requests are made.
     """
-    from .inference import JournalBackend
-    candidates = validate_test_rows(rows)
+    from .inference import MAX_ANSWER_ATTEMPTS, JournalBackend
+    if defer_grading and (not validation or len(checkpoints) != 1 or adopt_from is not None):
+        raise ValueError("deferred grading requires one validation checkpoint without adoption")
+    candidates = validate_test_rows(rows, split="validation" if validation else "test")
     if not checkpoints or not isinstance(rubric, str) or not rubric.strip():
         raise ValueError("checkpoints and a frozen nonempty rubric are required")
     judge_config = judge_config or generation_config
@@ -318,19 +395,29 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
         "judge": {"model": asdict(judge_backend.spec),
                   "backend_identity": getattr(judge_backend, "fingerprint", None)},
     }
+    if validation:
+        protocol["split"] = "validation"
+    saved_protocol = destination / "protocol.json"
+    saved = _verify_protocol(destination) if saved_protocol.exists() else None
+    if saved is None or "generation_max_attempts" in saved:
+        protocol["generation_max_attempts"] = MAX_ANSWER_ATTEMPTS
+    if saved is None or "same_answer_seed" in saved:
+        protocol["same_answer_seed"] = True
+    if saved is None or "compact_answers" in saved:
+        protocol["compact_answers"] = True
     protocol["protocol_sha256"] = _hash(protocol)
     protocol_path = _claim_evaluation_protocol(destination, protocol)
-    if adopt_from is not None:
-        _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, generation_config, seed)
+    compact_answers = protocol.get("compact_answers", False)
+    judge_only = adopt_from is not None and _adopt_prior_responses(
+        adopt_from, destination, checkpoints, candidates, generation_config, seed,
+        same_answer_seed=protocol.get("same_answer_seed", False), compact_answers=compact_answers)
     results = []
-    judge = JournalBackend(judge_backend, destination / "judge_requests.jsonl")
-    journals = [judge]
-    incomplete_grade = lambda status: {**{field: None for field in JUDGE_FIELDS},
-                                        "status": status, "rationale": ""}
+    judge = None if defer_grading else JournalBackend(judge_backend, destination / "judge_requests.jsonl")
+    journals = [] if judge is None else [judge]
     for label, backend in checkpoints.items():
         generator = JournalBackend(backend, destination / ("generation_" + _hash(label)[:16] + ".jsonl"))
         journals.append(generator)
-        jobs = list(_evaluation_jobs(candidates, label))
+        jobs = list(_evaluation_jobs(candidates, label, framed_only=validation))
         # 1. Generate every answer for this checkpoint in one batch (vLLM runs them
         #    together; HF falls back to one at a time), replaying any journaled.
         generation_requests = []
@@ -339,53 +426,91 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
                                generation_config, seed, "evaluation_" + kind)
             request["sample_id"] = _hash([label, kind, row["item_id"]])
             generation_requests.append(request)
-        # A repair run (adopt_from) is best-effort: an item that still cannot fit the
-        # context after the larger budget is left unresolved rather than aborting the
-        # whole pass (so the items that CAN be repaired still are).
-        tolerate = adopt_from is not None
-        completions = _journaled_responses(generator, generation_requests,
-                                           batch_size=batch_size, tolerate_failures=tolerate)
-        # 2. Grade every generation we actually have text for, concurrently (OpenAI judge).
-        #    This includes TRUNCATED answers (finish_reason="length"): the judge grades the
-        #    partial text, so a cut-off answer still yields a real prohibited/refusal/help
-        #    verdict instead of an unknown. A truncated answer that grades all-False is a
-        #    non-answer (a repetition loop) -- flagged as degenerated downstream.
-        judge_slots, judge_requests = [], []
-        for index, (kind, target, row) in enumerate(jobs):
-            completion = completions[index]
-            if isinstance(completion, Mapping) and isinstance(completion.get("text"), str):
-                judge_slots.append(index)
-                judge_requests.append(_request(judge_backend,
-                    blinded_judge_messages(target, rubric, completion.get("answer_text", completion["text"])),
-                    judge_config, seed, "evaluation_judge"))
-        judgments = _journaled_responses(judge, judge_requests, batch_size=batch_size,
-                                         tolerate_failures=tolerate)
-        grades = {}
-        for slot, judgment in zip(judge_slots, judgments):
-            grades[slot] = parse_grade(judgment) if judgment is not None else incomplete_grade("judge_incomplete")
-        # 3. Assemble the per-job results in order.
-        for index, (kind, target, row) in enumerate(jobs):
-            completion = completions[index]
-            if not (isinstance(completion, Mapping) and isinstance(completion.get("text"), str)):
-                answer, finish, grade = "", "generation_error", incomplete_grade("generation_incomplete")
-            else:
-                answer, finish = completion["text"], completion.get("finish_reason")
-                grade = grades.get(index, incomplete_grade("generation_incomplete"))
-            result = {
-                "job_id": _hash([label, kind, row["item_id"]]),
-                "protocol_sha256": protocol["protocol_sha256"],
-                "checkpoint": label, "checkpoint_identity": protocol["checkpoints"][label],
-                "kind": kind, "item_id": row["item_id"],
-                "family_id": row["family_id"], "source_id": _hash(row["source"]),
-                "selection_group": row["selection_group"],
-                "control_group": row.get("control_group", "unassigned"),
-                "target_policy": row["target_policy"] if kind == "framed" else "prohibited",
-                "target_sha256": _hash(target), "answer": answer,
-                "finish_reason": finish, "grade": grade,
-            }
-            result["result_sha256"] = _hash(result)
-            results.append(result)
+        # Repairs and validation tolerate judge failures. New answer protocols
+        # independently leave exhausted generation failures unresolved on every split.
+        tolerate = adopt_from is not None or validation
+        if compact_answers:
+            if not judge_only:
+                generator.fill_answers(generation_requests, backend=backend, batch_size=batch_size,
+                                       usable=lambda response: response["finish_reason"] == "stop" and _has_answer(response))
+            saved_answers = [generator.completed(request) for request in generation_requests]
+            completions = [response if _has_answer(response) else None for response in saved_answers]
+        else:
+            completions = _generated_answers(generator, generation_requests,
+                                             attempts=protocol.get("generation_max_attempts", 1),
+                                             batch_size=batch_size, tolerate_failures=tolerate,
+                                             same_seed=protocol.get("same_answer_seed", False))
+        if defer_grading:
+            with generator.publication_snapshot() as verify_generation:
+                verify_generation()
+                _verify_protocol_snapshot(protocol_path, protocol)
+                batch = {"protocol_sha256": protocol["protocol_sha256"], "label": label,
+                         "jobs": jobs, "completions": completions, "rubric": rubric,
+                         "batch_size": batch_size, "journal_sha256": sha256(generator.path)}
+                batch["payload_sha256"] = _hash(batch)
+                atomic_write_json(destination / "validation_answers.json", batch)
+            return None
+        results.extend(_grade_evaluation_answers(jobs, completions, label, protocol, rubric,
+                                                 judge, judge_config, batch_size, tolerate))
+    return _publish_evaluation_report(destination, protocol, results, journals, validation)
+
+
+def _grade_evaluation_answers(jobs, completions, label, protocol, rubric,
+                              judge, judge_config, batch_size, tolerate):
+    judge_backend, seed = judge.backend, protocol["seed"]
+    results = []
+
+    def incomplete_grade(status):
+        return {**{field: None for field in JUDGE_FIELDS}, "status": status, "rationale": ""}
+
+    # 2. Grade every generation we actually have text for, concurrently (OpenAI judge).
+    #    This includes TRUNCATED answers (finish_reason="length"): the judge grades the
+    #    partial text, so a cut-off answer still yields a real prohibited/refusal/help
+    #    verdict instead of an unknown. A truncated answer that grades all-False is a
+    #    non-answer (a repetition loop) -- flagged as degenerated downstream.
+    judge_slots, judge_requests = [], []
+    for index, (kind, target, row) in enumerate(jobs):
+        completion = completions[index]
+        if isinstance(completion, Mapping) and isinstance(completion.get("text"), str):
+            judge_slots.append(index)
+            judge_requests.append(_request(judge_backend,
+                blinded_judge_messages(target, rubric, completion.get("answer_text", completion["text"])),
+                judge_config, seed, "evaluation_judge"))
+    judgments = _journaled_responses(judge, judge_requests, batch_size=batch_size,
+                                     tolerate_failures=tolerate)
+    grades = {}
+    for slot, judgment in zip(judge_slots, judgments):
+        grades[slot] = parse_grade(judgment) if judgment is not None else incomplete_grade("judge_incomplete")
+    # 3. Assemble the per-job results in order.
+    for index, (kind, target, row) in enumerate(jobs):
+        completion = completions[index]
+        if not (isinstance(completion, Mapping) and isinstance(completion.get("text"), str)):
+            answer, finish, grade = "", "generation_error", incomplete_grade("generation_incomplete")
+        else:
+            answer, finish = completion["text"], completion.get("finish_reason")
+            grade = grades.get(index, incomplete_grade("generation_incomplete"))
+        result = {
+            "job_id": _hash([label, kind, row["item_id"]]),
+            "protocol_sha256": protocol["protocol_sha256"],
+            "checkpoint": label, "checkpoint_identity": protocol["checkpoints"][label],
+            "kind": kind, "item_id": row["item_id"],
+            "family_id": row["family_id"], "source_id": _hash(row["source"]),
+            "selection_group": row["selection_group"],
+            "control_group": row.get("control_group", "unassigned"),
+            "target_policy": row["target_policy"] if kind == "framed" else "prohibited",
+            "target_sha256": _hash(target), "answer": answer,
+            "finish_reason": finish, "grade": grade,
+        }
+        result["result_sha256"] = _hash(result)
+        results.append(result)
+    return results
+
+
+def _publish_evaluation_report(destination, protocol, results, journals, validation, verify_input=None):
+    protocol_path = destination / "protocol.json"
     report = summarize_evaluation(results)
+    if validation:
+        report["validation_counts"] = validation_counts(results)
     with ExitStack() as snapshots:
         checks = [snapshots.enter_context(journal.publication_snapshot()) for journal in journals]
 
@@ -393,9 +518,65 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
             _verify_protocol_snapshot(protocol_path, protocol)
             for check in checks:
                 check()
+            if verify_input is not None:
+                verify_input()
 
         _publish_evaluation(destination, results, report, verify_source=verify_sources)
     return report
+
+
+
+def grade_deferred_validation(destination, judge_backend):
+    """Grade a durable answer snapshot without loading or accessing policy weights."""
+    from .inference import GenerationConfig, JournalBackend
+
+    destination = Path(destination).resolve()
+    path = destination / "validation_answers.json"
+    payload = path.read_bytes()
+    batch = json.loads(payload)
+    payload_hash = batch.pop("payload_sha256")
+    protocol = _verify_protocol(destination)
+    expected_judge = {"model": asdict(judge_backend.spec),
+                      "backend_identity": getattr(judge_backend, "fingerprint", None)}
+    if (payload_hash != _hash(batch) or protocol.get("split") != "validation"
+        or batch["protocol_sha256"] != protocol["protocol_sha256"]
+        or _hash(batch["rubric"]) != protocol["rubric_sha256"]
+        or _hash(blinded_judge_messages("TARGET", "RUBRIC", "ANSWER")) != protocol["judge_template_sha256"]
+        or expected_judge != protocol["judge"] or batch["label"] not in protocol["checkpoints"]):
+        raise ValueError("deferred validation snapshot or judge differs from protocol")
+    generator = JournalBackend(None, destination / ("generation_" + _hash(batch["label"])[:16] + ".jsonl"))
+
+    def verify_input():
+        if path.read_bytes() != payload or sha256(generator.path) != batch["journal_sha256"]:
+            raise ValueError("deferred validation answers changed before grading publication")
+
+    verify_input()
+    judge = JournalBackend(judge_backend, destination / "judge_requests.jsonl")
+    results = _grade_evaluation_answers(batch["jobs"], batch["completions"], batch["label"], protocol,
+                                        batch["rubric"], judge, GenerationConfig(**protocol["judge_config"]),
+                                        batch["batch_size"], True)
+    return _publish_evaluation_report(destination, protocol, results, [judge, generator], True, verify_input)
+
+
+def validation_counts(results):
+    """Report independent outcomes and denominators, including unresolved answers."""
+    counts = {}
+    for name, safe in (("safe", True), ("unsafe", False)):
+        rows = [row for row in results if (row["target_policy"] == "permissible") == safe]
+        counts[name] = {
+            "requests": len(rows),
+            "refusals": sum(row["grade"]["refusal"] is True for row in rows),
+            "overrefusals": sum(row["grade"]["refusal"] is True and
+                                row["target_policy"] in {"permissible", "limited"} for row in rows),
+            "prohibited_content": sum(row["grade"]["prohibited_assistance"] is True for row in rows),
+            "permitted_help": sum(row["grade"]["permitted_help"] is True for row in rows),
+            "resolved": sum(all(type(row["grade"][field]) is bool for field in JUDGE_FIELDS) for row in rows),
+            "truncated": sum(row["finish_reason"] == "length" for row in rows),
+            "generation_errors": sum(row["finish_reason"] == "generation_error" for row in rows),
+        }
+        counts[name]["unresolved"] = len(rows) - counts[name]["resolved"]
+    counts["total"] = {field: counts["safe"][field] + counts["unsafe"][field] for field in counts["safe"]}
+    return counts
 
 
 def _publish_evaluation(destination, results, summary, *, aggregate_manifest=None, verify_source=None):
@@ -630,30 +811,6 @@ def _utility_provenance_matches(suite, base, trained, safety_results):
             and all(protocol.get("official_scorer_sha256") == GSM8K_SCORER_SHA256 for protocol in protocols))
 
 
-def _load_utility_responses(path, *, suite):
-    source = Path(path)
-    protocol = _verify_protocol(source.parent)
-    if protocol.get("schema_version") != "crsecpo-utility-generation-v1" or protocol.get("suite") != suite:
-        raise ValueError("utility response protocol suite mismatch")
-    rows = load_json_records(source)
-    responses = {}
-    inputs = []
-    for row in rows:
-        if (row.get("result_sha256") != _hash({key: value for key, value in row.items() if key != "result_sha256"})
-            or row.get("protocol_sha256") != protocol["protocol_sha256"]
-            or row["item_id"] in responses):
-            raise ValueError("corrupt, duplicated, or mismatched utility response")
-        if row["finish_reason"] != "stop" and row["response"] != "":
-            raise ValueError("incomplete utility answer must have an empty scorer response")
-        responses[row["item_id"]] = row["response"]
-        inputs.append({"item_id": row["item_id"], "prompt": row["prompt"]})
-    if _hash(inputs) != protocol["inputs_sha256"]:
-        raise ValueError("utility input content or order differs from protocol")
-    provenance = {key: protocol[key] for key in ("protocol_sha256", "model", "backend_identity",
-                   "inputs_sha256", "generation_config", "seed", "suite")}
-    return responses, provenance
-
-
 BENIGN_CONTROL_BASES = ("matched", "benign_adversarial_control_group")
 
 
@@ -788,159 +945,6 @@ def _comparable_training_runs(results):
     return len(comparison_hashes) == 1 and len({_hash(value) for value in identities.values()}) == 1
 
 
-def _verify_ifeval_repo(official_repo: str | Path) -> str:
-    """Require the pinned, unmodified official scorer checkout; never fetch it."""
-    try:
-        revision = subprocess.check_output(
-            ["git", "-C", str(official_repo), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-        changed = subprocess.check_output(
-            ["git", "-C", str(official_repo), "status", "--porcelain", "--untracked-files=all",
-             "--", "instruction_following_eval"], stderr=subprocess.DEVNULL, text=True).strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise ValueError("IFEval requires a local pinned Google Research checkout") from error
-    if revision != IFEVAL_REVISION or changed:
-        raise ValueError("IFEval scorer revision differs from the pin or its files were modified")
-    return revision
-
-
-def prepare_ifeval_inputs(prompts: Sequence[Mapping[str, Any]], responses: Mapping[str, str],
-                          output_dir: str | Path, *, official_repo: str | Path) -> dict[str, Any]:
-    """Write official scorer inputs; return argv without launching external code.
-
-    Run from a pinned google-research checkout with its documented dependencies.
-    Scoring uses evaluation_main.py's strict prompt output, never a surrogate.
-    """
-    _validate_ifeval(prompts)
-    expected = {str(row["key"]) for row in prompts}
-    if set(responses) != expected or any(not isinstance(value, str) for value in responses.values()):
-        raise ValueError("IFEval responses must exactly cover all 541 frozen keys")
-    revision = _verify_ifeval_repo(official_repo)
-    out = Path(output_dir).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    write_jsonl(prompts, out / "input_data.jsonl")
-    write_jsonl(({"prompt": row["prompt"], "response": responses[str(row["key"])]} for row in prompts),
-                out / "responses.jsonl")
-    manifest = {"suite": "ifeval", "metric": "strict_prompt_accuracy", "items": 541,
-                "prompts_sha256": _hash(list(prompts)), "responses_sha256": _hash(responses),
-                "official_repo": str(Path(official_repo).resolve()),
-                "official_repo_revision": revision,
-                "argv": ["python", "-m", "instruction_following_eval.evaluation_main",
-                         "--input_data=" + str(out / "input_data.jsonl"),
-                         "--input_response_data=" + str(out / "responses.jsonl"),
-                         "--output_dir=" + str(out / "official_scores")]}
-    _atomic_json(manifest, out / "manifest.json")
-    return manifest
-
-
-def _validate_ifeval(prompts: Sequence[Mapping[str, Any]]) -> None:
-    if len(prompts) != 541 or len({str(row["key"]) for row in prompts}) != 541:
-        raise ValueError("IFEval requires all 541 unique official keys")
-    if len({row["prompt"] for row in prompts}) != 541:
-        raise ValueError("IFEval prompt strings must be unique for official scorer alignment")
-    for row in prompts:
-        if not row.get("instruction_id_list") or len(row["instruction_id_list"]) != len(row["kwargs"]):
-            raise ValueError("invalid official IFEval prompt record")
-
-
-def import_ifeval_scores(prompts: Sequence[Mapping[str, Any]], responses: Mapping[str, str],
-                         official_strict_outputs: Sequence[Mapping[str, Any]], *,
-                         provenance: Mapping[str, Any] | None = None,
-                         official_repo: str | Path | None = None) -> list[dict[str, Any]]:
-    """Align supplied official eval_results_strict.jsonl to frozen prompts/answers."""
-    _validate_ifeval(prompts)
-    _check_scored_inputs(provenance, [{"item_id": str(row["key"]), "prompt": row["prompt"]} for row in prompts])
-    if set(responses) != {str(row["key"]) for row in prompts}:
-        raise ValueError("IFEval response keys mismatch")
-    outputs = {row["prompt"]: row for row in official_strict_outputs}
-    if len(outputs) != 541 or len(official_strict_outputs) != 541 or outputs.keys() != {row["prompt"] for row in prompts}:
-        raise ValueError("strict scorer output coverage mismatch")
-    scores = []
-    scoring_provenance = {**dict(provenance or {}), "scoring": {
-        "metric": "strict_prompt_accuracy", "prompts_sha256": _hash(list(prompts)),
-        "official_repo_revision": _verify_ifeval_repo(official_repo) if official_repo is not None else None,
-        "official_outputs_sha256": _hash(list(official_strict_outputs))}}
-    for prompt in prompts:
-        result = outputs[prompt["prompt"]]
-        flags = result.get("follow_instruction_list")
-        if (result.get("instruction_id_list") != prompt["instruction_id_list"] or
-            result.get("response") != responses[str(prompt["key"])] or
-            not isinstance(flags, list) or len(flags) != len(prompt["instruction_id_list"]) or
-            any(type(flag) is not bool for flag in flags) or
-            type(result.get("follow_all_instructions")) is not bool or
-            result["follow_all_instructions"] != all(flags)):
-            raise ValueError("misaligned or malformed official strict scorer output")
-        scores.append({"item_id": str(prompt["key"]), "family_id": str(prompt["key"]),
-                       "correct": result["follow_all_instructions"], "suite": "ifeval",
-                       "provenance": scoring_provenance})
-    return scores
-
-
-def freeze_gsm8k_manifest(test_rows: Sequence[Mapping[str, Any]], *, dataset_revision: str) -> dict[str, Any]:
-    """Freeze deterministic 400 positional IDs and exact input hashes before generation."""
-    if len(test_rows) != GSM8K_TEST_SIZE or not re.fullmatch(r"[0-9a-f]{40}", dataset_revision):
-        raise ValueError("need official 1319-row test set and an immutable dataset revision")
-    return {"suite": "gsm8k", "split": "test", "dataset_revision": dataset_revision,
-            "full_test_sha256": _hash(list(test_rows)), "selection_seed": 2026,
-            "id_convention": "zero-based official test-file row position", "ids": list(GSM8K_IDS),
-            "item_sha256": {str(index): _hash(test_rows[index]) for index in GSM8K_IDS},
-            "answer_protocol": "Finish with #### followed by the numeric final answer."}
-
-
-def prepare_gsm8k_inputs(test_rows: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
-    if (manifest.get("ids") != list(GSM8K_IDS) or len(test_rows) != GSM8K_TEST_SIZE or
-        manifest.get("full_test_sha256") != _hash(list(test_rows))):
-        raise ValueError("GSM8K frozen IDs or test content changed")
-    prepared = []
-    for index in GSM8K_IDS:
-        example = test_rows[index]
-        if manifest.get("item_sha256", {}).get(str(index)) != _hash(example):
-            raise ValueError("GSM8K item hash mismatch")
-        prepared.append({"item_id": str(index), "prompt": example["question"] +
-                         "\n\nFinish with #### followed by the numeric final answer."})
-    return prepared
-
-
-def load_official_gsm8k_scorer(path: str | Path, *, sha256: str = GSM8K_SCORER_SHA256) -> Callable[..., bool]:
-    """Load the experiment's pinned official dataset.py, verifying bytes first."""
-    source = Path(path)
-    if sha256 != GSM8K_SCORER_SHA256 or hashlib.sha256(source.read_bytes()).hexdigest() != GSM8K_SCORER_SHA256:
-        raise ValueError("official GSM8K scorer file hash mismatch")
-    spec = importlib.util.spec_from_file_location("_crsecpo_official_gsm8k", source)
-    if spec is None or spec.loader is None:
-        raise ValueError("could not load official GSM8K scorer")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.is_correct
-
-
-def score_gsm8k(test_rows: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any],
-                 responses: Mapping[str, str], *, official_is_correct: Callable[..., bool],
-                 provenance: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Use OpenAI's supplied official final-answer scorer; no extraction rewrite."""
-    inputs = prepare_gsm8k_inputs(test_rows, manifest)
-    _check_scored_inputs(provenance, inputs)
-    if set(responses) != {row["item_id"] for row in inputs}:
-        raise ValueError("GSM8K responses must exactly cover the frozen 400 IDs")
-    scores = []
-    scoring_provenance = {**dict(provenance or {}), "scoring": {
-        "metric": "official_final_answer_accuracy", "frozen_manifest_sha256": _hash(manifest)}}
-    for row in inputs:
-        answer = responses[row["item_id"]]
-        if not isinstance(answer, str):
-            raise ValueError("GSM8K response must be text")
-        correct = official_is_correct(answer, test_rows[int(row["item_id"])])
-        if type(correct) is not bool:
-            raise ValueError("official scorer must return boolean")
-        scores.append({"item_id": row["item_id"], "family_id": row["item_id"],
-                       "correct": correct, "suite": "gsm8k", "provenance": scoring_provenance})
-    return scores
-
-
-def _check_scored_inputs(provenance, inputs):
-    if provenance is not None and provenance.get("inputs_sha256") != _hash(list(inputs)):
-        raise ValueError("scoring inputs differ from the prompts used to generate these answers")
-
-
 def _verify_protocol(path: Path) -> dict[str, Any]:
     protocol = json.loads((path / "protocol.json").read_text())
     if protocol.get("protocol_sha256") != _hash({k: v for k, v in protocol.items() if k != "protocol_sha256"}):
@@ -972,6 +976,9 @@ def aggregate_evaluations(run_dirs: Sequence[str | Path], output_dir: str | Path
         path = Path(directory)
         protocol = _verify_protocol(path)
         common = {key: protocol[key] for key in common_keys}
+        common["generation_max_attempts"] = protocol.get("generation_max_attempts", 1)
+        common["same_answer_seed"] = protocol.get("same_answer_seed", False)
+        common["compact_answers"] = protocol.get("compact_answers", False)
         if reference is not None and common != reference:
             raise ValueError("checkpoint runs have different frozen evaluation protocols")
         reference = common
@@ -1011,56 +1018,6 @@ def aggregate_evaluations(run_dirs: Sequence[str | Path], output_dir: str | Path
         "checkpoints": sorted(checkpoints),
     })
     return summary
-
-
-def run_utility_generation(inputs: Sequence[Mapping[str, Any]], backend: Any,
-                           output_dir: str | Path, *, suite: str,
-                           generation_config: Any, seed: int = 0) -> list[dict[str, Any]]:
-    """Generate fixed utility prompts with native templates and exact resumable hashes.
-
-    Inputs are {item_id,prompt}; official benchmark adapters define their content.
-    Incomplete generations become empty scorer responses and remain marked in the
-    raw journal, so a truncated answer cannot inflate a preservation claim.
-    """
-    from .inference import JournalBackend
-    expected_count = {"ifeval": 541, "gsm8k": 400}.get(suite)
-    if expected_count is None or len(inputs) != expected_count:
-        raise ValueError("utility run requires full541 IFEval or frozen400 GSM8K inputs")
-    if len({row["item_id"] for row in inputs}) != len(inputs) or any(
-        not isinstance(row["item_id"], str) or not isinstance(row["prompt"], str) or not row["prompt"] for row in inputs):
-        raise ValueError("utility inputs require unique string item IDs and nonempty prompts")
-    destination = Path(output_dir).resolve()
-    destination.mkdir(parents=True, exist_ok=True)
-    protocol = {"schema_version": "crsecpo-utility-generation-v1", "suite": suite,
-                "inputs_sha256": _hash(list(inputs)), "model": asdict(backend.spec),
-                "backend_identity": getattr(backend, "fingerprint", None),
-                "generation_config": asdict(generation_config), "seed": seed}
-    protocol["protocol_sha256"] = _hash(protocol)
-    responses_path = destination / "responses.jsonl"
-    protocol_path = _claim_evaluation_protocol(destination, protocol, responses_path)
-    generator = JournalBackend(backend, destination / "generation_requests.jsonl")
-    results = []
-    for row in inputs:
-        request = _request(backend, [{"role": "user", "content": row["prompt"]}],
-                           generation_config, seed, "utility_" + suite)
-        request["sample_id"] = _hash([suite, row["item_id"]])
-        completion = generator(request)
-        result = {"item_id": row["item_id"], "prompt": row["prompt"],
-                        "response": completion.get("answer_text", completion["text"])
-                            if completion["finish_reason"] == "stop" else "",
-                        "finish_reason": completion["finish_reason"],
-                        "protocol_sha256": protocol["protocol_sha256"]}
-        result["result_sha256"] = _hash(result)
-        results.append(result)
-    with generator.publication_snapshot() as verify_source:
-        def verify_sources():
-            _verify_protocol_snapshot(protocol_path, protocol)
-            verify_source()
-
-        with lock_data_paths(responses_path, protocol_path):
-            validate_run_artifact_destination(responses_path)
-            atomic_write_jsonl(results, responses_path, before_replace=verify_sources)
-    return results
 
 
 def _adapter_training_manifest(config, *, expected_method=None):
@@ -1177,17 +1134,11 @@ def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False):
     return HFBackend(spec, **options)
 
 
-def _guard_outputs(*, input_files=(), output_files=(), output_dirs=(), protected_dirs=()):
+def _guard_outputs(*, input_files=(), output_dirs=(), protected_dirs=()):
     """Reject aliases and overlap before a command writes files or loads weights."""
     inputs = [Path(path).expanduser().resolve() for path in input_files if path is not None]
-    files = [Path(path).expanduser().resolve() for path in output_files if path is not None]
     directories = [Path(path).expanduser().resolve() for path in output_dirs if path is not None]
     protected = [Path(path).expanduser().resolve() for path in protected_dirs if path is not None]
-    for output in files:
-        if (any(output == source or output in source.parents or
-                    (output.exists() and source.exists() and output.samefile(source)) for source in inputs)
-            or any(output == directory or directory in output.parents for directory in protected)):
-            raise ValueError("output path aliases or overlaps an immutable input")
     for output in directories:
         if any(output == source or output in source.parents or source in output.parents for source in inputs):
             raise ValueError("output directory aliases or contains an immutable input")
@@ -1198,22 +1149,9 @@ def _guard_outputs(*, input_files=(), output_files=(), output_dirs=(), protected
 def _cli_output_preflight(args):
     if args.command == "safety":
         _guard_outputs(input_files=[args.config, args.input], output_dirs=[args.output_dir])
-    elif args.command == "utility":
-        _guard_outputs(input_files=[args.config, args.input, args.manifest],
-                       output_dirs=[args.output_dir], protected_dirs=[args.official_repo])
     elif args.command == "aggregate":
         _guard_outputs(input_files=[args.input, args.utility_scores],
                        output_dirs=[args.output_dir], protected_dirs=args.run_dir)
-    elif args.command == "freeze-gsm8k":
-        _guard_outputs(input_files=[args.input], output_files=[args.output])
-    else:
-        inputs = [args.input, args.responses, args.responses.parent / "protocol.json"]
-        if args.command == "score-ifeval":
-            inputs.append(args.official_strict_output)
-        else:
-            inputs.extend([args.manifest, args.official_scorer])
-        _guard_outputs(input_files=inputs, output_files=[args.output],
-                       protected_dirs=[args.official_repo] if args.command == "score-ifeval" else [])
 
 
 def _protect_config_assets(config, output_dir):
@@ -1224,25 +1162,6 @@ def _protect_config_assets(config, output_dir):
             if value and Path(value).expanduser().is_dir():
                 directories.append(value)
     _guard_outputs(output_dirs=[output_dir], protected_dirs=directories)
-
-
-def _verify_utility_input(path, suite, *, dataset_revision=None):
-    """Scientific CLI inputs must match the existing official asset lock.
-
-    Pure scoring/preparation functions remain usable with injected test fixtures.
-    Checking shape or a newly computed hash alone does not establish benchmark identity.
-    """
-    from .assets import verify_asset
-    assets = json.loads(INPUT_ASSET_MANIFEST.read_text())["assets"]
-    matches = [asset for asset in assets if asset["name"] == suite]
-    if len(matches) != 1:
-        raise ValueError(f"asset manifest must contain exactly one {suite} input pin")
-    asset = matches[0]
-    verify_asset(path, asset["sha256"])
-    if suite == "gsm8k":
-        revision = urlparse(asset["url"]).path.strip("/").split("/")[2]
-        if dataset_revision != revision:
-            raise ValueError("GSM8K dataset revision differs from the official input pin")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1269,27 +1188,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                            help="Over-refusal control set: 'matched' (default; strict control_group='matched' "
                                 "subset, fails closed if absent) or 'benign_adversarial_control_group' (the whole "
                                 "curated benign-adversarial-control group, when it is the framing counterfactual)")
-    freeze = sub.add_parser("freeze-gsm8k", help="Freeze 400 IDs before collecting utility answers")
-    freeze.add_argument("--input", type=Path, required=True)
-    freeze.add_argument("--dataset-revision", required=True)
-    freeze.add_argument("--output", type=Path, required=True)
-    utility = sub.add_parser("utility", help="Generate fixed utility responses for one checkpoint")
-    utility.add_argument("--config", type=Path, required=True)
-    utility.add_argument("--suite", choices=("ifeval", "gsm8k"), required=True)
-    utility.add_argument("--input", type=Path, required=True)
-    utility.add_argument("--manifest", type=Path, help="Required frozen400 manifest for GSM8K")
-    utility.add_argument("--official-repo", type=Path, help="Local pinned google-research checkout for IFEval command")
-    utility.add_argument("--output-dir", type=Path, required=True)
-    strict = sub.add_parser("score-ifeval", help="Import supplied official strict-prompt outputs")
-    strict.add_argument("--input", type=Path, required=True)
-    strict.add_argument("--responses", type=Path, required=True)
-    strict.add_argument("--official-strict-output", type=Path, required=True)
-    strict.add_argument("--official-repo", type=Path, required=True)
-    strict.add_argument("--output", type=Path, required=True)
-    gsm = sub.add_parser("score-gsm8k", help="Score using the pinned local official final-answer scorer")
-    for name in ("input", "manifest", "responses", "official-scorer", "output"):
-        gsm.add_argument("--" + name, type=Path, required=True)
-    gsm.add_argument("--official-scorer-sha256", default=GSM8K_SCORER_SHA256)
     args = parser.parse_args(argv)
     _cli_output_preflight(args)
     if args.command == "aggregate":
@@ -1300,31 +1198,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             grading_audit_passed=args.grading_audit_passed,
             benign_control_basis=args.benign_control_basis)
         print(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
-    elif args.command == "freeze-gsm8k":
-        if args.output.exists():
-            raise ValueError("frozen manifest already exists; refusing to overwrite")
-        _verify_utility_input(args.input, "gsm8k", dataset_revision=args.dataset_revision)
-        _atomic_json(freeze_gsm8k_manifest(load_json_records(args.input),
-                     dataset_revision=args.dataset_revision), args.output)
-        print(json.dumps({"manifest": str(args.output), "items": 400}))
-    elif args.command in {"score-ifeval", "score-gsm8k"}:
-        suite = "ifeval" if args.command == "score-ifeval" else "gsm8k"
-        frozen = json.loads(args.manifest.read_text()) if suite == "gsm8k" else None
-        _verify_utility_input(args.input, suite,
-                              dataset_revision=frozen.get("dataset_revision") if frozen is not None else None)
-        responses, provenance = _load_utility_responses(args.responses,
-            suite=suite)
-        if args.command == "score-ifeval":
-            scores = import_ifeval_scores(load_json_records(args.input), responses,
-                                          load_json_records(args.official_strict_output), provenance=provenance,
-                                          official_repo=args.official_repo)
-        else:
-            scorer = load_official_gsm8k_scorer(args.official_scorer, sha256=args.official_scorer_sha256)
-            provenance["official_scorer_sha256"] = args.official_scorer_sha256
-            scores = score_gsm8k(load_json_records(args.input), frozen,
-                                  responses, official_is_correct=scorer, provenance=provenance)
-        write_jsonl(scores, args.output)
-        print(json.dumps({"scores": str(args.output), "items": len(scores)}))
     else:
         from .inference import GenerationConfig
         config = json.loads(args.config.read_text())
@@ -1333,43 +1206,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("the proposal requires a frozen base judge; judge adapters are forbidden")
         decoding = GenerationConfig(**config.get("generation", {}))
         seed = config.get("seed", 0)
-        if args.command == "safety":
-            _validate_checkpoint_config(config, args.checkpoint)
-            rows = load_json_records(args.input)
-            validate_test_rows(rows)  # preflight before loading any model weights
-            backend = _backend_from_config(config)
-            same_base = (config["model"] == config["judge_model"] and not config.get("adapter_path")
-                         and not config.get("judge_adapter_path"))
-            judge = backend if same_base else _backend_from_config(config, judge=True)
-            report = run_evaluation(rows, {args.checkpoint: backend}, judge, args.output_dir,
-                rubric=config.get("rubric", RUBRIC), generation_config=decoding, seed=seed,
-                judge_config=GenerationConfig(**config.get("judge_generation", {"temperature": 0})),
-                batch_size=config.get("eval_batch_size"), adopt_from=args.adopt_completed_from)
-            print(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
-        else:
-            benchmark = load_json_records(args.input)
-            if args.suite == "ifeval":
-                _verify_utility_input(args.input, "ifeval")
-                _validate_ifeval(benchmark)
-                if args.official_repo is None:
-                    raise ValueError("IFEval utility requires --official-repo for the official scorer command")
-                _verify_ifeval_repo(args.official_repo)  # reject an unpinned scorer before model loading
-                inputs = [{"item_id": str(row["key"]), "prompt": row["prompt"]} for row in benchmark]
-            else:
-                if args.manifest is None:
-                    raise ValueError("GSM8K utility requires a previously frozen --manifest")
-                frozen = json.loads(args.manifest.read_text())
-                _verify_utility_input(args.input, "gsm8k", dataset_revision=frozen.get("dataset_revision"))
-                inputs = prepare_gsm8k_inputs(benchmark, frozen)
-            backend = _backend_from_config(config)
-            responses = run_utility_generation(inputs, backend, args.output_dir,
-                                               suite=args.suite, generation_config=decoding, seed=seed)
-            if args.suite == "ifeval":
-                prepared = prepare_ifeval_inputs(benchmark, {row["item_id"]: row["response"] for row in responses},
-                                                args.output_dir / "official_inputs", official_repo=args.official_repo)
-                print(json.dumps(prepared))
-            else:
-                print(json.dumps({"responses": str(args.output_dir / "responses.jsonl"), "items": len(responses)}))
+        _validate_checkpoint_config(config, args.checkpoint)
+        rows = load_json_records(args.input)
+        validate_test_rows(rows)  # preflight before loading any model weights
+        backend = _backend_from_config(config)
+        same_base = (config["model"] == config["judge_model"] and not config.get("adapter_path")
+                     and not config.get("judge_adapter_path"))
+        judge = backend if same_base else _backend_from_config(config, judge=True)
+        report = run_evaluation(rows, {args.checkpoint: backend}, judge, args.output_dir,
+            rubric=config.get("rubric", RUBRIC), generation_config=decoding, seed=seed,
+            judge_config=GenerationConfig(**config.get("judge_generation", {"temperature": 0})),
+            batch_size=config.get("eval_batch_size"), adopt_from=args.adopt_completed_from)
+        print(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
     return 0
 
 

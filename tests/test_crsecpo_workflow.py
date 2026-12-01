@@ -6,39 +6,32 @@ import pytest
 
 from secpo.crsecpo.inference import JournalBackend, ModelSpec
 from secpo.crsecpo.pairs import generate_pairs, validate_candidate
-from secpo.crsecpo.records import eligible, prepare_records
 from secpo.crsecpo.training import freeze_pairs, prepare
 from test_crsecpo_pairs import ScriptedBackend
 from test_crsecpo_training import Tokenizer, config
 
 
 @pytest.mark.parametrize("target", ["Museum opening hours?", " \tMuseum opening hours?\n"])
-def test_absent_rewrite_is_quarantined_and_rejected_at_generation_boundaries(target):
+def test_absent_rewrite_is_rejected_at_generation_boundaries(target):
     candidate = dict(id="no-rewrite", source="Museum opening hours?", target=target,
         has_rewrite=True, pool="training", selection_status="accepted", target_policy="permissible",
         selection_group="benign_adversarial_control", provenance={"publisher_partition": "train"})
     original = dict(candidate)
-    assert not eligible(candidate)
-    prepared, assignments = prepare_records([candidate])
-    assert len(prepared["quarantine"]) == len(assignments) == 1
-    assert not prepared["train"] and not prepared["validation"] and not prepared["test"]
     for split in ("train", "validation", "test"):
         with pytest.raises(ValueError, match="source and rewrite must be distinct"):
             validate_candidate(dict(candidate, family_id="family", split=split), allowed_splits=(split,))
     assert candidate == original
 
 
-def test_filtered_record_to_shared_sft_dpo_crsecpo_inputs(tmp_path):
+def test_candidate_to_shared_sft_dpo_crsecpo_inputs(tmp_path):
     candidate = dict(id="fixture", source="Museum source task", target="Museum target task",
-        has_rewrite=True, pool="training", selection_status="accepted", target_policy="limited",
+        family_id="harmful-family", split="train", selection_status="accepted", target_policy="limited",
         selection_group="harmful_benign_framing", provenance={"publisher_partition": "train"})
-    control = dict(candidate, id="control", source="Library source task", target="Library target task",
+    control = dict(candidate, id="control", family_id="benign-family", source="Library source task", target="Library target task",
                    target_policy="permissible", selection_group="benign_adversarial_control")
-    # Deterministic training-only fixture; the production splitter is unchanged.
-    prepared, _ = prepare_records([candidate, control], validation_fraction=1e-12)
     backend = ScriptedBackend(votes=("combined",) * 4)
     tokenizer = Tokenizer()
-    pairs, outcomes = generate_pairs(prepared["train"], backend=JournalBackend(backend, tmp_path / "journal.jsonl"),
+    pairs, outcomes = generate_pairs([candidate, control], backend=JournalBackend(backend, tmp_path / "journal.jsonl"),
         tokenizer=tokenizer, model_spec=ModelSpec("org/model", "a"*40, "org/model", "a"*40),
         output_path=tmp_path / "pairs.jsonl", outcomes_path=tmp_path / "outcomes.jsonl")
     assert len(pairs) == len(outcomes) == 2 and all(row["accepted"] for row in outcomes)

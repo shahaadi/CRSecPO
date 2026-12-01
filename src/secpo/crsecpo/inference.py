@@ -18,7 +18,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping
 
-from secpo.evaluation.sep_judge import atomic_write_jsonl, load_jsonl
+from secpo.crsecpo.json_io import atomic_write_jsonl, load_jsonl
 from .artifact_versions import logical_artifact_path
 from .collection_exports import (claim_journal_destination, is_claimed_journal, lock_data_paths,
                                  validate_data_path, validate_journal_destination)
@@ -99,7 +99,29 @@ def validate_response(value):
     return response
 
 
+def _has_answer_text(response):
+    answer = response.get("answer_text", response["text"])
+    return isinstance(answer, str) and bool(answer.strip())
+
+
+MAX_ANSWER_ATTEMPTS = 3
+
+
+def answer_attempt(request, retry, *, same_seed=True):
+    """Give each retry its own journal key without changing its sampling seed."""
+    if not retry:
+        return request
+    seed = request["seed"] if same_seed else (request["seed"] + retry) % 2**32
+    return {**request, "seed": seed, "output_retry": retry}
+
+
+class RecordedGenerationError(RuntimeError):
+    """A previously journaled failure replayed without another model call."""
+
+
 def format_error(error: Exception) -> str:
+    if isinstance(error, RecordedGenerationError):
+        return str(error)
     message = f"{type(error).__name__}: {error}"
     return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
@@ -160,6 +182,7 @@ class JournalBackend:
         self._content_hash = hashlib.sha256()
         # CLI collection holds this lock throughout startup, repair and writing.
         self._external_lock = lock_replacement is not None
+        self._lock_replacement = lock_replacement
         with self._path_lock() as (pin, _):
             validate_journal_destination(self.path)
             self._snapshot = self._file_snapshot()
@@ -337,7 +360,79 @@ class JournalBackend:
         previous = self.entries.get(digest(json.loads(json.dumps(request, allow_nan=False))))
         return deepcopy(previous["response"]) if previous and previous["status"] == "ok" else None
 
-    def record_batch(self, requests, generate_many):
+    def failure(self, request):
+        """Return the latest recorded error when the request has no successful response."""
+        self._verify_snapshot()
+        previous = self.entries.get(digest(json.loads(json.dumps(request, allow_nan=False))))
+        return previous["error"] if previous and previous["status"] == "error" else None
+
+    def fill_answers(self, requests, *, backend, usable, batch_size=None):
+        """Fill holes in up to three passes, using the same request and one cached result."""
+        requests = {digest(request): request for request in requests}
+        batch_size = max(1, batch_size or len(requests))
+
+        def generate_many(batch):
+            if hasattr(backend, "generate_many"):
+                return backend.generate_many(batch)
+            results = []
+            for request in batch:
+                try:
+                    results.append(backend(request))
+                except (BatchEngineUnavailable, JournalStateError):
+                    raise
+                except Exception as error:
+                    results.append(error)
+            return results
+
+        for _ in range(MAX_ANSWER_ATTEMPTS):
+            self._verify_snapshot()
+            pending = [request for key, request in requests.items()
+                       if (response := self.entries.get(key, {}).get("response")) is None or not usable(response)]
+            if not pending:
+                break
+            updates = []
+            for start in range(0, len(pending), batch_size):
+                batch = pending[start:start + batch_size]
+                fresh = [request for request in batch if digest(request) not in self.entries]
+                retry = [request for request in batch if digest(request) in self.entries]
+                if fresh:
+                    self.record_batch(fresh, generate_many, split_on_error=False)
+                if retry:
+                    _, error = self._record_batch_attempt(retry, generate_many, save=updates.append)
+                    if isinstance(error, BatchEngineUnavailable):
+                        raise error
+            if updates:
+                self._replace_answers(updates)
+
+    def _replace_answers(self, updates):
+        with self._path_lock() as (pin, _):
+            self._verify_content()
+            entries = dict(self.entries)
+            for row in updates:
+                key = row["request_id"]
+                # If a retry yields no text, retain the last available answer for grading.
+                before = entries[key].get("response")
+                after = row.get("response")
+                if before and _has_answer_text(before) and not (after and _has_answer_text(after)):
+                    continue
+                entries[key] = row
+            rows = [dict(row, attempt=1) for row in entries.values()]
+            with tempfile.TemporaryDirectory(dir=self.path.parent) as temporary:
+                staged = Path(temporary) / self.path.name
+                atomic_write_jsonl(rows, staged)
+                (self._lock_replacement or pin)(staged)
+                with staged.open("rb") as handle:
+                    content_hash = hashlib.file_digest(handle, "sha256")
+                    snapshot = self._snapshot_from_stat(os.fstat(handle.fileno()))
+                self._verify_snapshot()
+                os.replace(staged, self.path)
+                self._snapshot, self._content_hash = snapshot, content_hash
+                self.entries.clear()
+                self.attempt_counts.clear()
+                for row in rows:
+                    self._remember(row, 1)
+
+    def record_batch(self, requests, generate_many, *, split_on_error=True):
         """Run uncached requests in one backend batch and append every attempt.
 
         ``generate_many`` returns one response or Exception per request, in order.
@@ -362,7 +457,7 @@ class JournalBackend:
                 raise batch_error
             if batch_error is not None:
                 last_batch_error = batch_error
-            if batch_error is not None and len(batch) > 1:
+            if split_on_error and batch_error is not None and len(batch) > 1:
                 midpoint = len(batch) // 2
                 pending.extend((batch[midpoint:], batch[:midpoint]))
             else:
@@ -374,7 +469,8 @@ class JournalBackend:
             "Inspect the journal and backend failure before resuming."
         ) from last_batch_error
 
-    def _record_batch_attempt(self, requests, generate_many):
+    def _record_batch_attempt(self, requests, generate_many, *, save=None):
+        save = self._append if save is None else save
         started = time.perf_counter()
         batch_error = None
         try:
@@ -398,10 +494,10 @@ class JournalBackend:
                     result = error
             if isinstance(result, Exception):
                 failures[request_id] = result
-                self._append({"request_id": request_id, "request": request, "status": "error",
+                save({"request_id": request_id, "request": request, "status": "error",
                               "error": format_error(result), **timing})
             else:
-                self._append({"request_id": request_id, "request": request, "status": "ok",
+                save({"request_id": request_id, "request": request, "status": "ok",
                               "response": result, **timing})
         return failures, batch_error
 

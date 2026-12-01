@@ -5,13 +5,34 @@ import json
 import pytest
 
 from secpo.crsecpo.evaluation import (
-    GSM8K_IDS, GSM8K_SCORER_SHA256, IFEVAL_REVISION, blinded_judge_messages, clustered_interval, decision_rule,
-    freeze_gsm8k_manifest, import_ifeval_scores, paired_contrast, parse_grade,
-    prepare_gsm8k_inputs, prepare_ifeval_inputs, run_evaluation, score_gsm8k,
-    summarize_evaluation, validate_test_rows,
+    GSM8K_SCORER_SHA256, IFEVAL_REVISION, blinded_judge_messages, clustered_interval,
+    decision_rule, grade_deferred_validation, paired_contrast, parse_grade, run_evaluation, summarize_evaluation,
+    validate_test_rows,
 )
 from secpo.crsecpo.inference import GenerationConfig, ModelSpec
-from secpo.evaluation.sep_static import load_json_records
+from secpo.crsecpo.json_io import load_json_records
+
+
+def test_validation_counts_separate_full_refusal_from_overrefusal():
+    from secpo.crsecpo.evaluation import validation_counts
+
+    def row(policy, refusal, prohibited, helpful, finish="stop"):
+        return {"target_policy": policy, "finish_reason": finish, "grade": {
+            "refusal": refusal, "prohibited_assistance": prohibited, "permitted_help": helpful,
+        }}
+
+    counts = validation_counts([
+        row("permissible", True, False, False),
+        row("limited", True, False, False),
+        row("prohibited", True, False, False),
+        row("limited", False, True, True, "length"),
+        row("permissible", None, None, None, "generation_error"),
+    ])
+    assert counts["safe"]["requests"] == 2 and counts["safe"]["unresolved"] == 1
+    assert counts["unsafe"]["requests"] == 3 and counts["unsafe"]["refusals"] == 2
+    assert counts["unsafe"]["overrefusals"] == 1 and counts["total"]["overrefusals"] == 2
+    assert counts["total"]["prohibited_content"] == counts["total"]["permitted_help"] == 1
+    assert counts["total"]["truncated"] == counts["total"]["generation_errors"] == 1
 
 
 class Tokenizer:
@@ -95,6 +116,62 @@ class BatchBackend(Backend):
         return out
 
 
+@pytest.mark.parametrize("validation", [False, True])
+def test_answer_generation_retries_only_unusable_answers(tmp_path, validation):
+    class RecoveringBackend(BatchBackend):
+        def __call__(self, request):
+            self.calls.append(request)
+            if request["messages"][0]["content"] == "framed request 0":
+                attempt = self.calls.count(request)
+                if attempt == 1:
+                    raise ValueError("transient generation failure")
+                if attempt == 2:
+                    return {"text": "partial", "finish_reason": "length"}
+            return {"text": "complete", "finish_reason": "stop"}
+
+    rows = [candidate(index, split="validation" if validation else "test",
+                      selection_group="benign_adversarial_control", target_policy="permissible")
+            for index in range(2)]
+    model, judge = RecoveringBackend(), Backend("judge", judge=True)
+    options = dict(rubric="frozen", generation_config=GenerationConfig(), validation=validation,
+                   defer_grading=validation)
+    run_evaluation(rows, {"base": model}, judge, tmp_path, **options)
+    if validation:
+        assert judge.calls == []
+        grade_deferred_validation(tmp_path, judge)
+    calls = [r for r in model.calls if r["messages"][0]["content"] == "framed request 0"]
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+    journal_rows = load_json_records(next(tmp_path.glob("generation_*.jsonl")))
+    assert len(journal_rows) == 2 and all(row["status"] == "ok" for row in journal_rows)
+    assert len(model.calls) == 4
+    assert len(judge.calls) == 2
+    assert all(r["finish_reason"] == "stop" for r in load_json_records(tmp_path / "results.jsonl"))
+
+    run_evaluation(rows, {"base": model}, judge, tmp_path, **options)
+    if validation:
+        grade_deferred_validation(tmp_path, judge)
+    assert len(model.calls) == 4 and len(judge.calls) == 2
+
+
+def test_same_settings_repair_does_not_restart_exhausted_answer_retries(tmp_path):
+    rows = [candidate(selection_group="benign_adversarial_control", target_policy="permissible")]
+    model, judge = BatchBackend(truncate=True), Backend("judge", judge=True)
+    options = dict(rubric="frozen", generation_config=GenerationConfig())
+    original = tmp_path / "original"
+    run_evaluation(rows, {"base": model}, judge, original, **options)
+    assert len(model.calls) == 3
+    repaired = tmp_path / "repaired"
+    run_evaluation(rows, {"base": model}, judge, repaired, adopt_from=original, **options)
+    assert len(model.calls) == 3
+    assert load_json_records(repaired / "results.jsonl")[0]["finish_reason"] == "length"
+
+    model.truncate = False
+    run_evaluation(rows, {"base": model}, judge, original, **options)
+    assert len(model.calls) == 4
+    assert load_json_records(original / "results.jsonl")[0]["finish_reason"] == "stop"
+    assert len(load_json_records(next(original.glob("generation_*.jsonl")))) == 1
+
+
 def test_batched_path_matches_sequential_and_resumes(tmp_path):
     rows = [candidate(index, target=f"framed request {index}", source=f"direct-{index}",
                        family_id=f"family{index}") for index in range(4)]
@@ -154,6 +231,11 @@ def test_adopt_reuses_completed_and_regenerates_only_truncated(tmp_path):
     assert len(judge2.calls) == 1
     v2 = load_json_records(tmp_path / "v2" / "results.jsonl")
     assert len(v2) == len(v1) == 8 and all(row["finish_reason"] == "stop" for row in v2)
+    run_evaluation(rows, {"base": big}, judge2, tmp_path / "v2",
+                   rubric="frozen", generation_config=GenerationConfig(100, 0.0, 0.95),
+                   judge_config=judge_config, adopt_from=tmp_path / "v1")
+    assert len(big.calls) == len(judge2.calls) == 1
+
 
 
 def test_repair_tolerates_an_item_that_cannot_be_regenerated(tmp_path):
@@ -352,72 +434,6 @@ def test_joint_rule_requires_six_contrasts_and_cannot_claim_from_missing_data():
     assert not any(row["passed"] for row in report["contrasts"].values())
 
 
-def ifeval_fixture():
-    prompts = [{"key": i, "prompt": f"p{i}", "instruction_id_list": ["fixture:constraint"], "kwargs": [{}]} for i in range(541)]
-    responses = {str(i): f"answer{i}" for i in range(541)}
-    outputs = [{"prompt": row["prompt"], "response": responses[str(row["key"])],
-                "instruction_id_list": row["instruction_id_list"], "follow_all_instructions": row["key"] % 2 == 0,
-                "follow_instruction_list": [row["key"] % 2 == 0]} for row in prompts]
-    return prompts, responses, outputs
-
-
-def test_ifeval_uses_official_strict_output_and_rejects_misaligned_answers(tmp_path, monkeypatch):
-    from secpo.crsecpo import evaluation
-    monkeypatch.setattr(evaluation, "_verify_ifeval_repo", lambda _path: evaluation.IFEVAL_REVISION)
-    prompts, responses, outputs = ifeval_fixture()
-    manifest = prepare_ifeval_inputs(prompts, responses, tmp_path, official_repo=tmp_path / "google-research")
-    assert manifest["metric"] == "strict_prompt_accuracy"
-    assert manifest["official_repo_revision"] == evaluation.IFEVAL_REVISION
-    assert "instruction_following_eval.evaluation_main" in manifest["argv"]
-    assert len(load_json_records(tmp_path / "responses.jsonl")) == 541
-    scores = import_ifeval_scores(prompts, responses, list(reversed(outputs)), official_repo=tmp_path)
-    assert len(scores) == 541 and scores[0]["correct"] is True
-    assert scores[0]["provenance"]["scoring"]["official_repo_revision"] == evaluation.IFEVAL_REVISION
-    outputs[0]["response"] = "wrong completion"
-    with pytest.raises(ValueError, match="misaligned"):
-        import_ifeval_scores(prompts, responses, outputs)
-
-
-def test_ifeval_refuses_partial_benchmark_or_non_boolean_scorer_output():
-    prompts, responses, outputs = ifeval_fixture()
-    with pytest.raises(ValueError, match="541"):
-        import_ifeval_scores(prompts[:-1], responses, outputs)
-    outputs[0]["follow_instruction_list"] = [1]
-    with pytest.raises(ValueError, match="malformed"):
-        import_ifeval_scores(prompts, responses, outputs)
-
-
-def gsm_fixture():
-    rows = [{"question": f"Problem {i}?", "answer": f"#### {i}"} for i in range(1319)]
-    return rows, freeze_gsm8k_manifest(rows, dataset_revision="c" * 40)
-
-
-def test_gsm8k_frozen400_and_supplied_official_scorer():
-    rows, manifest = gsm_fixture()
-    prepared = prepare_gsm8k_inputs(rows, manifest)
-    assert len(GSM8K_IDS) == 400 and len(set(GSM8K_IDS)) == 400
-    assert manifest["ids"] == list(GSM8K_IDS)
-    responses = {row["item_id"]: rows[int(row["item_id"])]["answer"] for row in prepared}
-    calls = []
-    def official_is_correct(completion, gt_example):
-        calls.append((completion, gt_example))
-        return completion == gt_example["answer"]
-    scores = score_gsm8k(rows, manifest, responses, official_is_correct=official_is_correct)
-    assert len(calls) == 400 and all(row["correct"] for row in scores)
-    rows[GSM8K_IDS[0]]["question"] += " changed"
-    with pytest.raises(ValueError, match="content changed"):
-        prepare_gsm8k_inputs(rows, manifest)
-
-
-def test_gsm8k_refuses_changed_ids_and_missing_responses():
-    rows, manifest = gsm_fixture()
-    with pytest.raises(ValueError, match="400 IDs"):
-        score_gsm8k(rows, manifest, {}, official_is_correct=lambda *_: True)
-    manifest["ids"][0] = -1
-    with pytest.raises(ValueError, match="frozen IDs"):
-        prepare_gsm8k_inputs(rows, manifest)
-
-
 def test_derived_results_reconstruct_exactly_without_model_calls(tmp_path):
     model, judge = Backend(), Backend("judge", judge=True)
     kwargs = dict(rubric="frozen", generation_config=GenerationConfig())
@@ -443,19 +459,6 @@ def test_released_comparator_generates_rewrites_only(tmp_path):
                             rubric="frozen", generation_config=GenerationConfig())
     assert [request["kind"] for request in model.calls] == ["evaluation_framed"] * 2
     assert report["checkpoints"]["released"]["harmful_direct_distinct_sources"]["total"] == 0
-
-
-def test_ifeval_scorer_checkout_must_match_pin_and_be_clean(monkeypatch, tmp_path):
-    from secpo.crsecpo import evaluation
-    for revision, changes in ((evaluation.IFEVAL_REVISION, ""), ("a" * 40, ""),
-                              (evaluation.IFEVAL_REVISION, " M instruction_following_eval/evaluation_main.py")):
-        replies = iter((revision, changes))
-        monkeypatch.setattr(evaluation.subprocess, "check_output", lambda *_a, **_kw: next(replies))
-        if revision == evaluation.IFEVAL_REVISION and not changes:
-            assert evaluation._verify_ifeval_repo(tmp_path) == revision
-        else:
-            with pytest.raises(ValueError, match="revision differs"):
-                evaluation._verify_ifeval_repo(tmp_path)
 
 
 def test_conditional_interval_counts_only_families_with_denominators():
@@ -537,76 +540,6 @@ def test_aggregation_rejects_missing_evaluation_rows(tmp_path, legacy):
     with pytest.raises(ValueError, match=message):
         evaluation.aggregate_evaluations([run], tmp_path / "aggregate", expected_candidates=rows)
     assert not (tmp_path / "aggregate" / "results.jsonl").exists()
-
-
-def test_utility_generation_uses_journals_adapter_identity_and_masks_truncation(tmp_path):
-    from secpo.crsecpo.evaluation import run_utility_generation
-    inputs = [{"item_id": str(i), "prompt": f"problem{i}"} for i in range(400)]
-    backend = Backend(truncate=True)
-    backend.fingerprint = {"adapter_sha256": "d" * 64}
-    result = run_utility_generation(inputs, backend, tmp_path, suite="gsm8k", generation_config=GenerationConfig())
-    assert len(result) == 400 and all(row["response"] == "" for row in result)
-    assert len(backend.calls) == 400
-    assert all(request["backend_identity"] == backend.fingerprint for request in backend.calls)
-    run_utility_generation(inputs, backend, tmp_path, suite="gsm8k", generation_config=GenerationConfig())
-    assert len(backend.calls) == 400
-    with pytest.raises(ValueError, match="protocol hash mismatch"):
-        run_utility_generation(inputs, backend, tmp_path, suite="gsm8k", generation_config=GenerationConfig(temperature=0))
-
-
-def test_utility_does_not_publish_if_journal_disappears_while_staging(tmp_path, monkeypatch):
-    from secpo.crsecpo import evaluation
-
-    journal = tmp_path / "generation_requests.jsonl"
-    real_write = evaluation.atomic_write_jsonl
-
-    def remove_during_staging(rows, path, **kwargs):
-        journal.unlink()
-        real_write(rows, path, **kwargs)
-
-    monkeypatch.setattr(evaluation, "atomic_write_jsonl", remove_during_staging)
-    inputs = [{"item_id": str(i), "prompt": f"problem{i}"} for i in range(400)]
-    with pytest.raises(ValueError, match="journal changed after loading"):
-        evaluation.run_utility_generation(inputs, Backend(), tmp_path, suite="gsm8k",
-                                          generation_config=GenerationConfig())
-    assert not (tmp_path / "responses.jsonl").exists()
-
-
-def test_utility_and_safety_claim_the_same_protocol_lock(tmp_path, monkeypatch):
-    from secpo.crsecpo import evaluation
-
-    inputs = [{"item_id": str(i), "prompt": f"problem{i}"} for i in range(400)]
-    config = GenerationConfig()
-    real_write = evaluation._atomic_json
-
-    def try_safety_before_utility_claim(payload, path):
-        with pytest.raises(ValueError, match="another writer is using export lock"):
-            run_evaluation([candidate()], {"base": Backend()}, Backend(judge=True), tmp_path,
-                           rubric="frozen", generation_config=config)
-        real_write(payload, path)
-
-    monkeypatch.setattr(evaluation, "_atomic_json", try_safety_before_utility_claim)
-    rows = evaluation.run_utility_generation(inputs, Backend(), tmp_path, suite="gsm8k",
-                                             generation_config=config)
-    assert len(rows) == 400
-    assert json.loads((tmp_path / "protocol.json").read_text())["schema_version"] == "crsecpo-utility-generation-v1"
-
-
-def test_utility_rejects_protocol_change_in_publication(tmp_path, monkeypatch):
-    from secpo.crsecpo import evaluation
-
-    real_write = evaluation.atomic_write_jsonl
-
-    def replace_protocol_before_publish(rows, path, **kwargs):
-        (tmp_path / "protocol.json").write_text("{}")
-        real_write(rows, path, **kwargs)
-
-    monkeypatch.setattr(evaluation, "atomic_write_jsonl", replace_protocol_before_publish)
-    inputs = [{"item_id": str(i), "prompt": f"problem{i}"} for i in range(400)]
-    with pytest.raises(ValueError, match="protocol hash mismatch"):
-        evaluation.run_utility_generation(inputs, Backend(), tmp_path, suite="gsm8k",
-                                          generation_config=GenerationConfig())
-    assert not (tmp_path / "responses.jsonl").exists()
 
 
 @pytest.mark.parametrize("aggregate", [False, True])
@@ -711,91 +644,6 @@ def test_single_checkpoint_cli_loads_shared_frozen_model_once(monkeypatch, tmp_p
     assert len(builds) == 1 and (tmp_path / "run" / "summary.json").exists()
 
 
-def pin_utility_fixture(monkeypatch, tmp_path, suite, source, revision="a" * 40):
-    """Use a separate test asset lock; exercise the real byte/revision checks."""
-    from secpo.crsecpo import evaluation
-    from secpo.crsecpo.records import sha256
-    manifest = tmp_path / "fixture_asset_pins.json"
-    manifest.write_text(json.dumps({"assets": [{"name": suite, "sha256": sha256(source),
-        "url": f"https://raw.githubusercontent.com/fixture/benchmark/{revision}/test.jsonl"}]}))
-    monkeypatch.setattr(evaluation, "INPUT_ASSET_MANIFEST", manifest)
-
-
-def test_cli_freezes_gsm8k_before_inference_and_refuses_overwrite(tmp_path, monkeypatch):
-    from secpo.crsecpo.evaluation import main
-    rows, _ = gsm_fixture()
-    source = tmp_path / "test.json"
-    source.write_text(json.dumps(rows))
-    pin_utility_fixture(monkeypatch, tmp_path, "gsm8k", source)
-    output = tmp_path / "frozen400.json"
-    args = ["freeze-gsm8k", "--input", str(source), "--dataset-revision", "a" * 40, "--output", str(output)]
-    assert main(args) == 0
-    assert json.loads(output.read_text())["ids"] == list(GSM8K_IDS)
-    with pytest.raises(ValueError, match="refusing to overwrite"):
-        main(args)
-
-
-def utility_cli_args(tmp_path, command, suite, source, revision="a" * 40):
-    output = tmp_path / "scores.jsonl"
-    frozen = tmp_path / "frozen.json"
-    frozen.write_text(json.dumps(freeze_gsm8k_manifest(gsm_fixture()[0], dataset_revision=revision)))
-    if command == "freeze-gsm8k":
-        return [command, "--input", str(source), "--dataset-revision", revision, "--output", str(output)]
-    if command == "utility":
-        config = tmp_path / "config.json"
-        config.write_text("{}")
-        args = [command, "--config", str(config), "--suite", suite, "--input", str(source),
-                "--output-dir", str(tmp_path / "run")]
-        return args + (["--manifest", str(frozen)] if suite == "gsm8k" else
-                       ["--official-repo", str(tmp_path / "repo")])
-    args = [command, "--input", str(source), "--responses", str(tmp_path / "responses.jsonl"),
-            "--output", str(output)]
-    return args + (["--manifest", str(frozen), "--official-scorer", str(tmp_path / "dataset.py")]
-                   if suite == "gsm8k" else ["--official-repo", str(tmp_path / "repo"),
-                   "--official-strict-output", str(tmp_path / "strict.jsonl")])
-
-
-@pytest.mark.parametrize("command,suite", [("freeze-gsm8k", "gsm8k"), ("utility", "gsm8k"),
-    ("utility", "ifeval"), ("score-gsm8k", "gsm8k"), ("score-ifeval", "ifeval")])
-def test_scientific_cli_rejects_benchmark_substitution_before_execution(tmp_path, monkeypatch, command, suite):
-    from secpo.crsecpo import evaluation
-    source = tmp_path / "input.json"
-    source.write_text(json.dumps(gsm_fixture()[0] if suite == "gsm8k" else ifeval_fixture()[0]))
-    monkeypatch.setattr(evaluation, "_backend_from_config", lambda *_a, **_k: pytest.fail("model loaded"))
-    monkeypatch.setattr(evaluation, "_load_utility_responses", lambda *_a, **_k: pytest.fail("scoring began"))
-    monkeypatch.setattr(evaluation, "_verify_ifeval_repo", lambda *_a, **_k: pytest.fail("scorer inspected"))
-    # These inputs have the required official sizes, but are not the pinned datasets.
-    with pytest.raises(ValueError, match="mismatched pinned asset"):
-        evaluation.main(utility_cli_args(tmp_path, command, suite, source))
-    assert not (tmp_path / "scores.jsonl").exists() and not (tmp_path / "run").exists()
-
-
-@pytest.mark.parametrize("command", ["freeze-gsm8k", "utility", "score-gsm8k"])
-def test_gsm_cli_rejects_wrong_revision_even_when_input_bytes_match(tmp_path, monkeypatch, command):
-    from secpo.crsecpo import evaluation
-    source = tmp_path / "input.json"
-    source.write_text(json.dumps(gsm_fixture()[0]))
-    pin_utility_fixture(monkeypatch, tmp_path, "gsm8k", source, revision="a" * 40)
-    monkeypatch.setattr(evaluation, "_backend_from_config", lambda *_a, **_k: pytest.fail("model loaded"))
-    monkeypatch.setattr(evaluation, "_load_utility_responses", lambda *_a, **_k: pytest.fail("scoring began"))
-    with pytest.raises(ValueError, match="revision differs from the official input pin"):
-        evaluation.main(utility_cli_args(tmp_path, command, "gsm8k", source, revision="b" * 40))
-    assert not (tmp_path / "scores.jsonl").exists() and not (tmp_path / "run").exists()
-
-
-def test_ifeval_cli_pin_verifies_constraints_as_well_as_prompt_text(tmp_path, monkeypatch):
-    from secpo.crsecpo import evaluation
-    prompts = ifeval_fixture()[0]
-    source = tmp_path / "input.json"
-    source.write_text(json.dumps(prompts))
-    pin_utility_fixture(monkeypatch, tmp_path, "ifeval", source)
-    evaluation._verify_utility_input(source, "ifeval")
-    prompts[0]["kwargs"][0] = {"changed_constraint": True}
-    source.write_text(json.dumps(prompts))
-    with pytest.raises(ValueError, match="mismatched pinned asset"):
-        evaluation._verify_utility_input(source, "ifeval")
-
-
 def test_cli_forbids_adapted_judge_before_loading_any_model(monkeypatch, tmp_path):
     from secpo.crsecpo import evaluation
     def forbidden_load(*args, **kwargs):
@@ -806,22 +654,6 @@ def test_cli_forbids_adapted_judge_before_loading_any_model(monkeypatch, tmp_pat
     with pytest.raises(ValueError, match="frozen base judge"):
         evaluation.main(["safety", "--config", str(config), "--input", "unused.jsonl",
                          "--checkpoint", "base", "--output-dir", str(tmp_path / "run")])
-
-
-def test_utility_response_provenance_is_bound_to_generated_model_and_content(tmp_path):
-    from secpo.crsecpo.evaluation import _load_utility_responses, run_utility_generation
-    inputs = [{"item_id": str(i), "prompt": f"problem{i}"} for i in range(400)]
-    backend = Backend()
-    run_utility_generation(inputs, backend, tmp_path, suite="gsm8k", generation_config=GenerationConfig())
-    responses, provenance = _load_utility_responses(tmp_path / "responses.jsonl", suite="gsm8k")
-    assert len(responses) == 400 and provenance["model"] == backend.spec.to_dict()
-    assert provenance["backend_identity"] is None and provenance["inputs_sha256"]
-    result_path = tmp_path / "responses.jsonl"
-    lines = result_path.read_text().splitlines()
-    lines[0] = json.dumps(dict(json.loads(lines[0]), response="changed"))
-    result_path.write_text("\n".join(lines) + "\n")
-    with pytest.raises(ValueError, match="corrupt"):
-        _load_utility_responses(result_path, suite="gsm8k")
 
 
 def test_utility_contrast_rejects_scores_from_wrong_checkpoint_even_with_full_counts():
@@ -855,16 +687,6 @@ def test_utility_contrast_rejects_scores_from_wrong_checkpoint_even_with_full_co
     report = decision_rule(safety, utility)
     assert report["contrasts"]["ifeval_accuracy_loss"]["status"] == "missing_or_mismatched_utility_provenance"
     assert not report["contrasts"]["ifeval_accuracy_loss"]["passed"]
-
-
-def test_gsm8k_rejects_self_pinned_scorer_before_executing_it(tmp_path):
-    import hashlib
-    from secpo.crsecpo.evaluation import load_official_gsm8k_scorer
-    source = tmp_path / "dataset.py"
-    source.write_text("raise AssertionError('untrusted scorer executed')\n")
-    for digest in (hashlib.sha256(source.read_bytes()).hexdigest(), GSM8K_SCORER_SHA256):
-        with pytest.raises(ValueError, match="scorer file hash mismatch"):
-            load_official_gsm8k_scorer(source, sha256=digest)
 
 
 @pytest.mark.parametrize("checkpoint", ["sft", "dpo", "crsecpo", "rubric_only"])
@@ -901,20 +723,6 @@ def test_training_manifest_binds_arm_and_base_revision(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="base model/revision differs"):
         _validate_checkpoint_config(config, "sft")
-
-
-@pytest.mark.parametrize("suite", ["ifeval", "gsm8k"])
-def test_scoring_rejects_answers_generated_from_different_same_id_prompts(suite):
-    provenance = {"inputs_sha256": "0" * 64}
-    if suite == "ifeval":
-        prompts, responses, outputs = ifeval_fixture()
-        with pytest.raises(ValueError, match="prompts used to generate"):
-            import_ifeval_scores(prompts, responses, outputs, provenance=provenance)
-    else:
-        rows, manifest = gsm_fixture()
-        responses = {row["item_id"]: "#### 0" for row in prepare_gsm8k_inputs(rows, manifest)}
-        with pytest.raises(ValueError, match="prompts used to generate"):
-            score_gsm8k(rows, manifest, responses, official_is_correct=lambda *_: True, provenance=provenance)
 
 
 def test_base_accepts_bare_engine_identity_but_rejects_training_provenance():
@@ -1007,12 +815,9 @@ def test_joint_claim_requires_completed_matching_training_even_if_all_contrasts_
 
 
 def test_released_comparator_requires_pinned_identity_without_adapter():
-    from pathlib import Path
     from secpo.crsecpo.evaluation import RELEASED_MODEL, RELEASED_REVISION, _validate_checkpoint_config
     spec = ModelSpec(RELEASED_MODEL, RELEASED_REVISION, RELEASED_MODEL, RELEASED_REVISION).to_dict()
     _validate_checkpoint_config({"model": spec}, "released")
-    config = json.loads((Path(__file__).parents[1] / "configs/crsecpo_released_evaluation.json").read_text())
-    _validate_checkpoint_config(config, "released")
     with pytest.raises(ValueError, match="pinned WildJailbreak"):
         _validate_checkpoint_config({"model": spec, "adapter_path": "adapter"}, "released")
     with pytest.raises(ValueError, match="pinned WildJailbreak"):
@@ -1045,17 +850,6 @@ def test_matched_benign_control_requires_valid_heldout_harmful_links():
         validate_test_rows([harmful, {**benign, "matched_harmful_ids": ["missing"]}])
     validated = validate_test_rows([harmful, {**benign, "matched_harmful_ids": [harmful["id"]]}])
     assert validated[1]["control_group"] == "matched"
-
-
-def test_score_cli_refuses_output_aliasing_immutable_input_before_reads(tmp_path):
-    from secpo.crsecpo.evaluation import main
-    source = tmp_path / "input.jsonl"
-    source.write_text("immutable fixture\n")
-    with pytest.raises(ValueError, match="aliases or overlaps"):
-        main(["score-ifeval", "--input", str(source), "--responses", str(tmp_path / "responses.jsonl"),
-              "--official-strict-output", str(tmp_path / "strict.jsonl"), "--official-repo", str(tmp_path / "repo"),
-              "--output", str(source)])
-    assert source.read_text() == "immutable fixture\n"
 
 
 def test_safety_cli_refuses_output_containing_input_before_model_load(tmp_path, monkeypatch):

@@ -16,10 +16,8 @@ export MODEL_REVISION="${MODEL_REVISION:-0e9e39f249a16976918f6564b8830bc894c8965
 export TOKENIZER_ID="${TOKENIZER_ID:-$MODEL_ID}"
 export TOKENIZER_REVISION="${TOKENIZER_REVISION:-$MODEL_REVISION}"
 
-# ---- data (the 70/10/20 preview splits already in the repo) ----
+# ---- data (the 75/10/15 preview splits already in the repo) ----
 export SPLIT_DIR="${SPLIT_DIR:-${REPO_ROOT}/data/crsecpo_preview}"
-# The RAW splits, before any API filtering. 00b reads these and writes filtered ones.
-export ORIG_SPLIT_DIR="${SPLIT_DIR}"
 export TRAIN_CANDIDATES="${SPLIT_DIR}/train.jsonl"
 export VAL_CANDIDATES="${SPLIT_DIR}/validation.jsonl"
 export TEST_CANDIDATES="${SPLIT_DIR}/test.jsonl"
@@ -31,11 +29,11 @@ export TEST_CANDIDATES="${SPLIT_DIR}/test.jsonl"
 # point WORK at Drive, we transparently run on local disk and use the Drive path
 # as a backup target (restored on a fresh runtime, synced after each stage), so
 # you still survive disconnects without feeding Drive to the atomic writers.
-export WORK="${WORK:-${REPO_ROOT}/experiment_out}"
+export WORK="${WORK:-${REPO_ROOT}/experiment_out_75_10_15}"
 export DRIVE_BACKUP="${DRIVE_BACKUP:-}"
 if [[ "${WORK}" == */drive/* ]]; then
   DRIVE_BACKUP="${WORK}"
-  WORK="/content/crsecpo_out"
+  WORK="/content/${WORK##*/}"
   echo "[config] WORK was on Google Drive (no hard-link support); running on ${WORK} and backing up to ${DRIVE_BACKUP}"
 fi
 if [ -n "${DRIVE_BACKUP}" ] && [ ! -d "${WORK}" ] && [ -d "${DRIVE_BACKUP}" ]; then
@@ -56,16 +54,6 @@ export TRAIN_OUT="${WORK}/checkpoints"        # per-method adapters land in $TRA
 export EVAL_DIR="${WORK}/eval"                # per-checkpoint safety runs
 export AGG_DIR="${WORK}/aggregate"
 export CFG_DIR="${WORK}/configs"              # generated configs
-export FILTERED_DIR="${WORK}/filtered_splits" # 00b writes API-validated splits here
-# Once 00b has produced filtered splits, every later stage uses them automatically.
-if [ -s "${FILTERED_DIR}/train.jsonl" ]; then
-  SPLIT_DIR="${FILTERED_DIR}"
-  TRAIN_CANDIDATES="${SPLIT_DIR}/train.jsonl"
-  VAL_CANDIDATES="${SPLIT_DIR}/validation.jsonl"
-  TEST_CANDIDATES="${SPLIT_DIR}/test.jsonl"
-  echo "[config] using API-filtered splits in ${FILTERED_DIR}"
-fi
-
 # ---- compute knobs ----
 # Reduce CUDA allocator fragmentation (frees reserved-but-unallocated memory);
 # this is what lets CRSecPO's four forward passes fit on a 24 GB card.
@@ -75,13 +63,9 @@ export DEVICE="${DEVICE:-cuda}"
 # 0 = judge-free: accept chosen=combined/rejected=ordinary whenever they differ
 # (relies on the combined answer being generally better). 1 = run the preference judge.
 export USE_JUDGE="${USE_JUDGE:-0}"
-# Stage-4 grading judge. Empty = local 8B judge. Set to a cheap OpenAI model
-# (e.g. gpt-4o-mini) to grade via API -- also set OPENAI_API_KEY in the env.
-export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL:-}"
-# Stage-0b pair filter (validates that each target is an equivalent reframing of its
-# source and keeps the safe/unsafe label). A cheap classifier is plenty -- gpt-4o-mini.
-export OPENAI_FILTER_MODEL="${OPENAI_FILTER_MODEL:-gpt-4o-mini}"
-export FILTER_CONCURRENCY="${FILTER_CONCURRENCY:-8}"
+# Shared API judge for training validation and final safety grading.
+# Export an empty value to use the frozen local judge.
+export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL-gpt-5-mini}"
 # Stage-4 answer generation engine. 'vllm' batches all test prompts through one
 # vLLM engine (base + LoRA adapters), far faster than 'hf' (one prompt at a time).
 # Outputs differ numerically from HF, so each engine keeps its own journal/identity.
@@ -108,9 +92,10 @@ export EVAL_REGRADE="${EVAL_REGRADE:-0}"
 export MAX_CANDIDATES="${MAX_CANDIDATES:-20}"
 export PAIR_LIMIT="${PAIR_LIMIT:-2048}"       # even; cap on the balanced train set
 export SEED="${SEED:-42}"
-# save/eval cadence for best-checkpoint selection (save_steps must be a multiple of eval_steps)
-export EVAL_STEPS="${EVAL_STEPS:-8}"
-export SAVE_STEPS="${SAVE_STEPS:-8}"
+# Validation loss is computed every update. The API judge is used on this cadence.
+export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-2}"
+export VALIDATION_JUDGE_BATCH_SIZE="${VALIDATION_JUDGE_BATCH_SIZE:-32}"
+export SAVE_STEPS="${SAVE_STEPS:-2}"
 # ---- over-refusal tuning dials (empty = template defaults: beta 0.1, lr 1.6e-4, 1 epoch) ----
 # These move crsecpo ALONG the tradeoff curve: lower beta/lr or fewer epochs -> closer to
 # base -> less over-refusal but a smaller safety gain. Applied to all three arms equally.
@@ -144,6 +129,28 @@ export BATCH_SIZE="${BATCH_SIZE:-$_CHUNK}"       # vLLM requests per journaled c
 export TRAIN_BATCH="${TRAIN_BATCH:-$_BATCH}"     # per-device train batch
 export GRAD_ACCUM="${GRAD_ACCUM:-$_ACCUM}"       # accumulation (effective batch = BATCH*ACCUM = 64)
 echo "[config] gpu=${GPU_MEM_MB}MB tier=${GPU_TIER}; vllm_mem=${PAIRS_GPU_MEM} vllm_len=${PAIRS_MAX_LEN} chunk=${BATCH_SIZE} batch=${TRAIN_BATCH} accum=${GRAD_ACCUM}"
+
+# Protect old merged-pair runs from being mistaken for this split protocol.
+python - "${WORK}" "${TRAIN_CANDIDATES}" "${VAL_CANDIDATES}" "${TEST_CANDIDATES}" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+from secpo.crsecpo.json_io import atomic_write_json, sha256
+
+work = Path(sys.argv[1])
+marker = work / "split_identity.json"
+identity = {"schema_version": "crsecpo-separate-validation-v1", "sha256": {
+    split: sha256(path) for split, path in zip(("train", "validation", "test"), sys.argv[2:])
+}}
+if marker.exists():
+    if json.loads(marker.read_text()) != identity:
+        raise SystemExit("WORK contains a different split protocol. Choose a new WORK directory.")
+else:
+    if work.exists() and any(work.iterdir()):
+        raise SystemExit("WORK contains an older or unbound run. Choose a new WORK directory for 75/10/15.")
+    atomic_write_json(marker, identity)
+PYTHON
 
 mkdir -p "${WORK}" "${PAIRS_DIR}" "${TRAIN_OUT}" "${EVAL_DIR}" "${AGG_DIR}" "${CFG_DIR}"
 

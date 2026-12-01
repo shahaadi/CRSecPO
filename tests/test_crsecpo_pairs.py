@@ -140,7 +140,7 @@ def test_journal_resume_replays_exact_requests(tmp_path):
 
 def test_unicode_separators_round_trip_in_journal_and_pair_exports(tmp_path):
     from secpo.data import _read_json_records
-    from secpo.evaluation.sep_judge import load_jsonl
+    from secpo.crsecpo.json_io import load_jsonl
 
     class UnicodeAnswers(ScriptedBackend):
         def __call__(self, request):
@@ -1109,11 +1109,11 @@ def test_prepare_rejects_incorrect_collection_provenance(tmp_path, freeze_input,
 
 
 def test_interrupted_freeze_can_publish_to_same_directory(tmp_path, monkeypatch, freeze_input):
-    from secpo.evaluation import sep_judge
+    from secpo.crsecpo import training
 
     output = tmp_path / "frozen"
     identity = {"engine": "vllm", "dtype": "bfloat16"}
-    original_write = sep_judge.atomic_write_jsonl
+    original_write = training.atomic_write_jsonl
 
     def interrupt_audit(rows, path):
         assert not output.exists()
@@ -1122,7 +1122,7 @@ def test_interrupted_freeze_can_publish_to_same_directory(tmp_path, monkeypatch,
         return original_write(rows, path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(sep_judge, "atomic_write_jsonl", interrupt_audit)
+        patch.setattr(training, "atomic_write_jsonl", interrupt_audit)
         with pytest.raises(OSError, match="interrupted selection audit"):
             freeze_input((identity, identity), output)
 

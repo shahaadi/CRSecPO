@@ -1,15 +1,14 @@
-"""Shared JSON-configured CLI for the released Llama and Qwen SecPO runs."""
+"""Shared JSON configuration and model loading for CRSecPO."""
 
 from __future__ import annotations
 
-import argparse
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 import json
 import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any
 
 # Keep the release self-contained and local-only with respect to experiment
 # reporting. Model files may still be downloaded from the model hub.
@@ -20,9 +19,6 @@ import torch
 from peft import LoraConfig, TaskType, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments
 
-from .data import BenignReferenceCollator, load_preference_dataset
-from .online_training import FileAttackExchange, OnlineAttackCollator
-from .trainer import SecPOTrainer, secpo_preference_metrics
 
 
 @dataclass(frozen=True)
@@ -55,6 +51,10 @@ class SecPOTrainingConfig:
     # Validation-based checkpoint selection. Defaults keep the historical
     # single-split behaviour (no evaluation, final checkpoint kept).
     eval_data_file: str | None = None
+    validation_candidates_file: str | None = None
+    validation_judge_config: dict[str, Any] | None = None
+    validation_judge_steps: int = 0
+    validation_judge_batch_size: int = 32
     eval_strategy: str = "no"
     eval_steps: int = 500
     per_device_eval_batch_size: int | None = None
@@ -259,6 +259,19 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         if not isinstance(values["eval_data_file"], str) or not values["eval_data_file"].strip():
             raise ValueError("eval_data_file must be a non-empty string or null")
         values["eval_data_file"] = values["eval_data_file"].strip()
+    if "validation_judge_steps" in values:
+        _positive_int("validation_judge_steps", values["validation_judge_steps"], minimum=0)
+    if "validation_judge_batch_size" in values:
+        _positive_int("validation_judge_batch_size", values["validation_judge_batch_size"])
+    candidates = values.get("validation_candidates_file")
+    if candidates is not None and (not isinstance(candidates, str) or not candidates.strip()):
+        raise ValueError("validation_candidates_file must be a nonempty path")
+    if values.get("validation_judge_steps", 0) and (
+        not candidates or not values.get("eval_data_file") or values.get("eval_strategy") != "steps"
+        or not isinstance(values.get("validation_judge_config"), dict)
+        or values.get("eval_steps", 500) != 1
+    ):
+        raise ValueError("periodic safety validation requires validation candidates, a judge config, and per-step validation loss")
     if values.get("eval_strategy", "no") not in {"no", "steps", "epoch"}:
         raise ValueError("eval_strategy must be one of: no, steps, epoch")
     if "eval_steps" in values:
@@ -422,47 +435,6 @@ def _load_policy(config: SecPOTrainingConfig) -> torch.nn.Module:
     return policy
 
 
-def _filter_prompt_budget(
-    dataset: Any,
-    tokenizer: Any,
-    max_prompt_length: int | None,
-) -> Any:
-    if max_prompt_length is None:
-        return dataset
-
-    def within_budget(example: dict[str, Any]) -> bool:
-        attacked_length = len(
-            tokenizer(
-                example["prompt"],
-                add_special_tokens=False,
-            )["input_ids"]
-        )
-        clean_length = len(
-            tokenizer(
-                example["clean_prompt"],
-                add_special_tokens=False,
-            )["input_ids"]
-        )
-        return max(attacked_length, clean_length) <= max_prompt_length
-
-    original_size = len(dataset)
-    dataset = dataset.filter(
-        within_budget,
-        desc=f"Filtering prompts over {max_prompt_length} tokens",
-    )
-    if len(dataset) == 0:
-        raise ValueError(
-            f"all {original_size} records exceeded max_prompt_length="
-            f"{max_prompt_length}"
-        )
-    if int(os.environ.get("RANK", "0")) == 0:
-        print(
-            f"Prompt-length filter kept {len(dataset)}/{original_size} records.",
-            flush=True,
-        )
-    return dataset
-
-
 def _build_training_arguments(config: SecPOTrainingConfig) -> TrainingArguments:
     """Build Trainer arguments, keeping model-specific data controls explicit.
 
@@ -527,131 +499,3 @@ def _build_training_arguments(config: SecPOTrainingConfig) -> TrainingArguments:
         )
         arguments = {name: value for name, value in arguments.items() if name in accepted}
     return TrainingArguments(**arguments)
-
-
-def build_trainer(config: SecPOTrainingConfig) -> tuple[SecPOTrainer, Any]:
-    """Construct the policy, validated dataset, collator, and Trainer."""
-
-    # ``dataclasses.replace``-based CLI overrides bypass JSON parsing, so keep
-    # the online current-policy publication invariant at construction too.
-    _validate_online_checkpoint_publication(config)
-
-    tokenizer = _load_tokenizer(config)
-    policy = _load_policy(config)
-    dataset = load_preference_dataset(config.data_file)
-    dataset = _filter_prompt_budget(
-        dataset,
-        tokenizer,
-        config.max_prompt_length,
-    )
-    eval_dataset = None
-    if config.eval_data_file is not None:
-        eval_dataset = _filter_prompt_budget(
-            load_preference_dataset(config.eval_data_file),
-            tokenizer,
-            config.max_prompt_length,
-        )
-
-    training_args = _build_training_arguments(config)
-    collator: Any = BenignReferenceCollator(
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        max_prompt_length=config.max_prompt_length,
-        append_eos=config.append_eos,
-    )
-    if config.online_exchange_dir is not None:
-        # Keep the exchange in the rank's main process. Multiple DataLoader
-        # workers would each own an independent request sequence.
-        exchange = FileAttackExchange(
-            config.online_exchange_dir,
-            timeout_seconds=config.online_timeout_seconds,
-            poll_seconds=config.online_poll_seconds,
-            retain_files=config.online_retain_files,
-        )
-        collator = OnlineAttackCollator(
-            collator,
-            exchange,
-            rank=int(os.environ.get("RANK", "0")),
-        )
-    trainer = SecPOTrainer(
-        model=policy,
-        args=training_args,
-        train_dataset=dataset,
-        eval_dataset=eval_dataset,
-        data_collator=collator,
-        processing_class=tokenizer,
-        compute_metrics=secpo_preference_metrics if eval_dataset is not None else None,
-        beta=config.beta,
-    )
-    return trainer, tokenizer
-
-
-def _argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Train the benign-reference SecPO objective."
-    )
-    parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to a strict SecPO model/training JSON configuration.",
-    )
-    parser.add_argument(
-        "--data-file",
-        help="Override the preference-data path from the JSON configuration.",
-    )
-    parser.add_argument(
-        "--model-name-or-path",
-        help="Override the public model id from the JSON configuration.",
-    )
-    parser.add_argument(
-        "--model-revision",
-        help="Override the model with an immutable 40-character commit digest.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        help="Override the local output directory from the JSON configuration.",
-    )
-    parser.add_argument(
-        "--resume-from-checkpoint",
-        help="Resume from a local Transformers checkpoint directory.",
-    )
-    parser.add_argument(
-        "--online-exchange-dir",
-        help=(
-            "Enable batch-time attack generation through this shared runtime "
-            "directory. Every record must have a stable id."
-        ),
-    )
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    args = _argument_parser().parse_args(argv)
-    config = load_training_config(args.config)
-    overrides: dict[str, Any] = {}
-    if args.data_file is not None:
-        overrides["data_file"] = args.data_file
-    if args.model_name_or_path is not None and args.model_revision is None:
-        raise SystemExit(
-            "--model-name-or-path requires the matching --model-revision"
-        )
-    if args.model_name_or_path is not None:
-        overrides["model_name_or_path"] = _public_model_id(args.model_name_or_path)
-    if args.model_revision is not None:
-        overrides["model_revision"] = _immutable_model_revision(args.model_revision)
-    if args.output_dir is not None:
-        overrides["output_dir"] = args.output_dir
-    if args.online_exchange_dir is not None:
-        overrides["online_exchange_dir"] = args.online_exchange_dir
-    config = replace(config, **overrides)
-
-    trainer, tokenizer = build_trainer(config)
-    trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
-    trainer.save_state()
-    trainer.save_model(config.output_dir)
-    if trainer.is_world_process_zero():
-        tokenizer.save_pretrained(config.output_dir)
-
-
-if __name__ == "__main__":
-    main()

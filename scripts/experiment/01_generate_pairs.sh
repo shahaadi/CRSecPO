@@ -6,12 +6,10 @@
 # and a "combined" answer (rubric + the vanilla source in context); judge-free,
 # the pair becomes (chosen=combined, rejected=ordinary).
 #
-# These two exports are then folded into one training set by reuse_pairs.sh (no
-# regeneration) before stage 2 freezes it:
-#     bash 01_generate_pairs.sh && bash reuse_pairs.sh && bash 02_freeze_pairs.sh
+# Stage 2 freezes the training export. Stage 3 uses the validation export for loss.
 #
 # The journal makes this resumable AND reuse-aware: re-running with the same
-# candidates and existing journals replays them instead of regenerating.
+# candidates and existing journals only fills missing or incomplete answers.
 set -euo pipefail
 # Capture the script dir before config.sh changes the working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,15 +31,9 @@ gen () {  # $1 = split name, $2 = candidates file
   local split="$1" cand="$2"
   local out="${PAIRS_DIR}/${split}_pairs.jsonl"
   local journal="${PAIRS_DIR}/${split}_journal.jsonl"
-  # Skip ONLY migrated data: a pair export with NO generation journal means you dropped
-  # in pre-made pairs (reuse_pairs reads them raw, immune to Drive-corrupted sidecars),
-  # so there is no reason to re-enter the reservation path. But if a journal EXISTS this
-  # split was generated here, so run pairs.py to RESUME: it replays every finished answer
-  # and retries only the ones that errored. A fully complete journal re-exports in seconds
-  # without even loading the model (the backend starts only if a request is still missing).
   if [ -s "${out}" ] && [ ! -e "${journal}" ]; then
-    echo "--- ${split}: ${out} present with no journal (migrated); skipping generation ---"
-    return 0
+    echo "Missing generation journal for ${out}; use an intact backup or a new WORK directory." >&2
+    return 1
   fi
   if [ -s "${out}" ]; then
     echo "--- ${split}: resuming (replay finished answers, retry errored ones) ---"
@@ -65,5 +57,4 @@ gen validation "${VAL_CANDIDATES}"
 
 echo "Train pairs:      ${PAIRS_DIR}/train_pairs.jsonl"
 echo "Validation pairs: ${PAIRS_DIR}/validation_pairs.jsonl"
-echo "Next: bash reuse_pairs.sh (folds these two into merged_pairs.jsonl without"
-echo "      regenerating), then bash 02_freeze_pairs.sh."
+echo "Next: bash 02_freeze_pairs.sh"

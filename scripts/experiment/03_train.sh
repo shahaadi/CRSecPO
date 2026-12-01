@@ -15,7 +15,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
 
 echo "== Stage 3: train sft / dpo / crsecpo =="
+if [ "$VALIDATION_JUDGE_STEPS" != 0 ] && [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+  echo "Set OPENAI_API_KEY before training so periodic validation can use ${OPENAI_JUDGE_MODEL}." >&2
+  exit 1
+fi
 python "${SCRIPT_DIR}/_make_train_config.py"
+
+if [ -n "${DRIVE_BACKUP:-}" ]; then
+  ( while true; do sleep 120; backup_work; done ) & SYNC_PID=$!
+  trap 'kill ${SYNC_PID} 2>/dev/null || true; backup_work' EXIT
+fi
 
 train_method () {  # $1 = method; remaining args passed through (e.g. resume)
   local m="$1"; shift
@@ -29,7 +38,9 @@ train_method () {  # $1 = method; remaining args passed through (e.g. resume)
 for METHOD in sft dpo crsecpo; do
   OUT="${TRAIN_OUT}/${METHOD}"
   # Final adapter at the dir root means this arm already finished -> skip it.
-  if [ -f "${OUT}/adapter_config.json" ]; then
+  if [ -f "${OUT}/adapter_config.json" ] && [ -f "${OUT}/trainer_state.json" ] &&
+     { [ -s "${OUT}/adapter_model.safetensors" ] || [ -s "${OUT}/adapter_model.bin" ]; }; then
+    train_method "${METHOD}" --prepare
     echo "--- ${METHOD}: already complete, skipping ---"
     continue
   fi
@@ -39,10 +50,12 @@ for METHOD in sft dpo crsecpo; do
     echo "--- ${METHOD}: resuming from checkpoint-${latest} ---"
     train_method "${METHOD}" --resume-from-checkpoint "${OUT}/checkpoint-${latest}"
   else
-    # No finished adapter and no resumable checkpoint: anything here is a stale
-    # manifest from a failed earlier attempt (e.g. different pairs/settings).
-    # Clear it so the run isn't blocked by the manifest-mismatch guard.
-    rm -rf "${OUT}"
+    # Keep losses and judgments from interrupted runs that never saved a checkpoint.
+    if [ -d "${OUT}" ]; then
+      archive="$(mktemp -d "${TRAIN_OUT}/${METHOD}.interrupted.XXXXXX")"
+      mv "${OUT}" "${archive}/run"
+      echo "--- ${METHOD}: preserved previous progress at ${archive}/run ---"
+    fi
     echo "--- ${METHOD}: training from scratch ---"
     train_method "${METHOD}"
   fi

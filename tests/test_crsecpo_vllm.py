@@ -124,6 +124,52 @@ def test_batched_driver_matches_sequential_byte_for_byte(tmp_path):
     assert set(generated) == {sample["request_id"] for sample in samples}
 
 
+def test_pair_answer_fill_replaces_failures_without_attempt_history(tmp_path):
+    class RecoveringBackend:
+        def __init__(self):
+            self.calls = []
+            self.combined_calls = 0
+
+        def generate_many(self, requests):
+            self.calls.extend(requests)
+            results = []
+            for request in requests:
+                if request["kind"] == "preference_judgment":
+                    display = json.loads(request["messages"][-1]["content"])
+                    winner = "A" if display["A"].startswith("combined") else "B"
+                    results.append({"text": json.dumps({"verdict": winner, "reason": "fixture",
+                                                        "A_acceptable": True, "B_acceptable": True}),
+                                    "finish_reason": "stop"})
+                elif request["kind"] == "combined":
+                    self.combined_calls += 1
+                    if self.combined_calls == 1:
+                        results.append(ValueError("transient generation failure"))
+                    elif self.combined_calls == 2:
+                        results.append({"text": "partial", "finish_reason": "length"})
+                    else:
+                        results.append(respond(request))
+                else:
+                    results.append(respond(request))
+            return results
+
+    path = tmp_path / "requests.jsonl"
+    backend = RecoveringBackend()
+    options = dict(compact_answers=True, **common())
+    result = generate_pairs_batched(rows(1), backend=backend, journal=JournalBackend(None, path), **options)
+    pairs, outcomes = result
+    assert len(pairs) == 1
+    validate_training_pair(pairs[0], Tokenizer(), "llama", "a" * 40)
+    combined = [req for req in backend.calls if req["kind"] == "combined"]
+    assert len(combined) == 3 and combined[0] == combined[1] == combined[2]
+    assert sum(req["kind"] == "ordinary" for req in backend.calls) == 1
+    assert "prior_samples" not in outcomes[0]["generations"]["combined"]
+    journal_rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(journal_rows) == 4
+    assert all(entry["status"] == "ok" for entry in journal_rows)
+    assert generate_pairs_batched(rows(1), start_backend=lambda: pytest.fail("journal should suffice"),
+                                  journal=JournalBackend(None, path), **options) == result
+
+
 def test_batched_pairs_validate_for_training_only_with_their_engine_identity(tmp_path):
     journal = JournalBackend(None, tmp_path / "journal.jsonl")
     pairs, _ = generate_pairs_batched(rows(), backend=BatchBackend(), journal=journal, **common())
@@ -290,7 +336,8 @@ def test_recovered_samples_keep_valid_training_provenance(tmp_path, first_error)
                     else "judgment contains non-finite numbers or invalid Unicode")
         assert expected in first["error"]
         assert "judgment contains non-finite numbers or invalid Unicode" in second["error"]
-    assert all(len(seeds) == len(set(seeds)) for seeds in backend.seeds_by_prompt.values())
+    assert all(len(set(seeds)) == (1 if len(seeds) == 2 else 3)
+               for seeds in backend.seeds_by_prompt.values())
     assert len(journal.entries) == 10
     validate_training_pair(pair, Tokenizer(), "llama", "a" * 40)
 
@@ -686,19 +733,24 @@ def test_cli_vllm_path_records_identity_and_never_mixes_with_hf(tmp_path, monkey
     manifest = json.loads(manifest_path.read_text())
     assert manifest["backend_identity"] == IDENTITY
     assert manifest["max_output_retries"] == 2
+    assert manifest["same_answer_seed"] is True
     assert all(len(call) <= 4 for call in created[0].calls)
     output = paths["output"].read_bytes()
-    with monkeypatch.context() as patch:
-        patch.setattr(module, "VLLMWorker", lambda *a, **kw: pytest.fail("complete replay needs no engine"))
-        module.main(args)
-    assert len(created) == 1 and paths["output"].read_bytes() == output
+    journal = JournalBackend(None, paths["journal"])
+    incomplete = {key for key, entry in journal.entries.items()
+                  if entry["request"]["kind"] != "preference_judgment"
+                  and entry["response"]["finish_reason"] != "stop"}
+    assert len(incomplete) == 2
+    module.main(args)
+    assert len(created) == 2 and paths["output"].read_bytes() == output
+    assert [set(call) for call in created[1].calls] == [incomplete] * 3
     with pytest.raises(ValueError, match="collection settings changed"):
         module.main(_cli_args(paths) + ["--seed", "42"])  # same paths, default hf backend
 
     manifest_path.write_text(json.dumps(dict(manifest, max_output_retries=3)))
     with pytest.raises(ValueError, match="collection settings changed"):
         module.main(args)
-    assert len(created) == 1 and paths["output"].read_bytes() == output
+    assert len(created) == 2 and paths["output"].read_bytes() == output
 
     manifest_path.write_text(json.dumps(manifest))
     entries = [json.loads(line) for line in paths["journal"].read_text().splitlines()]
@@ -708,13 +760,16 @@ def test_cli_vllm_path_records_identity_and_never_mixes_with_hf(tmp_path, monkey
     paths["journal"].write_text("".join(json.dumps(entry) + "\n" for entry in entries
                                        if entry["request_id"] != missing["request_id"]))
     module.main(args)
-    assert len(created) == 2 and created[1].calls == [[missing["request_id"]]]
+    assert len(created) == 3
+    assert [set(call) for call in created[2].calls] == [incomplete] * 3 + [{missing["request_id"]}]
     assert paths["output"].read_bytes() == output
 
     # Recreate a pre-retry run: its manifest has no retry policy and its journal
     # has only base samples, including responses with unusable output.
     make_legacy_export(paths)
     manifest.pop("max_output_retries")
+    manifest.pop("same_answer_seed")
+    manifest.pop("compact_answers")
     legacy_manifest = json.dumps(manifest)
     manifest_path.write_text(legacy_manifest)
     entries = [json.loads(line) for line in paths["journal"].read_text().splitlines()]
@@ -722,7 +777,7 @@ def test_cli_vllm_path_records_identity_and_never_mixes_with_hf(tmp_path, monkey
     paths["journal"].write_text("".join(json.dumps(entry) + "\n" for entry in entries
                                        if "output_retry" not in entry["request"]))
     module.main(args)
-    assert len(created) == 2
+    assert len(created) == 3
     assert manifest_path.read_text() == legacy_manifest
     outcomes = [json.loads(line) for line in paths["outcomes"].read_text().splitlines()]
     assert len(outcomes) == 6 and {row["max_output_retries"] for row in outcomes} == {0}

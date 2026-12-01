@@ -15,12 +15,23 @@ from pathlib import Path
 
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
+judge_config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
+judge_model = os.environ["OPENAI_JUDGE_MODEL"].strip()
+if judge_model:
+    judge_config["judge_model"] = {"provider": "openai", "model": judge_model}
 
 template.update({
     "model_name_or_path": os.environ["MODEL_ID"],
     "model_revision": os.environ["MODEL_REVISION"],
     # Overridden on the CLI per stage, but must be present and valid here.
     "data_file": str(Path(os.environ["FROZEN_DIR"]) / "train_pairs.jsonl"),
+    "eval_data_file": str(Path(os.environ["PAIRS_DIR"]) / "validation_pairs.jsonl"),
+    "validation_candidates_file": os.environ["VAL_CANDIDATES"],
+    "eval_strategy": "steps",
+    "eval_steps": 1,
+    "validation_judge_config": judge_config,
+    "validation_judge_steps": int(os.environ["VALIDATION_JUDGE_STEPS"]),
+    "validation_judge_batch_size": int(os.environ["VALIDATION_JUDGE_BATCH_SIZE"]),
     "output_dir": os.environ["TRAIN_OUT"],
     # Auto-tuned for the detected GPU (set in config.sh). Effective batch is kept
     # constant (batch * accum = 64), so the optimization is unchanged across cards.

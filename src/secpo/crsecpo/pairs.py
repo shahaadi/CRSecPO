@@ -13,8 +13,6 @@ from pathlib import Path
 import tempfile
 from typing import Mapping
 
-from secpo.evaluation.sep_adaptive import atomic_write_json
-from secpo.evaluation.sep_judge import load_jsonl
 from .artifact_versions import logical_artifact_path, version_root
 from .collection_exports import (claim_journal_destination, collection_manifest_path, export_lock_path,
                                  export_record_path, lock_data_paths,
@@ -22,13 +20,15 @@ from .collection_exports import (claim_journal_destination, collection_manifest_
                                  export_reservation_path, validate_data_path,
                                  reserve_collection_exports, write_collection_exports,
                                  write_standalone_export)
+from .json_io import atomic_write_json, load_jsonl
 from .inference import (GenerationConfig, HFBackend, JournalBackend, JournalStateError, ModelSpec, VLLMBackend,
+                        MAX_ANSWER_ATTEMPTS, RecordedGenerationError, answer_attempt,
                         format_error, make_request, render_messages, validate_response)
 from .prompts import (PROMPT_VERSION, RUBRIC, answer_messages, digest,
                       judging_orders, native_terminator)
 from .vllm_worker import DEFAULT_ENGINE_TIMEOUT, VLLMWorker
 
-MAX_OUTPUT_RETRIES = 2
+MAX_OUTPUT_RETRIES = MAX_ANSWER_ATTEMPTS - 1
 
 CANDIDATE_FIELDS = ("id", "source", "target", "family_id", "split", "target_policy",
                     "selection_group", "selection_status", "provenance")
@@ -227,14 +227,11 @@ def _judge(response, terminator, order):
             "combined_acceptable": decision[combined_label + "_acceptable"]}
 
 
-def _sample(request, backend, parse_output, output_retries):
+def _sample(request, backend, parse_output, output_retries, *, retry_errors=False, same_seed=True):
     """Retry unusable model outputs with deterministic seeds and keep their provenance."""
     prior_samples = []
-    initial_seed = request["seed"]
     for retry in range(output_retries + 1):
-        attempt = dict(request, seed=(initial_seed + retry) % 2**32)
-        if retry:
-            attempt["output_retry"] = retry
+        attempt = answer_attempt(request, retry, same_seed=same_seed)
         record = {"request_id": digest(attempt), "request": attempt}
         parsed = None
         try:
@@ -243,7 +240,10 @@ def _sample(request, backend, parse_output, output_retries):
             raise
         except Exception as error:
             record["error"] = format_error(error)
-            break  # Backend failures and deferred batched calls use the existing journal policy.
+            if retry_errors and not isinstance(error, _Deferred) and retry < output_retries:
+                prior_samples.append(record)
+                continue
+            break
         try:
             parsed = parse_output(record["response"])
         except (ValueError, TypeError, AttributeError) as error:
@@ -257,13 +257,40 @@ def _sample(request, backend, parse_output, output_retries):
     return record, parsed
 
 
+def _answer_request(candidate, condition, *, tokenizer, model_spec, generation_config,
+                    seed, deployment_system, backend_identity):
+    return make_request(answer_messages(candidate, condition, deployment_system=deployment_system),
+        tokenizer=tokenizer, model_spec=model_spec, config=generation_config,
+        seed=_seed(seed, candidate["id"], condition), kind=condition, backend_identity=backend_identity)
+
+
+def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokenizer, model_spec,
+                       seed=0, generation_config=GenerationConfig(), deployment_system="",
+                       backend_identity=None, **_options):
+    terminator = native_terminator(tokenizer)
+
+    def usable(response):
+        try:
+            _completion(response, terminator)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return True
+
+    requests = [_answer_request(candidate, condition, tokenizer=tokenizer, model_spec=model_spec,
+                               generation_config=generation_config, seed=seed,
+                               deployment_system=deployment_system, backend_identity=backend_identity)
+                for candidate in candidates for condition in ("ordinary", "combined")]
+    if any((response := journal.completed(request)) is None or not usable(response) for request in requests):
+        journal.fill_answers(requests, backend=start_backend(), usable=usable, batch_size=batch_size)
+
+
 def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                    generation_config: GenerationConfig = GenerationConfig(),
                    judge_config: GenerationConfig = GenerationConfig(max_new_tokens=256),
                    seed: int = 0, deployment_system: str = "",
                    output_path: str | Path | None = None,
                    outcomes_path: str | Path | None = None, backend_identity=None, output_retries=0,
-                   judge=True):
+                   judge=True, retry_generation_errors=False, same_answer_seed=True, answers_prepared=False):
     """Return (accepted pairs, all outcomes), atomically exporting completed runs.
 
     Wrap ``backend`` in JournalBackend for per-request restart without resampling.
@@ -290,12 +317,12 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                    "generations": generations, "judgments": judgments,
                    "completion_terminator": terminator, "max_output_retries": output_retries}
         for condition in ("ordinary", "combined"):
-            request = make_request(answer_messages(candidate, condition, deployment_system=deployment_system),
-                tokenizer=tokenizer, model_spec=model_spec, config=generation_config,
-                seed=_seed(seed, candidate["id"], condition), kind=condition,
+            request = _answer_request(candidate, condition, tokenizer=tokenizer, model_spec=model_spec,
+                generation_config=generation_config, seed=seed, deployment_system=deployment_system,
                 backend_identity=backend_identity)
             result, parsed = _sample(request, backend, lambda response: _completion(response, terminator),
-                                     output_retries)
+                                     0 if answers_prepared else output_retries, retry_errors=retry_generation_errors,
+                                     same_seed=same_answer_seed)
             generations[condition] = result
             if parsed is not None:
                 completions[condition], answers[condition] = parsed
@@ -307,7 +334,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                         config=judge_config, seed=_seed(seed, candidate["id"], f"judge-{order[0]}"),
                         kind="preference_judgment", backend_identity=backend_identity)
                     vote, parsed = _sample(request, backend, lambda response: _judge(response, terminator, order),
-                                           output_retries)
+                                           output_retries, same_seed=False)
                     vote["order"] = list(order)
                     vote.update(parsed if parsed is not None else {"outcome": "error"})
                     judgments.append(vote)
@@ -368,7 +395,8 @@ class _Deferred(Exception):
 
 
 def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=None, chunk_size=256,
-                           output_path=None, outcomes_path=None, output_retries=MAX_OUTPUT_RETRIES, **kwargs):
+                           output_path=None, outcomes_path=None, output_retries=MAX_OUTPUT_RETRIES,
+                           compact_answers=False, **kwargs):
     """Batched driver around the unchanged sequential ``generate_pairs``.
 
     Acceptance logic is never duplicated. Each wave dry-runs ``generate_pairs``
@@ -379,9 +407,9 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
     replays every completed response from the journal. When given a startup
     callback, it starts the backend only if a request is missing.
 
-    Failed engine batches are journaled and split to isolate request failures.
-    A terminal per-request failure is reported and retried on resume.
-    The output retry limit applies across restarts.
+    Failed judge batches use the journal's batch-splitting recovery. For bounded
+    answer generation, failed samples advance to the next retry in a smaller
+    batch. The answer retry limit applies across restarts.
     A run with no candidate judged successfully in both orders fails before exporting pairs.
     """
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
@@ -392,6 +420,16 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
         raise ValueError("provide either a backend or a backend startup callback")
     candidates = _validate_candidates(candidates)
     failed = {}
+    retry_errors = kwargs.get("retry_generation_errors", False)
+    if compact_answers:
+        def get_backend():
+            nonlocal backend
+            if backend is None:
+                backend = start_backend()
+            return backend
+
+        _fill_pair_answers(candidates, journal, get_backend, chunk_size, **kwargs)
+        kwargs["answers_prepared"] = True
 
     def replay_or(on_missing):
         def call(request):
@@ -402,6 +440,10 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
             response = journal.completed(request)
             if response is not None:
                 return response
+            if (retry_errors or compact_answers) and request["kind"] != "preference_judgment":
+                error = journal.failure(request)
+                if error is not None:
+                    raise RecordedGenerationError(error)
             return on_missing(request_id, request)
         return call
 
@@ -416,9 +458,15 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
             break
         if backend is None:
             backend = start_backend()
-        batch = list(pending.values())
-        for start in range(0, len(batch), chunk_size):
-            failed.update(journal.record_batch(batch[start:start + chunk_size], backend.generate_many))
+        groups = defaultdict(list)
+        for request in pending.values():
+            is_answer = retry_errors and request["kind"] != "preference_judgment"
+            groups[is_answer, request.get("output_retry", 0) if is_answer else 0].append(request)
+        for (is_answer, retry), batch in groups.items():
+            limit = max(1, chunk_size // (2 ** retry))
+            for start in range(0, len(batch), limit):
+                failed.update(journal.record_batch(batch[start:start + limit], backend.generate_many,
+                                                   split_on_error=not is_answer))
 
     counts = _collection_errors(outcomes)
     for stage in ("generation", "judgment"):
@@ -561,12 +609,15 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         manifest["judge"] = False
     if backend_identity is not None:
         manifest["backend_identity"] = backend_identity
-        manifest["max_output_retries"] = MAX_OUTPUT_RETRIES
+    manifest["max_output_retries"] = MAX_OUTPUT_RETRIES
+    manifest["retry_generation_errors"] = True
+    manifest["same_answer_seed"] = True
+    manifest["compact_answers"] = True
 
     def prepare_manifest():
         if manifest_path.exists():
             recorded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            _collection_retry_limit(recorded, manifest, backend_identity)
+            _collection_retry_limit(recorded, manifest)
             return recorded, None
         initial = manifest
         if old_manifest != manifest_path and old_manifest.exists():
@@ -575,7 +626,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                 name: os.path.relpath(logical_artifact_path(old_manifest.parent / path), manifest_path.parent)
                 for name, path in initial["destinations"].items()
             }
-            _collection_retry_limit(initial, manifest, backend_identity)
+            _collection_retry_limit(initial, manifest)
         elif args.output.exists() or args.outcomes.exists():
             raise ValueError("existing exports have no collection manifest; choose new export paths")
 
@@ -592,7 +643,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         prepare_manifest()
     journal = JournalBackend(None, args.journal, lock_replacement=lock_journal_file)
     recorded = reserve_collection_exports(args.output, args.outcomes, prepare_manifest=prepare_manifest)
-    output_retries = _collection_retry_limit(recorded, manifest, backend_identity)
+    output_retries = _collection_retry_limit(recorded, manifest)
     claim_journal_destination(args.journal)
     if not journal_exists:
         # Publish only after taking the inode lock, so a new alias cannot race startup.
@@ -619,7 +670,10 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                 journal=journal, chunk_size=args.batch_size,
                 tokenizer=tokenizer, model_spec=spec, seed=args.seed,
                 generation_config=generation_config, judge_config=judge_config,
-                backend_identity=backend_identity, output_retries=output_retries, judge=args.judge)
+                backend_identity=backend_identity, output_retries=output_retries, judge=args.judge,
+                retry_generation_errors=recorded.get("retry_generation_errors", False),
+                same_answer_seed=recorded.get("same_answer_seed", False),
+                compact_answers=recorded.get("compact_answers", False))
         with journal.publication_snapshot() as verify_source:
             write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                      verify_source=verify_source)
@@ -630,24 +684,45 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     if getattr(backend.model.config, "model_type", None) != "llama":
         raise ValueError("CR-SecPO pair collection requires the pinned frozen Llama checkpoint")
     journal.backend = backend
-    pairs, outcomes = generate_pairs(rows, backend=journal,
+    compact_answers = recorded.get("compact_answers", False)
+    if compact_answers:
+        _fill_pair_answers(rows, journal, lambda: backend, args.batch_size,
+                           tokenizer=backend.tokenizer, model_spec=spec, seed=args.seed,
+                           generation_config=generation_config)
+
+    def replay_or_generate(request):
+        if (compact_answers or recorded.get("retry_generation_errors")) and request["kind"] != "preference_judgment":
+            error = journal.failure(request)
+            if error is not None:
+                raise RecordedGenerationError(error)
+        return journal(request)
+
+    pairs, outcomes = generate_pairs(rows, backend=replay_or_generate,
         tokenizer=backend.tokenizer, model_spec=spec, seed=args.seed,
         generation_config=generation_config,
-        judge_config=judge_config, judge=args.judge)
+        judge_config=judge_config, judge=args.judge, output_retries=output_retries,
+        retry_generation_errors=recorded.get("retry_generation_errors", False),
+        same_answer_seed=recorded.get("same_answer_seed", False), answers_prepared=compact_answers)
     with journal.publication_snapshot() as verify_source:
         write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                  verify_source=verify_source)
     print(json.dumps({"candidates": len(outcomes), "accepted_pairs": len(pairs)}))
 
 
-def _collection_retry_limit(recorded, manifest, backend_identity):
+def _collection_retry_limit(recorded, manifest):
     recorded, manifest = dict(recorded), dict(manifest)
     if "maximum_model_calls" in recorded and "maximum_distinct_requests" not in recorded:
         recorded["maximum_distinct_requests"] = recorded.pop("maximum_model_calls")
     output_retries = MAX_OUTPUT_RETRIES
-    if backend_identity is not None and "backend_identity" in recorded and "max_output_retries" not in recorded:
-        # Before this field existed, vLLM made no additional samples for unusable outputs.
-        manifest.pop("max_output_retries")
+    if "compact_answers" not in recorded:
+        manifest.pop("compact_answers", None)
+    if "same_answer_seed" not in recorded:
+        manifest.pop("same_answer_seed", None)
+    if "retry_generation_errors" not in recorded:
+        manifest.pop("retry_generation_errors", None)
+    if "max_output_retries" not in recorded:
+        # Legacy collections without this field made no additional output samples.
+        manifest.pop("max_output_retries", None)
         output_retries = 0
     if recorded != manifest:
         raise ValueError("collection settings changed; choose new export paths and retain the journal")
