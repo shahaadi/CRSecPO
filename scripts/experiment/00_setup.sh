@@ -27,17 +27,19 @@ python - <<'PYTHON'
 import os
 from huggingface_hub import snapshot_download
 
-for model_id, revision in dict.fromkeys((
-    (os.environ["MODEL_ID"], os.environ["MODEL_REVISION"]),
-    (os.environ["TOKENIZER_ID"], os.environ["TOKENIZER_REVISION"]),
-)):
-    print(f"Downloading {model_id}@{revision} into the Hugging Face cache...")
-    # The pinned Llama repository also distributes weights for Meta's original
-    # runtime. HF, PEFT and vLLM here all load the Transformers-format weights.
-    options = {"ignore_patterns": ["original/*"]} if (
-        model_id == "meta-llama/Llama-3.1-8B-Instruct" and
-        revision == "0e9e39f249a16976918f6564b8830bc894c89659") else {}
-    print("cached at:", snapshot_download(model_id, revision=revision, **options))
+model_id, revision = os.environ["MODEL_ID"], os.environ["MODEL_REVISION"]
+print(f"Downloading {model_id}@{revision} into the Hugging Face cache...")
+# The pinned Llama repository also distributes weights for Meta's original
+# runtime. HF, PEFT and vLLM here all load the Transformers-format weights.
+options = {"ignore_patterns": ["original/*"]} if (
+    model_id == "meta-llama/Llama-3.1-8B-Instruct" and
+    revision == "0e9e39f249a16976918f6564b8830bc894c89659") else {}
+print("cached at:", snapshot_download(model_id, revision=revision, **options))
+tokenizer_id, tokenizer_revision = os.environ["TOKENIZER_ID"], os.environ["TOKENIZER_REVISION"]
+if (tokenizer_id, tokenizer_revision) != (model_id, revision):
+    from transformers import AutoTokenizer
+    print(f"Caching tokenizer files for {tokenizer_id}@{tokenizer_revision}...")
+    AutoTokenizer.from_pretrained(tokenizer_id, revision=tokenizer_revision, trust_remote_code=False)
 PYTHON
 
 echo "Setup complete. Restart the Colab session before running the sweep."

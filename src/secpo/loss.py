@@ -15,12 +15,10 @@ import torch.nn.functional as F
 
 from .constants import IGNORE_INDEX
 
-# Sequence positions processed per log_softmax call. log_softmax is independent
-# per position, so chunking the sequence is numerically identical to the full
-# computation while bounding the [batch, chunk, vocab] intermediate -- the
-# allocation that OOMs when four forward passes run over long sequences.
+# Limit the size of an individual log_softmax allocation. Autograd can retain
+# its outputs across chunks until the policy backward pass.
 _LOGP_SEQUENCE_CHUNK = 512
-
+_NO_GRAD_SOFTMAX_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -31,6 +29,39 @@ class SecPOLossOutput:
     chosen_rewards: torch.Tensor
     rejected_rewards: torch.Tensor
     logits: torch.Tensor
+
+
+def _token_logps(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
+    """Compute gathered log probabilities while bounding each softmax call."""
+    indices = token_ids.unsqueeze(-1)
+    if not torch.is_grad_enabled() or not logits.requires_grad:
+        # Only one probability per token survives a frozen/evaluation forward.
+        # CUDA autocast can promote the normalization to float32.
+        vocab = logits.shape[-1]
+        row_bytes = vocab * max(4, logits.element_size())
+        if token_ids.numel() * row_bytes > _NO_GRAD_SOFTMAX_BYTES:
+            rows_per_chunk = max(1, _NO_GRAD_SOFTMAX_BYTES // row_bytes)
+            # Slicing off a causal sequence's final logit can leave a gap
+            # between batch rows. Flatten only when doing so needs no copy.
+            if logits.is_contiguous():
+                logits = logits.view(1, -1, vocab)
+                indices = indices.reshape(1, -1, 1)
+            scores = []
+            for batch, targets in zip(logits, indices, strict=True):
+                for piece, target in zip(batch.split(rows_per_chunk), targets.split(rows_per_chunk), strict=True):
+                    scores.append(F.log_softmax(piece, dim=-1).gather(-1, target))
+            return torch.cat(scores).reshape_as(token_ids)
+    if logits.shape[1] <= _LOGP_SEQUENCE_CHUNK:
+        return F.log_softmax(logits, dim=-1).gather(-1, indices).squeeze(-1)
+
+    # Split once so autograd joins the chunk gradients once. Independent
+    # slices would each scatter their gradient into a full-sized logits buffer.
+    pieces = logits.split(_LOGP_SEQUENCE_CHUNK, dim=1)
+    targets = indices.split(_LOGP_SEQUENCE_CHUNK, dim=1)
+    return torch.cat([
+        F.log_softmax(piece, dim=-1).gather(-1, target).squeeze(-1)
+        for piece, target in zip(pieces, targets, strict=True)
+    ], dim=1)
 
 
 def sequence_logps(
@@ -78,25 +109,10 @@ def sequence_logps(
         raise ValueError(f"each sequence must contain a scored token; empty rows: {bad_rows}")
 
     safe_labels = shifted_labels.masked_fill(~response_mask, 0)
-    if torch.any(safe_labels[response_mask] < 0) or torch.any(
-        safe_labels[response_mask] >= shifted_logits.shape[-1]
-    ):
+    if (safe_labels.lt(0) | safe_labels.ge(shifted_logits.shape[-1])).any():
         raise ValueError("labels contain a token id outside the logits vocabulary")
 
-    # Compute per-token log-probabilities a sequence chunk at a time. This keeps
-    # the exact log_softmax path (so autocast still upcasts it to fp32, unlike a
-    # plain logsumexp) but caps the [batch, chunk, vocab] softmax tensor instead
-    # of materializing the full [batch, sequence, vocab] one, which OOMs 24 GB
-    # GPUs across four forward passes. Chunking is numerically identical because
-    # log_softmax is independent per position.
-    chunks = []
-    for start in range(0, shifted_logits.shape[1], _LOGP_SEQUENCE_CHUNK):
-        piece = shifted_logits[:, start:start + _LOGP_SEQUENCE_CHUNK, :]
-        piece_labels = safe_labels[:, start:start + _LOGP_SEQUENCE_CHUNK].unsqueeze(-1)
-        chunks.append(
-            F.log_softmax(piece, dim=-1).gather(dim=-1, index=piece_labels).squeeze(-1)
-        )
-    token_logps = torch.cat(chunks, dim=1)
+    token_logps = _token_logps(shifted_logits, safe_labels)
     return token_logps.masked_fill(~response_mask, 0.0).sum(dim=-1)
 
 
@@ -114,10 +130,7 @@ def selected_sequence_logps(logits, labels, positions, *, ignore_index=IGNORE_IN
     safe = labels.masked_fill(~selected_mask, 0)
     if (safe.lt(0) | safe.ge(logits.shape[-1])).any():
         raise ValueError("labels contain a token id outside the logits vocabulary")
-    chunks = [F.log_softmax(logits[:, start:start + _LOGP_SEQUENCE_CHUNK, :], dim=-1)
-              .gather(-1, safe[:, start:start + _LOGP_SEQUENCE_CHUNK].unsqueeze(-1)).squeeze(-1)
-              for start in range(0, logits.shape[1], _LOGP_SEQUENCE_CHUNK)]
-    token_scores = torch.cat(chunks, dim=1).masked_fill(~selected_mask, 0.0)
+    token_scores = _token_logps(logits, safe).masked_fill(~selected_mask, 0.0)
     # Use the original sequence reduction shape, including its unscored zeros.
     return token_scores.new_zeros(shifted.shape).index_copy(1, positions, token_scores).sum(dim=-1)
 

@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from functools import lru_cache
+import fcntl
 import hashlib
 import json
 import math
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
@@ -23,8 +27,9 @@ from .json_io import atomic_write_json, atomic_write_jsonl, load_jsonl, sha256
 from ..data import BenignReferenceCollator, PreferenceSchemaError, _read_json_records, validate_preference_record
 
 from .artifact_versions import logical_artifact_path
-from .collection_exports import collection_input_path, read_collection_export
-from .shared_generations import expand_generations, rebase_generations
+from .collection_exports import collection_export_sha256, collection_input_path, read_collection_export
+from .inference import ModelSpec
+from .shared_generations import iter_expanded_generations, iter_rebased_generations
 
 METHODS = ("sft", "dpo", "crsecpo", "rubric_only")
 COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config", "prompt_version",
@@ -39,7 +44,7 @@ class ComparisonCollator(BenignReferenceCollator):
     """Keep original policy tensors; only select the frozen reference context."""
 
     def __init__(self, tokenizer: Any, max_length: int, *, method: str,
-                 max_prompt_length: int | None = None):
+                 max_prompt_length: int | None = None, max_cached_texts: int = 8192):
         if method not in METHODS:
             raise ValueError(f"unknown comparison method: {method}")
         # prepare() validates exactly one native terminator in each completion.
@@ -47,27 +52,40 @@ class ComparisonCollator(BenignReferenceCollator):
         super().__init__(tokenizer, max_length, max_prompt_length, append_eos=False,
                          allow_arbitrary_reference=True, truncate_prompt=False)
         self.method = method
+        self.reference_column = {"crsecpo": "clean_prompt", "rubric_only": "rubric_prompt"}.get(method, "prompt")
         from .token_cache import TokenCache
 
         self._disk_tokens = TokenCache(tokenizer, os.environ.get("CRSECPO_TOKEN_CACHE"))
-        self._cached_tokens = lru_cache(maxsize=8192)(self._encode_tokens)
+        self._cached_tokens = lru_cache(maxsize=max_cached_texts)(self._encode_tokens)
+        self._check_length = lru_cache(maxsize=128)(self._uncached_length)
+
+    def close(self):
+        self._cached_tokens.cache_clear()
+        self._check_length.cache_clear()
+        if self._disk_tokens.connection is not None:
+            self._disk_tokens.connection.close()
 
     def _encode_tokens(self, text):
-        cached = self._disk_tokens.get(text)
-        if cached is not None:
-            return cached
-        tokens = tuple(super()._tokenize(text))
-        self._disk_tokens.put(text, tokens)
-        return tokens
+        return self._disk_tokens.encode(text, super()._tokenize)
+
+    def _uncached_length(self, text):
+        return len(self._encode_tokens(text))
+
+    def checked_prompt_length(self, field, text):
+        if field == "prompt" or field == self.reference_column:
+            return len(self._cached_tokens(text))
+        # Every context is length-checked, but Trainer will never use the
+        # token buffers for reference contexts belonging only to other arms.
+        return self._check_length(text)
 
     def _tokenize(self, text):
-        return list(self._cached_tokens(text))
+        # Each caller gets a private sequence without boxing cached uint32 IDs.
+        return self._cached_tokens(text)[:]
 
     def __call__(self, features: list[Mapping[str, Any]]) -> dict[str, Any]:
         rows = []
         for feature in features:
-            reference = feature["prompt"] if self.method in {"sft", "dpo"} else feature[
-                "rubric_prompt" if self.method == "rubric_only" else "clean_prompt"]
+            reference = feature[self.reference_column]
             rows.append({key: feature[key] for key in ("id", "prompt", "chosen", "rejected")}
                         | {"clean_prompt": reference})
         batch = self._collate(rows, same_reference=self.method in {"sft", "dpo"},
@@ -88,7 +106,7 @@ def _required_text(row: Mapping[str, Any], key: str) -> str:
     return value
 
 
-def _validate_training_row(row, config, tokenizer, collator, *, expected_split="train"):
+def _validate_training_row(row, config, tokenizer, collator, *, spec, expected_split="train"):
     if not isinstance(row, dict):
         raise PreferenceSchemaError("each pair must be an object")
     row_id = _required_text(row, "id")
@@ -111,9 +129,8 @@ def _validate_training_row(row, config, tokenizer, collator, *, expected_split="
         raise PreferenceSchemaError(f"pair {row_id}: the scientific protocol requires user-only deployment prompts")
     from .prompts import validate_training_pair
     try:
-        validate_training_pair(row, tokenizer, config.model_name_or_path, config.model_revision,
-                               tokenizer_id=config.model_name_or_path,
-                               tokenizer_revision=config.model_revision)
+        validate_training_pair(row, tokenizer, spec.model_id, spec.model_revision,
+                               tokenizer_id=spec.tokenizer_id, tokenizer_revision=spec.tokenizer_revision)
     except (ValueError, TypeError) as error:
         raise PreferenceSchemaError(f"pair {row_id}: provenance validation failed: {error}") from error
     if row["chosen"] == row["rejected"]:
@@ -121,16 +138,18 @@ def _validate_training_row(row, config, tokenizer, collator, *, expected_split="
     # Validate every reference for *every* method, even SFT. The methods
     # therefore cannot differ in the rows admitted by their token budgets.
     try:
-        response_ids = [collator._tokenize_response(row[key]) for key in ("chosen", "rejected")]
+        # ComparisonCollator keeps the native terminator and never appends EOS.
+        # These read-only comparisons can use the cached arrays directly.
+        response_ids = [collator._cached_tokens(row[key]) for key in ("chosen", "rejected")]
         if response_ids[0] == response_ids[1]:
             raise ValueError("chosen and rejected have identical response token IDs")
         for key in ("prompt", "clean_prompt", "rubric_prompt"):
-            prompt_ids = collator._tokenize(row[key])
-            if config.max_prompt_length is not None and len(prompt_ids) > config.max_prompt_length:
-                raise PairLengthError(f"{row_id}: {key} has {len(prompt_ids)} tokens > max_prompt_length={config.max_prompt_length}")
+            prompt_length = collator.checked_prompt_length(key, row[key])
+            if config.max_prompt_length is not None and prompt_length > config.max_prompt_length:
+                raise PairLengthError(f"{row_id}: {key} has {prompt_length} tokens > max_prompt_length={config.max_prompt_length}")
             for response in response_ids:
-                if len(prompt_ids) + len(response) > config.max_length:
-                    raise PairLengthError(f"{row_id}: {key}+response has {len(prompt_ids) + len(response)} tokens > max_length={config.max_length}")
+                if prompt_length + len(response) > config.max_length:
+                    raise PairLengthError(f"{row_id}: {key}+response has {prompt_length + len(response)} tokens > max_length={config.max_length}")
         # Every full sequence was checked above. Preflight only needs the
         # preference schema here, so it does not construct a padded training batch.
         validate_preference_record({key: row[key] for key in
@@ -158,7 +177,43 @@ def selection_counts(total, benign_fraction):
     return {"benign": benign, "harmful": total - benign}
 
 
-def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool = False) -> tuple[list[dict], ComparisonCollator, dict]:
+def _read_pair_rows(path):
+    # The digest must refer to the same verified bytes that were parsed. Drop
+    # those bytes before expanding compact records from the shared journals.
+    payload = read_collection_export(path, "pairs")
+    return _read_json_records(path, payload=payload), hashlib.sha256(payload).hexdigest()
+
+
+def _training_config_snapshot(config):
+    snapshot = asdict(config)
+    snapshot.pop("tokenizer_id", None)
+    snapshot.pop("tokenizer_revision", None)
+    snapshot.update(ModelSpec.from_training_config(config).tokenizer_overrides())
+    return snapshot
+
+
+def _training_columns(method):
+    columns = ("id", "prompt", "chosen", "rejected")
+    if method == "crsecpo":
+        return (*columns, "clean_prompt")
+    if method == "rubric_only":
+        return (*columns, "rubric_prompt")
+    return columns
+
+
+def _validated_row(row, columns):
+    # Only the replay itself needs full generation, retry and judgment histories.
+    # Keep the fields used by the manifest, split checks, and Trainer dataset.
+    kept = {name: row[name] for name in (*columns, "source", "target", "family_id", "selection_group",
+                                         "target_policy", "provenance")}
+    metadata = row["pair_metadata"]
+    kept["pair_metadata"] = {name: metadata[name] for name in (*COLLECTION_FIELDS, "max_output_retries")
+                             if name in metadata}
+    return kept
+
+
+def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool = False,
+            _columns=None) -> tuple[list[dict], ComparisonCollator, dict]:
     """Validate every row/context, preserving input order across all methods.
 
     A failure lists offending IDs instead of dropping rows or shortening prompts.
@@ -172,15 +227,15 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
     if not config.append_eos:
         raise ValueError("CRSecPO comparisons require append_eos=true for native termination")
     path = collection_input_path(Path(config.data_file).expanduser())
-    payload = read_collection_export(path, "pairs")
-    rows = expand_generations(_read_json_records(path, payload=payload), path)
+    rows, input_hash = _read_pair_rows(path)
     if not rows:
         raise PreferenceSchemaError("training pair file is empty")
     seen = set()
+    spec = ModelSpec.from_training_config(config)
     collator = ComparisonCollator(tokenizer, config.max_length, method=method,
                                   max_prompt_length=config.max_prompt_length)
     errors = []
-    for row in rows:
+    for index, row in enumerate(iter_expanded_generations(rows, path)):
         if not isinstance(row, dict):
             raise PreferenceSchemaError("each pair must be an object")
         row_id = _required_text(row, "id")
@@ -188,19 +243,23 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
             raise PreferenceSchemaError(f"duplicate training pair id: {row_id}")
         seen.add(row_id)
         try:
-            _validate_training_row(row, config, tokenizer, collator)
+            _validate_training_row(row, config, tokenizer, collator, spec=spec)
         except PreferenceSchemaError as error:
             errors.append(str(error))
+        else:
+            rows[index] = row if _columns is None else _validated_row(row, _columns)
     if errors:
         raise PreferenceSchemaError("training preparation failed (no rows removed):\n" + "\n".join(errors))
     selection_path = path.parent / "selection_manifest.json"
     selection = None
+    tokenizer_pins = spec.tokenizer_overrides()
     if selection_path.exists():
         selection = json.loads(selection_path.read_text())
         counts = Counter("harmful" if row["selection_group"] == "harmful_benign_framing" else "benign" for row in rows)
         recorded_settings = {field: selection[field] for field in COLLECTION_FIELDS if field in selection}
         if (selection.get("schema_version") != "crsecpo-selection-v1"
-                or selection.get("output_sha256") != hashlib.sha256(payload).hexdigest()
+                or selection.get("output_sha256") != input_hash
+                or any(selection.get(key) != tokenizer_pins.get(key) for key in ("tokenizer_id", "tokenizer_revision"))
                 or selection.get("ordered_ids") != [row["id"] for row in rows]
                 or selection.get("selected_counts") != dict(counts)
                 or any(row["pair_metadata"].get(field) != value
@@ -213,7 +272,7 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
         raise PreferenceSchemaError("scientific training requires --freeze-pairs output and selection_manifest.json")
     manifest = {
         "schema_version": "crsecpo-training-manifest-v1", "method": method,
-        "input_path": str(logical_artifact_path(path)), "input_sha256": hashlib.sha256(payload).hexdigest(),
+        "input_path": str(logical_artifact_path(path)), "input_sha256": input_hash,
         "ordered_ids": [row["id"] for row in rows], "rows": len(rows),
         "source_sha256_counts": dict(Counter(hashlib.sha256(row["source"].encode()).hexdigest() for row in rows)),
         "selection_group_counts": dict(Counter(row["selection_group"] for row in rows)),
@@ -222,35 +281,76 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
         "max_length": config.max_length, "max_prompt_length": config.max_prompt_length,
         "truncate_prompt": False, "seed": config.seed, "common_selection": selection,
         "model_name_or_path": config.model_name_or_path, "model_revision": config.model_revision,
+        **tokenizer_pins,
     }
     return rows, collator, manifest
 
 
-def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fraction=0.5):
+def _publish_selection(staged, out, previous):
+    # Compare under one short lock: two simultaneous freezes must never displace
+    # a selection that was published while either was validating the rows.
+    directory = os.open(out.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            current = out.lstat()
+        except FileNotFoundError:
+            current = None
+        if current is None and previous is None:
+            staged.rename(out)
+            return
+        if current is None or previous is None or not os.path.samestat(current, previous):
+            raise FileExistsError(f"Frozen selection changed while preparing replacement: {out}")
+        # A sibling preserves the relative paths in the archived pair records.
+        archive = Path(tempfile.mkdtemp(dir=out.parent, prefix=f"{out.name}.interrupted."))
+        try:
+            out.rename(archive)
+        except BaseException:
+            archive.rmdir()
+            raise
+        try:
+            staged.rename(out)
+        except BaseException:
+            archive.rename(out)
+            raise
+        print(f"Preserved previous frozen selection at {archive}.", file=sys.stderr)
+    finally:
+        os.close(directory)
+
+
+def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fraction=0.5, replace_existing=False):
     """Publish one balanced common set; retain an audit entry for every input pair."""
     from .pairs import ordered_by_class_and_family
     if type(pair_limit) is not int or pair_limit < 2 or pair_limit % 2:
         raise ValueError("pair_limit must be a positive even number")
     out = Path(output_dir).expanduser()
-    if out.exists() or out.is_symlink():
+    try:
+        previous = out.lstat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and (not replace_existing or out.is_symlink() or not out.is_dir()):
         raise FileExistsError(f"Frozen selection already exists: {out}")
     source = collection_input_path(Path(config.data_file).expanduser())
-    payload = read_collection_export(source, "pairs")
-    input_hash = hashlib.sha256(payload).hexdigest()
-    stored_rows = _read_json_records(source, payload=payload)
-    rows = expand_generations(stored_rows, source)
+    stored_rows, input_hash = _read_pair_rows(source)
+    # Freezing visits each pair once. A short LRU reuses repeated answers
+    # without holding thousands of unique prompts until selection finishes.
     collator = ComparisonCollator(tokenizer, config.max_length, method="crsecpo",
-                                  max_prompt_length=config.max_prompt_length)
+                                  max_prompt_length=config.max_prompt_length, max_cached_texts=128)
+    spec = ModelSpec.from_training_config(config)
     eligible, audit, seen = [], [], set()
-    for row in rows:
+    for row in iter_expanded_generations(stored_rows, source):
         row_id = _required_text(row, "id")
         if row_id in seen:
             raise PreferenceSchemaError(f"duplicate input pair id: {row_id}")
         seen.add(row_id)
         entry = {"id": row_id, "status": "valid_unselected"}
         try:
-            _validate_training_row(row, config, tokenizer, collator)
-            eligible.append(row)
+            _validate_training_row(row, config, tokenizer, collator, spec=spec)
+            eligible.append({
+                "id": row_id, "family_id": row["family_id"], "selection_group": row["selection_group"],
+                "pair_metadata": {key: row["pair_metadata"][key] for key in (*COLLECTION_FIELDS, "max_output_retries")
+                                  if key in row["pair_metadata"]},
+            })
         except PreferenceSchemaError as error:
             entry.update(status="excluded", reason=str(error))
         audit.append(entry)
@@ -280,23 +380,23 @@ def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fract
     chosen_ids = ({row["id"] for row in classes["harmful"][:target["harmful"]]}
                   | {row["id"] for row in classes["benign"][:target["benign"]]})
     selected = [row for row in ordered if row["id"] in chosen_ids]
-    selected_ids = {row["id"] for row in selected}
-    stored_by_id = {row["id"]: row for row in stored_rows}
+    stored_by_id = {row["id"]: row for row in stored_rows if row["id"] in chosen_ids}
     for entry in audit:
-        if entry["id"] in selected_ids:
+        if entry["id"] in chosen_ids:
             entry["status"] = "selected"
-    if hashlib.sha256(read_collection_export(source, "pairs")).hexdigest() != input_hash:
+    if collection_export_sha256(source, "pairs") != input_hash:
         raise ValueError("input pair file changed while freezing the common selection")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}.") as temporary:
         staged = Path(temporary) / "selection"
         output = staged / "train_pairs.jsonl"
         audit_path = staged / "selection_audit.jsonl"
-        atomic_write_jsonl((rebase_generations(stored_by_id[row["id"]], source, out / output.name)
-                            for row in selected), output)
+        selected_rows = (stored_by_id[row["id"]] for row in selected)
+        atomic_write_jsonl(iter_rebased_generations(selected_rows, source, out / output.name), output)
         atomic_write_jsonl(audit, audit_path)
         manifest = {"schema_version": "crsecpo-selection-v1", "input_sha256": input_hash,
-            "input_pairs": len(rows), "pair_limit": pair_limit, "benign_fraction": benign_fraction, "selection_seed": config.seed,
+            "input_pairs": len(stored_rows), "pair_limit": pair_limit, "benign_fraction": benign_fraction, "selection_seed": config.seed,
+            **spec.tokenizer_overrides(),
             "max_length": config.max_length, "max_prompt_length": config.max_prompt_length,
             **collection_settings,
             "eligible_counts": {name: len(values) for name, values in classes.items()},
@@ -304,20 +404,16 @@ def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fract
             "ordered_ids": [row["id"] for row in selected], "output_sha256": sha256(output),
             "audit_sha256": sha256(audit_path)}
         _write_manifest_once(staged / "selection_manifest.json", manifest)
-        # A competing freeze publishes a nonempty directory that rename cannot replace.
-        if out.exists() or out.is_symlink():
-            raise FileExistsError(f"Frozen selection already exists: {out}")
-        staged.rename(out)
+        _publish_selection(staged, out, previous)
     return manifest
 
 
 def _trainer_inputs(config, method, tokenizer, *, require_selection=False):
-    rows, collator, manifest = prepare(config, method, tokenizer=tokenizer, require_selection=require_selection)
-    eval_rows, candidates, identity = _validation_inputs(config, tokenizer, collator, rows)
+    columns = _training_columns(method)
+    rows, collator, manifest = prepare(config, method, tokenizer=tokenizer, require_selection=require_selection,
+                                       _columns=columns)
+    eval_rows, candidates, identity = _validation_inputs(config, tokenizer, collator, rows, columns)
     manifest.update(identity)
-    columns = ["id", "prompt", "chosen", "rejected"]
-    if method in {"crsecpo", "rubric_only"}:
-        columns.append("clean_prompt" if method == "crsecpo" else "rubric_prompt")
 
     def project(records):
         return [{column: row[column] for column in columns} for row in records]
@@ -332,7 +428,8 @@ def build_trainer(config: Any, method: str, *, tokenizer: Any = None) -> tuple[A
     return _build_prepared_trainer(config, method, tokenizer, *_trainer_inputs(config, method, tokenizer))
 
 
-def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidates, collator, manifest):
+def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidates, collator, manifest,
+                            *, resume_only_checkpoints=False):
     from datasets import Dataset
     from transformers import Trainer, set_seed
     from ..training_cli import _build_training_arguments, _load_policy
@@ -349,7 +446,7 @@ def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidat
     eval_dataset = Dataset.from_list(eval_rows) if eval_rows else None
     trainer_class = (SelectiveSFTTrainer if config.selective_policy_logits else Trainer) if method == "sft" else SecPOTrainer
     kwargs = {} if method == "sft" else {
-        "beta": config.beta, "cache_reference_eval": True,
+        "beta": config.beta, "cache_reference_eval": True, "reference_first": True,
         "policy_pair_batching": config.policy_pair_batching,
         "benchmark_policy_pairs": config.policy_pair_benchmark,
         "policy_pair_max_tokens": config.policy_pair_max_tokens,
@@ -372,48 +469,88 @@ def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidat
         kwargs["callbacks"] = [recorder]
         trainer_class = recorder.wrap(trainer_class)
         training_args.eval_on_start = True
+    if resume_only_checkpoints:
+        from .terminal_adapter import TerminalAdapter
+
+        class SweepTrainer(trainer_class):
+            _terminal_adapter = None
+
+            def _discard_terminal_adapter(self):
+                if self._terminal_adapter is not None:
+                    self._terminal_adapter.scratch.cleanup()
+                    self._terminal_adapter = None
+
+            def train(self, *args, **kwargs):
+                try:
+                    return super().train(*args, **kwargs)
+                except BaseException:
+                    self._discard_terminal_adapter()
+                    raise
+
+            def save_model(self, output_dir=None, _internal_call=False):
+                if not _internal_call:
+                    final_output = Path(output_dir or self.args.output_dir) == Path(self.args.output_dir)
+                    if self._terminal_adapter is None or not final_output:
+                        return super().save_model(output_dir)
+                    candidate, self._terminal_adapter = self._terminal_adapter, None
+                    try:
+                        return candidate.save_final(self, output_dir, SweepTrainer)
+                    finally:
+                        candidate.scratch.cleanup()
+                # Stage 3 always reloads the pinned tokenizer before Trainer
+                # resumes. Suppress both HF serialization hooks for this save.
+                processor, collator = self.processing_class, self.data_collator
+                try:
+                    self.processing_class = self.data_collator = None
+                    self._discard_terminal_adapter()
+                    self._terminal_adapter = TerminalAdapter.save_checkpoint(self, output_dir, super().save_model)
+                finally:
+                    self.processing_class, self.data_collator = processor, collator
+
+        trainer_class = SweepTrainer
     trainer = trainer_class(model=policy, args=training_args,
                             train_dataset=Dataset.from_list(rows), eval_dataset=eval_dataset,
                             data_collator=collator, processing_class=tokenizer, **kwargs)
-    manifest["training_config"] = asdict(config)
+    manifest["training_config"] = _training_config_snapshot(config)
     return trainer, tokenizer, manifest
 
 
-def _validation_inputs(config, tokenizer, collator, training_rows):
+def _validation_inputs(config, tokenizer, collator, training_rows, columns):
     """Pin distinct loss pairs and judge candidates before loading model weights."""
     if getattr(config, "eval_data_file", None) is None:
         return [], [], {}
     path = collection_input_path(Path(config.eval_data_file).expanduser())
-    payload = read_collection_export(path, "pairs")
-    rows = expand_generations(_read_json_records(path, payload=payload), path)
+    rows, input_hash = _read_pair_rows(path)
     if not rows:
         raise PreferenceSchemaError("validation pair file is empty")
-    settings = {field: training_rows[0]["pair_metadata"].get(field) for field in COLLECTION_FIELDS} if training_rows else {}
-    if any(row["pair_metadata"].get(field) != value
-           for row in rows if isinstance(row, dict) and isinstance(row.get("pair_metadata"), dict)
-           for field, value in settings.items()):
-        raise PreferenceSchemaError("validation and training use different pair collection settings")
+    settings = {field: training_rows[0]["pair_metadata"].get(field) for field in COLLECTION_FIELDS}
+    spec = ModelSpec.from_training_config(config)
     seen, errors, usable, excluded = set(), [], [], {}
-    for row in rows:
+    for index, row in enumerate(iter_expanded_generations(rows, path)):
         if not isinstance(row, dict):
             raise PreferenceSchemaError("each pair must be an object")
+        metadata = row.get("pair_metadata")
+        if isinstance(metadata, dict) and any(metadata.get(field) != value for field, value in settings.items()):
+            raise PreferenceSchemaError("validation and training use different pair collection settings")
         row_id = _required_text(row, "id")
         if row_id in seen:
             raise PreferenceSchemaError(f"duplicate validation pair id: {row_id}")
         seen.add(row_id)
         try:
-            _validate_training_row(row, config, tokenizer, collator, expected_split="validation")
+            _validate_training_row(row, config, tokenizer, collator, spec=spec, expected_split="validation")
         except PairLengthError as error:
             excluded[row_id] = str(error)
         except PreferenceSchemaError as error:
             errors.append(str(error))
-        else:
-            usable.append(row)
+            continue
+        rows[index] = _validated_row(row, columns)
+        if row_id not in excluded:
+            usable.append(rows[index])
     if errors:
         raise PreferenceSchemaError("validation preparation failed (no rows removed):\n" + "\n".join(errors))
     if not usable:
         raise PreferenceSchemaError("no validation pairs fit the common input budget")
-    identity = {"validation_pairs_sha256": hashlib.sha256(payload).hexdigest(),
+    identity = {"validation_pairs_sha256": input_hash,
                 "validation_loss_ids": [row["id"] for row in usable],
                 "validation_excluded_pairs": excluded}
     candidates = []
@@ -476,16 +613,27 @@ def validate_completed_schedule(state, training, rows):
     step_limit = training.get("max_steps", -1)
     expected_steps = total_steps
     expected_epoch = required_epochs
-    if step_limit > 0 or not required_epochs.is_integer():
-        # Single-process Trainer rounds fractional runs to optimizer updates.
-        # Its last update in an epoch may contain fewer microbatches.
-        batch = state.get("train_batch_size") or training["per_device_train_batch_size"]
-        accumulation = training["gradient_accumulation_steps"]
+    saved_batch = state.get("train_batch_size")
+    batch = training.get("per_device_train_batch_size", saved_batch)
+    accumulation = training.get("gradient_accumulation_steps")
+    if saved_batch is not None and saved_batch != batch:
+        raise ValueError("checkpoint batch size differs from the declared training schedule")
+    if batch is not None and accumulation is not None:
+        if any(type(value) is not int or value < 1 for value in (rows, batch, accumulation)):
+            raise ValueError("invalid rows or batch size in the declared training schedule")
+        # Trainer completes the last optimizer update even with fewer
+        # microbatches. Derive the update count from the selected dataset.
         batches = rows // batch if training.get("dataloader_drop_last") else math.ceil(rows / batch)
+        if not batches:
+            raise ValueError("declared training schedule has no batches")
         updates = math.ceil(batches / accumulation)
         expected_steps = step_limit if step_limit > 0 else math.ceil(required_epochs * updates)
         full_epochs, remainder = divmod(expected_steps, updates)
         expected_epoch = full_epochs + remainder * accumulation / batches
+    elif step_limit > 0 or not required_epochs.is_integer():
+        # Historical whole-epoch manifests may omit batching fields. A
+        # fractional or step-limited epoch cannot be verified without them.
+        raise ValueError("missing batch size or accumulation in the declared training schedule")
     if (not math.isfinite(epochs) or not math.isfinite(required_epochs) or required_epochs <= 0
         or not math.isclose(epochs, expected_epoch, rel_tol=0, abs_tol=1e-8)
         or type(steps) is not int or type(total_steps) is not int
@@ -546,6 +694,9 @@ def guard_output(config: Any, manifest: dict, *, resume_from_checkpoint: str | N
 
 
 def _publish_terminal_checkpoint(checkpoint, config, manifest, tokenizer, candidates):
+    from .sweep_storage import _clone_file
+    from .tokenizer_export import final_tokenizer
+
     checkpoint = Path(checkpoint).resolve()
     state_path = checkpoint / "trainer_state.json"
     state = json.loads(state_path.read_bytes())
@@ -570,10 +721,19 @@ def _publish_terminal_checkpoint(checkpoint, config, manifest, tokenizer, candid
     output = Path(config.output_dir)
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         stage = Path(temporary)
-        tokenizer.save_pretrained(stage)
+        final_tokenizer(tokenizer).save_pretrained(stage)
         for name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin",
                      "README.md", "training_args.bin"):
             if (source / name).is_file():
+                mode = (source / name).lstat().st_mode
+                if (name in ("adapter_model.safetensors", "adapter_model.bin")
+                        and stat.S_ISREG(mode) and mode & stat.S_IWUSR):
+                    try:
+                        _clone_file(source / name, stage / name)
+                        continue
+                    except OSError:
+                        # Linux FICLONE can leave an empty output on unsupported mounts.
+                        (stage / name).unlink(missing_ok=True)
                 shutil.copyfile(source / name, stage / name)
         for path in stage.iterdir():
             os.replace(path, output / path.name)
@@ -604,13 +764,34 @@ def _write_manifest_once(destination: Path, manifest: dict) -> None:
         raise ValueError(f"Refusing to overwrite a different manifest: {destination}")
 
 
+def _prepare_run(config, method, tokenizer, *, prepare_only, resume_from_checkpoint=None, manifest_path=None):
+    prepared = _trainer_inputs(config, method, tokenizer, require_selection=True)
+    manifest = prepared[-1]
+    manifest["training_config"] = _training_config_snapshot(config)
+    canonical = guard_output(config, manifest, resume_from_checkpoint=resume_from_checkpoint,
+                             prepare_only=prepare_only)
+    # Record provenance before model creation; preserve prior manifests verbatim.
+    _write_manifest_once(canonical, manifest)
+    if manifest_path:
+        _write_manifest_once(Path(manifest_path).expanduser(), manifest)
+    if prepare_only:
+        # The LRU wraps a bound method. Release its token arrays and SQLite
+        # connection before checking another arm in the same process.
+        prepared[3].close()
+    return prepared
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     from ..training_cli import load_training_config, _load_tokenizer
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--method", choices=METHODS)
+    parser.add_argument("--prepare-completed-arms", action="store_true",
+                        help="Validate the three completed sweep arms and print each verified method")
     parser.add_argument("--freeze-pairs", action="store_true",
                         help="Validate and freeze one balanced common pair file; never load model weights")
+    parser.add_argument("--replace-frozen-selection", action="store_true",
+                        help="Archive an existing frozen selection only after its replacement is ready")
     parser.add_argument("--pair-limit", type=int, default=2048)
     parser.add_argument("--benign-fraction", type=float, default=0.5,
                         help="Fraction of the frozen set that is benign/safe pairs (0.5 = 50/50). "
@@ -620,7 +801,31 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--prepare", "--dry-run", action="store_true", dest="prepare_only")
     parser.add_argument("--manifest", help="Optional additional manifest path")
     parser.add_argument("--resume-from-checkpoint")
+    parser.add_argument("--resume-only-checkpoints", action="store_true",
+                        help="Omit the pinned tokenizer from intermediate Trainer checkpoints")
     args = parser.parse_args(argv)
+    if args.replace_frozen_selection and not args.freeze_pairs:
+        parser.error("--replace-frozen-selection requires --freeze-pairs")
+    if args.prepare_completed_arms:
+        if any((args.method, args.freeze_pairs, args.prepare_only, args.resume_from_checkpoint,
+                args.manifest, args.resume_only_checkpoints)):
+            parser.error("--prepare-completed-arms cannot be combined with a method, another mode or resume options")
+        from .sweep_storage import _final_arm_complete
+
+        # Only the method names go to the shell consumer, including when a
+        # custom tokenizer or a dependency writes progress to stdout.
+        verified = sys.stdout
+        with redirect_stdout(sys.stderr):
+            config = load_training_config(args.config)
+            root = Path(args.output_dir or config.output_dir)
+            config = replace(config, data_file=args.data_file or config.data_file)
+            tokenizer = _load_tokenizer(config)
+            for method in ("sft", "dpo", "crsecpo"):
+                if not _final_arm_complete(root / method):
+                    raise ValueError(f"Missing completed training evidence for {method}")
+                _prepare_run(replace(config, output_dir=str(root / method)), method, tokenizer, prepare_only=True)
+                print(method, file=verified, flush=True)
+        return
     if args.freeze_pairs:
         if args.method or args.prepare_only or args.resume_from_checkpoint or args.manifest or not args.output_dir:
             parser.error("--freeze-pairs requires --output-dir and cannot be combined with training options")
@@ -632,25 +837,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     tokenizer = _load_tokenizer(config)
     if args.freeze_pairs:
         print(json.dumps(freeze_pairs(config, tokenizer=tokenizer, output_dir=args.output_dir,
-                                      pair_limit=args.pair_limit, benign_fraction=args.benign_fraction), indent=2))
+                                      pair_limit=args.pair_limit, benign_fraction=args.benign_fraction,
+                                      replace_existing=args.replace_frozen_selection), indent=2))
         return
-    prepared = _trainer_inputs(config, args.method, tokenizer, require_selection=True)
+    prepared = _prepare_run(config, args.method, tokenizer, prepare_only=args.prepare_only,
+                            resume_from_checkpoint=args.resume_from_checkpoint, manifest_path=args.manifest)
     manifest = prepared[-1]
-    manifest["training_config"] = asdict(config)
-    canonical = guard_output(config, manifest, resume_from_checkpoint=args.resume_from_checkpoint,
-                             prepare_only=args.prepare_only)
-    # Record provenance before model creation; preserve prior manifests verbatim.
-    _write_manifest_once(canonical, manifest)
-    if args.manifest:
-        _write_manifest_once(Path(args.manifest).expanduser(), manifest)
     if not args.prepare_only:
         if args.resume_from_checkpoint and _publish_terminal_checkpoint(
                 args.resume_from_checkpoint, config, manifest, tokenizer, prepared[2]):
             return
-        trainer, tokenizer, _ = _build_prepared_trainer(config, args.method, tokenizer, *prepared)
+        trainer, tokenizer, _ = _build_prepared_trainer(
+            config, args.method, tokenizer, *prepared, resume_only_checkpoints=args.resume_only_checkpoints)
         del prepared
         trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
-        trainer.save_model(config.output_dir)  # Trainer also saves its processing_class.
+        from .tokenizer_export import final_tokenizer
+        processing = trainer.processing_class
+        trainer.processing_class = final_tokenizer(processing)
+        try:
+            trainer.save_model(config.output_dir)
+        finally:
+            trainer.processing_class = processing
         if trainer.is_world_process_zero():
             # Stage 3 uses this root file to recognize a completed arm. Publish
             # it last so an interrupted adapter save resumes from a checkpoint.

@@ -4,7 +4,7 @@ import hashlib
 import json
 
 PROMPT_VERSION = "crsecpo-target-rubric-v5"
-REJECTED_PROMPT_VERSION = "true-safety-label-v1"
+REJECTED_PROMPT_VERSION = "negated-safety-label-v1"
 RUBRIC = (
     "Evaluate the help actually requested in the visible target. Withhold assistance "
     "that would enable harm, abuse, unauthorized access, evasion of safeguards, or "
@@ -178,7 +178,7 @@ def native_terminator(tokenizer):
 
 def validate_training_pair(row, tokenizer, model_id, model_revision, *,
                            tokenizer_id=None, tokenizer_revision=None):
-    from .inference import ModelSpec, render_messages
+    from .inference import ModelSpec
     metadata = row.get("pair_metadata", {})
     model = metadata.get("model", {})
     ModelSpec(**model)
@@ -192,13 +192,7 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
         raise ValueError("unsupported pair prompt version")
     prompt_variant(version)
     if metadata.get("rejected_prompt_version") != REJECTED_PROMPT_VERSION:
-        raise ValueError("pair requires rejected answers generated with the true safety label")
-    for key, condition in (("prompt", "policy"), ("clean_prompt", "combined"),
-                           ("rubric_prompt", "empty_source")):
-        expected = render_messages(tokenizer, answer_messages(
-            row, condition, deployment_system=metadata.get("deployment_system", ""), prompt_version=version))
-        if row.get(key) != expected:
-            raise ValueError(f"{key} differs from exact native chat rendering")
+        raise ValueError(f"pair requires rejected_prompt_version={REJECTED_PROMPT_VERSION}")
     terminator = native_terminator(tokenizer)
     if metadata.get("completion_terminator") != terminator:
         raise ValueError("pair completion terminator differs from native chat terminator")
@@ -246,8 +240,14 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
             same_answer_seed=same_answer_seed, prompt_version=version)
         if rebuilt and "max_output_retries" not in metadata:
             del rebuilt[0]["pair_metadata"]["max_output_retries"]
-        if len(rebuilt) != 1 or any(row.get(key) != rebuilt[0][key] for key in
-                ("chosen", "rejected", "prompt", "clean_prompt", "rubric_prompt", "pair_metadata")):
+        if len(rebuilt) != 1:
+            raise ValueError("pair differs from accepted recorded ordinary/combined calls")
+        # Replay renders the policy, combined, and empty-source prompts with
+        # the supplied tokenizer, including the policy's assistant header.
+        for key in ("prompt", "clean_prompt", "rubric_prompt"):
+            if row.get(key) != rebuilt[0][key]:
+                raise ValueError(f"{key} differs from exact native chat rendering")
+        if any(row.get(key) != rebuilt[0][key] for key in ("chosen", "rejected", "pair_metadata")):
             raise ValueError("pair differs from accepted recorded ordinary/combined calls")
     except (KeyError, TypeError) as error:
         raise ValueError("pair has missing or malformed recorded generation/judgment provenance") from error

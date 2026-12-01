@@ -21,6 +21,9 @@ echo "== Stage 5: aggregate + decision =="
 ATTEST="${ATTEST:-}"   # set to "--independent-families-attested --grading-audit-passed" only when actually done
 UTILITY="${UTILITY:-}" # set UTILITY="--utility-scores /path/to/utility.json" when available
 
+RESULT_OPTION=
+if [[ "${CRSECPO_REFERENCE_AGGREGATE:-0}" == 1 ]]; then RESULT_OPTION=--reference-results; fi
+
 python -m secpo.crsecpo.evaluation aggregate \
   --run-dir "${BASE_EVAL_DIR:-${EVAL_DIR}/base}" \
   --run-dir "${EVAL_DIR}/sft" \
@@ -29,9 +32,9 @@ python -m secpo.crsecpo.evaluation aggregate \
   --input "${TEST_CANDIDATES}" \
   --output-dir "${AGG_DIR}" \
   --benign-control-basis benign_adversarial_control_group \
-  ${UTILITY} ${ATTEST}
+  ${RESULT_OPTION} ${UTILITY} ${ATTEST}
 
-backup_work
+if [ "${CRSECPO_BACKUP_ON_MARK:-0}" != 1 ]; then backup_work; fi
 echo "Aggregate report: ${AGG_DIR}/summary.json"
 echo
 # Print the decision right here in the cell output: the headline joint_claim, the

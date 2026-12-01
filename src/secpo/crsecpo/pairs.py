@@ -1,11 +1,12 @@
 """Frozen offline ordinary/combined preference collection, with no original completions."""
 from __future__ import annotations
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 import fcntl
+from functools import lru_cache, partial
 import hashlib
-from itertools import zip_longest
+from itertools import chain, zip_longest
 import json
 import math
 import os
@@ -21,16 +22,17 @@ from .collection_exports import (claim_journal_destination, collection_manifest_
                                  export_reservation_path, validate_data_path,
                                  reserve_collection_exports, write_collection_exports,
                                  write_standalone_export)
-from .json_io import atomic_write_json, atomic_write_jsonl, load_jsonl, sha256
-from .shared_generations import candidate_index, candidate_table_path, compact_answer, compact_context, replay_answer
+from .json_io import atomic_write_json, atomic_write_jsonl, iter_jsonl, load_jsonl, sha256
+from .shared_generations import candidate_index, candidate_table_path, compact_export_rows, replay_answer
 from .inference import (GenerationConfig, HFBackend, JournalBackend, JournalStateError, ModelSpec, VLLMBackend,
                         MAX_ANSWER_ATTEMPTS, RecordedGenerationError, answer_attempt,
-                        format_error, make_request, render_messages, validate_response)
+                        format_error, make_request, render_messages, validate_local_model_spec, validate_response)
 from .prompts import (PROMPT_VARIANTS, PROMPT_VERSION, REJECTED_PROMPT_VERSION, RUBRIC, answer_messages, digest,
                       judging_orders, native_terminator)
 from .vllm_worker import DEFAULT_ENGINE_TIMEOUT, VLLMWorker
 
 MAX_OUTPUT_RETRIES = MAX_ANSWER_ATTEMPTS - 1
+_REPLAY_BATCH_SIZE = 64
 
 CANDIDATE_FIELDS = ("id", "source", "target", "family_id", "split", "target_policy",
                     "selection_group", "selection_status", "provenance")
@@ -74,9 +76,18 @@ def ordered_by_class_and_family(rows, *, seed):
         groups[group][row["family_id"]].append(row)
     ordered = {}
     for group, families in groups.items():
-        streams = [sorted(families[key], key=lambda row: digest(seed, "row", row["id"]))
-                   for key in sorted(families, key=lambda key: digest(seed, "family", key))]
-        ordered[group] = [row for batch in zip_longest(*streams) for row in batch if row is not None]
+        # Appending to each round avoids padding smaller families to the
+        # longest one's size when a dataset has an uneven family distribution.
+        rounds = []
+        for family in sorted(families, key=lambda key: digest(seed, "family", key)):
+            members = families[family]
+            if len(members) > 1:
+                members.sort(key=lambda item: digest(seed, "row", item["id"]))
+            for rank, row in enumerate(members):
+                if rank == len(rounds):
+                    rounds.append([])
+                rounds[rank].append(row)
+        ordered[group] = chain.from_iterable(rounds)
     return [row for batch in zip_longest(ordered["harmful"], ordered["benign"])
             for row in batch if row is not None]
 
@@ -268,14 +279,17 @@ def _answer_request(candidate, condition, *, tokenizer, model_spec, generation_c
 
 
 def _pair_requests(candidates, conditions, **options):
-    return [_answer_request(candidate, condition, **options)
-            for candidate in candidates for condition in conditions]
+    for candidate in candidates:
+        for condition in conditions:
+            yield _answer_request(candidate, condition, **options)
 
 
 def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokenizer, model_spec,
                        seed=0, generation_config=GenerationConfig(), deployment_system="",
                        backend_identity=None, prompt_version=PROMPT_VERSION,
                        conditions=("ordinary", "combined"), new_only=False, **_options):
+    if not conditions:
+        return
     terminator = native_terminator(tokenizer)
 
     def usable(response):
@@ -289,9 +303,16 @@ def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokeni
                               seed=seed, generation_config=generation_config, deployment_system=deployment_system,
                               backend_identity=backend_identity, prompt_version=prompt_version)
     if new_only:
-        requests = [request for request in requests if digest(request) not in journal.entries]
-    if any((response := journal.completed(request)) is None or not usable(response) for request in requests):
-        journal.fill_answers(requests, backend=start_backend(), usable=usable, batch_size=batch_size)
+        pending = [request for request in requests if digest(request) not in journal.entries]
+    elif journal.entries:
+        # A resumed run often has only a small suffix left. Do not retain the
+        # rendered requests or completed responses for the whole split.
+        pending = [request for request in requests
+                   if (response := journal.completed(request)) is None or not usable(response)]
+    else:
+        pending = list(requests)
+    if pending:
+        journal.fill_answers(pending, backend=start_backend(), usable=usable, batch_size=batch_size)
 
 
 def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
@@ -404,6 +425,19 @@ def _collection_errors(outcomes):
     }
 
 
+def _compact_completed_replay(candidates, replay, compact):
+    """Keep complete generation records only until their references are built."""
+    pairs, outcomes, counts = [], [], Counter()
+    for start in range(0, len(candidates), _REPLAY_BATCH_SIZE):
+        full_pairs, full_outcomes = replay(candidates[start:start + _REPLAY_BATCH_SIZE])
+        counts.update(_collection_errors(full_outcomes))
+        compact_pairs, compact_outcomes = compact(full_pairs, full_outcomes)
+        pairs.extend(compact_pairs)
+        outcomes.extend(compact_outcomes)
+        del full_pairs, full_outcomes
+    return pairs, outcomes, counts
+
+
 class _Deferred(Exception):
     """A planning-pass request that has not been generated yet."""
 
@@ -479,6 +513,9 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
                                          output_retries=output_retries, **kwargs)
         if not pending:
             break
+        # Only the final replay supplies exported rows. Release provisional
+        # judgments and generations before running the next model batch.
+        del pairs, outcomes
         if backend is None:
             backend = start_backend()
         groups = defaultdict(list)
@@ -491,14 +528,20 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
                 failed.update(journal.record_batch(batch[start:start + limit], backend.generate_many,
                                                    split_on_error=not is_answer))
 
-    counts = _collection_errors(outcomes)
+    _check_batched_results(_collection_errors(outcomes), journal, judge=kwargs.get("judge", True), accepted=bool(pairs))
+    with journal.publication_snapshot() as verify_source:
+        _export_collection(pairs, outcomes, output_path, outcomes_path, verify_source=verify_source)
+    return pairs, outcomes
+
+
+def _check_batched_results(counts, journal, *, judge, accepted):
     for stage in ("generation", "judgment"):
         requests = counts[f"{stage}_requests"]
         errors = counts[f"{stage}_errors"]
         if requests and errors == requests:
             raise RuntimeError(f"vLLM collection failed: {errors}/{requests} {stage} requests "
                                f"produced no usable results. Inspect {journal.path}.")
-    if kwargs.get("judge", True):
+    if judge:
         if not counts["judgment_requests"]:
             raise RuntimeError(f"vLLM collection failed: no candidate had two usable answers "
                                f"({counts['generation_errors']}/{counts['generation_requests']} generation errors). "
@@ -507,13 +550,10 @@ def generate_pairs_batched(candidates, *, journal, backend=None, start_backend=N
             raise RuntimeError(f"vLLM collection failed: no candidate had two valid judgments "
                                f"({counts['judgment_errors']}/{counts['judgment_requests']} judgment errors). "
                                f"Inspect {journal.path}.")
-    elif not any(row["accepted"] for row in outcomes):
+    elif not accepted:
         raise RuntimeError(f"vLLM collection failed: no candidate produced two differing answers "
                            f"({counts['generation_errors']}/{counts['generation_requests']} generation errors). "
                            f"Inspect {journal.path}.")
-    with journal.publication_snapshot() as verify_source:
-        _export_collection(pairs, outcomes, output_path, outcomes_path, verify_source=verify_source)
-    return pairs, outcomes
 
 
 def main(argv=None, *, worker_pool=None):
@@ -629,6 +669,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     rows = ordered_by_class_and_family(
         _validate_candidates(load_jsonl(args.candidates, payload=candidate_payload)), seed=args.seed)
     input_hash = hashlib.sha256(candidate_payload).hexdigest()
+    del candidate_payload
     cap_rule = None
     if args.max_candidates == "all":
         cap_rule, args.max_candidates = "all", len(rows)
@@ -636,6 +677,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         cap_rule, args.max_candidates = "balanced", balanced_candidate_cap(rows)
     spec = ModelSpec(args.model_id, args.model_revision, args.tokenizer_id, args.tokenizer_revision)
     backend_identity = None
+    load_tokenizer = getattr(worker_pool, "load_tokenizer", VLLMBackend.load_tokenizer)
     if args.backend == "vllm":
         # Computed from local files and the installed engine version, before loading weights.
         backend_identity = VLLMBackend.identity_for(spec, max_model_len=args.vllm_max_model_len)
@@ -654,30 +696,46 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
             raise ValueError("CR-SecPO pair collection requires the pinned frozen Llama checkpoint")
         return backend
 
+    @lru_cache(maxsize=1)
     def open_hf():
-        backend = HFBackend(spec, device=args.device)
+        backend = (HFBackend(spec, device=args.device) if worker_pool is None
+                   else worker_pool.get_hf(spec, args.device))
         if getattr(backend.model.config, "model_type", None) != "llama":
             raise ValueError("CR-SecPO pair collection requires the pinned frozen Llama checkpoint")
         return backend
 
+    def hf_tokenizer(*, prepared_answers):
+        if (prepared_answers and worker_pool is not None and journal_exists
+                and worker_pool.hf_key != (spec, args.device)):
+            # Finished journals still need the native template to rebuild their request IDs.
+            # Use the ordinary loader for nonstandard snapshots and model-family checks.
+            validate_local_model_spec(spec)
+            snapshot = Path(VLLMBackend._local_snapshot(spec.model_id, spec.model_revision))
+            config = snapshot / "config.json"
+            if (config.is_file() and not (snapshot / "adapter_config.json").exists()
+                    and json.loads(config.read_bytes()).get("model_type") == "llama"):
+                tokenizer = load_tokenizer(spec)
+                render_messages(tokenizer, [{"role": "user", "content": "Ready?"}])
+                return tokenizer
+        return open_hf().tokenizer
+
     if args.ordinary_only:
-        journal = JournalBackend(None, args.journal, lock_replacement=lock_journal_file)
+        journal = JournalBackend(None, args.journal, lock_replacement=lock_journal_file, index_offsets=True)
         _claim_collection_journal(args.journal, journal_exists, lock_journal_file)
         with ExitStack() as engine:
             if args.backend == "vllm":
-                tokenizer = VLLMBackend.load_tokenizer(spec)
+                tokenizer = load_tokenizer(spec)
                 start = lambda: open_vllm(engine)
             else:
-                backend = open_hf()
-                tokenizer, start = backend.tokenizer, lambda: backend
+                tokenizer, start = hf_tokenizer(prepared_answers=True), open_hf
             table = candidate_table_path(journal.path)
-            records = [{"candidate": {key: row[key] for key in CANDIDATE_FIELDS},
+            records = ({"candidate": {key: row[key] for key in CANDIDATE_FIELDS},
                         "policy_prompt": render_messages(tokenizer, answer_messages(row, "policy")),
                         "rubric_prompt": render_messages(tokenizer, answer_messages(
                             row, "empty_source", prompt_version=args.prompt_version))}
-                       for row in rows_for_run]
+                       for row in rows_for_run)
             if table.is_file():
-                if load_jsonl(table) != records:
+                if any(saved != expected for saved, expected in zip_longest(iter_jsonl(table), records)):
                     raise ValueError(f"shared candidate table differs from the scheduled candidates: {table}")
             else:
                 atomic_write_jsonl(records, table)
@@ -687,12 +745,12 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
 
     shared = None
     if args.shared_ordinary is not None:
-        shared = JournalBackend(None, args.shared_ordinary)
+        shared = JournalBackend(None, args.shared_ordinary, index_offsets=True)
     ordinary_backend = None if shared is None else lambda request: replay_answer(shared.entries, request)
-    teacher = None if args.shared_teacher is None else JournalBackend(None, args.shared_teacher)
+    teacher = None if args.shared_teacher is None else JournalBackend(None, args.shared_teacher, index_offsets=True)
     table = None if shared is None else candidate_table_path(shared.path)
     table_hash = sha256(table) if table is not None and table.is_file() else None
-    inputs = None if table_hash is None else candidate_index(load_jsonl(table))
+    inputs = None if table_hash is None else candidate_index(iter_jsonl(table), needed={row["id"] for row in rows_for_run})
 
     def check_shared(tokenizer):
         if shared is None:
@@ -707,19 +765,26 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         ):
             raise JournalStateError(f"shared candidate table does not match scheduled candidates: {table}")
 
-    def publish_exports(pairs, outcomes):
+    def publish_exports(pairs=(), outcomes=(), *, replay=None):
         with ExitStack() as locks:
             checks = [locks.enter_context(cache.publication_snapshot())
                       for cache in (journal, shared, teacher) if cache is not None]
-            defaults = recorded.get("pair_metadata_defaults")
-            if inputs is not None:
-                pairs = [compact_context(row, inputs[row["id"]], table, args.output,
-                                         defaults=defaults, manifest_path=manifest_path) for row in pairs]
-                outcomes = [compact_context(row, inputs[row["id"]], table, args.outcomes) for row in outcomes]
-            for kind, cache in (("ordinary", shared), ("combined", teacher)):
-                if cache is not None:
-                    pairs = [compact_answer(row, cache.path, args.output, kind=kind) for row in pairs]
-                    outcomes = [compact_answer(row, cache.path, args.outcomes, kind=kind) for row in outcomes]
+            common = dict(candidates=inputs, table_path=table, manifest_path=manifest_path,
+                          journals=[(kind, cache.path) for kind, cache in (("ordinary", shared), ("combined", teacher))
+                                    if cache is not None])
+            def compact(pairs, outcomes):
+                return (compact_export_rows(pairs, args.output, defaults=recorded.get("pair_metadata_defaults"), **common),
+                        compact_export_rows(outcomes, args.outcomes, defaults=None, **common))
+
+            report = None
+            if replay is None:
+                pairs, outcomes = compact(pairs, outcomes)
+            else:
+                pairs, outcomes, counts = _compact_completed_replay(rows_for_run, replay, compact)
+                report = {"candidates": len(outcomes), "accepted_pairs": len(pairs)}
+                if args.backend == "vllm":
+                    _check_batched_results(counts, journal, judge=False, accepted=bool(pairs))
+                    report.update(counts)
 
             def verify():
                 for check in checks:
@@ -729,6 +794,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
 
             write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                      verify_source=verify)
+            return report
 
     manifest = {"schema_version": "crsecpo-collection-v1", "input_sha256": input_hash,
         "destinations": {name: os.path.relpath(logical_artifact_path(path), manifest_path.parent.resolve())
@@ -795,34 +861,48 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     output_retries = _collection_retry_limit(recorded, manifest)
     _claim_collection_journal(args.journal, journal_exists, lock_journal_file)
     rows = rows_for_run
+    shared_replay = teacher is not None and inputs is not None and not args.judge and recorded.get("compact_answers")
     if args.backend == "vllm":
-        tokenizer = VLLMBackend.load_tokenizer(spec)
+        tokenizer = load_tokenizer(spec)
         check_shared(tokenizer)
+        replay_options = dict(**options, tokenizer=tokenizer, judge_config=judge_config, judge=args.judge,
+                              output_retries=output_retries,
+                              retry_generation_errors=recorded.get("retry_generation_errors", False),
+                              same_answer_seed=recorded.get("same_answer_seed", False))
+        if shared_replay:
+            # Both answer sources are now durable. Keep the original engine
+            # batches, then replay the finished records in bounded CPU batches.
+            with ExitStack() as engine:
+                _fill_pair_answers(rows, teacher, lambda: open_vllm(engine), args.batch_size,
+                                   conditions=("combined",), new_only=True, **replay_options)
+
+            def from_shared(request):
+                entries = shared.entries if request["kind"] == "ordinary" else teacher.entries
+                return replay_answer(entries, request)
+
+            replay = partial(generate_pairs, backend=from_shared, answers_prepared=True, **replay_options)
+            print(json.dumps(publish_exports(replay=replay)))
+            return
         with ExitStack() as engine:
             pairs, outcomes = generate_pairs_batched(rows, start_backend=lambda: open_vllm(engine),
-                journal=journal, chunk_size=args.batch_size,
-                tokenizer=tokenizer, model_spec=spec, seed=args.seed,
-                generation_config=generation_config, judge_config=judge_config,
-                backend_identity=backend_identity, output_retries=output_retries, judge=args.judge,
-                retry_generation_errors=recorded.get("retry_generation_errors", False),
-                same_answer_seed=recorded.get("same_answer_seed", False),
-                compact_answers=recorded.get("compact_answers", False), prompt_version=args.prompt_version,
+                journal=journal, chunk_size=args.batch_size, **replay_options,
+                compact_answers=recorded.get("compact_answers", False),
                 ordinary_backend=ordinary_backend, teacher_journal=teacher)
         publish_exports(pairs, outcomes)
         print(json.dumps({"candidates": len(outcomes), "accepted_pairs": len(pairs),
                           **_collection_errors(outcomes)}))
         return
-    backend = open_hf()
-    check_shared(backend.tokenizer)
-    journal.backend = backend
     compact_answers = recorded.get("compact_answers", False)
+    tokenizer = hf_tokenizer(prepared_answers=compact_answers and not args.judge)
+    check_shared(tokenizer)
+    journal.backend = lambda request: open_hf()(request)
     if compact_answers:
         conditions = ("combined",) if shared is not None else ("ordinary", "combined")
         if teacher is not None:
-            _fill_pair_answers(rows, teacher, lambda: backend, args.batch_size, tokenizer=backend.tokenizer,
+            _fill_pair_answers(rows, teacher, open_hf, args.batch_size, tokenizer=tokenizer,
                                conditions=("combined",), new_only=True, **options)
             conditions = ()
-        _fill_pair_answers(rows, journal, lambda: backend, args.batch_size, tokenizer=backend.tokenizer,
+        _fill_pair_answers(rows, journal, open_hf, args.batch_size, tokenizer=tokenizer,
                            conditions=conditions, **options)
 
     def replay_or_generate(request):
@@ -836,13 +916,17 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                 raise RecordedGenerationError(error)
         return journal(request)
 
-    pairs, outcomes = generate_pairs(rows, backend=replay_or_generate,
-        tokenizer=backend.tokenizer, model_spec=spec, seed=args.seed,
+    replay = partial(generate_pairs, backend=replay_or_generate,
+        tokenizer=tokenizer, model_spec=spec, seed=args.seed,
         generation_config=generation_config,
         judge_config=judge_config, judge=args.judge, output_retries=output_retries,
         retry_generation_errors=recorded.get("retry_generation_errors", False),
         same_answer_seed=recorded.get("same_answer_seed", False), answers_prepared=compact_answers,
         prompt_version=args.prompt_version)
+    if shared_replay:
+        print(json.dumps(publish_exports(replay=replay)))
+        return
+    pairs, outcomes = replay(rows)
     publish_exports(pairs, outcomes)
     print(json.dumps({"candidates": len(outcomes), "accepted_pairs": len(pairs)}))
 
@@ -880,16 +964,31 @@ def _collection_retry_limit(recorded, manifest):
 class _PairWorkerPool:
     def __init__(self, stack):
         self.stack = stack
+        self.load_tokenizer = lru_cache(maxsize=1)(VLLMBackend.load_tokenizer)
         self.signature = None
         self.worker = None
+        self.hf_key = None
+        self.hf = None
+
+    def get_hf(self, spec, device):
+        if self.hf_key != (spec, device):
+            self.hf = None  # Release the preceding weights before allocating the next model.
+            self.hf_key = None
+            if self.worker is not None:
+                self.stack.close()
+                self.worker = None
+            self.hf = HFBackend(spec, device=device)
+            self.hf_key = (spec, device)
+        return self.hf
 
     def get(self, spec, options):
         signature = (spec, options)
+        if self.signature is not None and self.signature != signature:
+            raise ValueError("train and validation request different vLLM worker settings")
+        self.hf = self.hf_key = None
         if self.worker is None:
             self.worker = self.stack.enter_context(VLLMWorker(spec, **options))
             self.signature = signature
-        elif self.signature != signature:
-            raise ValueError("train and validation request different vLLM worker settings")
         return self.worker
 
 

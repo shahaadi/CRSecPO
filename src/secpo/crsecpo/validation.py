@@ -18,7 +18,8 @@ from transformers import TrainerCallback
 from .evaluation import (
     _backend_from_config, grade_deferred_validation, run_evaluation, write_validation_counts,
 )
-from .inference import GenerationConfig, HFBackend, ModelSpec, render_messages
+from .inference import (GenerationConfig, HFBackend, ModelSpec, load_pinned_tokenizer,
+                        render_messages, validate_local_model_spec)
 from .json_io import atomic_write_json
 from .prompts import RUBRIC
 
@@ -54,6 +55,67 @@ class ValidationPromptCache:
         return {key: value.clone() for key, value in tensors.items()}
 
 
+class FrozenValidationJudge(HFBackend):
+    """Run the synchronous local judge on its already-resident, adapter-free base."""
+
+    def __init__(self, policy, spec, defaults):
+        self.policy, self.model = policy, policy.get_base_model()
+        self.spec, self.defaults = spec, defaults
+        # The training tokenizer can have a different padding token or template.
+        self.tokenizer = load_pinned_tokenizer(spec)
+        render_messages(self.tokenizer, [{"role": "user", "content": "Ready?"}])
+
+    def _validate_backend_identity(self, request):
+        if request.get("backend_identity") is not None:
+            raise ValueError("frozen base backend does not accept adapter identity")
+
+    def __call__(self, request):
+        was_training = self.policy.training
+        previous_generation = self.model.generation_config
+        previous_fields = {key: getattr(self.model.config, key) for key in self.defaults.config_fields}
+        try:
+            if was_training:
+                self.policy.eval()
+            with self.policy.disable_adapter():
+                self.model.generation_config = self.defaults.generation
+                for key, value in self.defaults.config_fields.items():
+                    setattr(self.model.config, key, value)
+                return super().__call__(request)
+        finally:
+            self.model.generation_config = previous_generation
+            for key, value in previous_fields.items():
+                setattr(self.model.config, key, value)
+            if was_training:
+                self.policy.train()
+
+
+def _validation_judge(config, model, spec):
+    defaults = getattr(model, "_crsecpo_loaded_base_defaults", None)
+    if (defaults is not None and config.get("judge_model") == spec.to_dict()
+            and (defaults.model_id, defaults.revision) == (spec.model_id, spec.model_revision)
+            and not config.get("judge_adapter_path") and not config.get("judge_adapter_sha256")):
+        from ..trainer import _stateless_llama_reference
+
+        validate_local_model_spec(spec)
+        if _stateless_llama_reference(model):
+            base = model.get_base_model()
+            device = torch.device(config.get("judge_device", "cpu"))
+            if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+                device = torch.device("cuda", torch.cuda.current_device())
+            dtype = {"float32": torch.float32, "float16": torch.float16,
+                     "bfloat16": torch.bfloat16}.get(config.get("dtype"))
+            source = Path(spec.model_id)
+            pinned = (getattr(base.config, "_commit_hash", None) == spec.model_revision
+                      or source.is_dir() and source.resolve().name == spec.model_revision)
+            if (pinned and dtype is not None and device.type in {"cpu", "cuda"}
+                    and base.config._attn_implementation == defaults.attention
+                    and not any(getattr(module, "merged", False) for module in base.modules())
+                    and all(parameter.device == device and parameter.dtype == dtype
+                            for name, parameter in base.named_parameters() if "lora_" not in name)):
+                return FrozenValidationJudge(model, spec, defaults)
+    return _backend_from_config(config, judge=True)
+
+
 class ValidationBatchCapacity:
     """Grow a GPU validation batch conservatively, then stop growing on OOM."""
 
@@ -83,6 +145,22 @@ class ValidationBatchCapacity:
         self.adaptive = False
 
 
+def _release_error_frames(error):
+    """Keep the reported exception and its causes without pinning model tensors."""
+    pending = [error]
+    seen = set()
+    while pending:
+        exc = pending.pop()
+        if id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        exc.__traceback__ = None
+        pending.extend(other for other in (exc.__cause__, exc.__context__) if other is not None)
+        if isinstance(exc, BaseExceptionGroup):
+            pending.extend(exc.exceptions)
+    return error
+
+
 class ValidationPolicy(HFBackend):
     """Score the already-loaded trainable policy without loading a second model."""
 
@@ -106,7 +184,7 @@ class ValidationPolicy(HFBackend):
         digest = hashlib.sha256()
         for name, tensor in sorted(get_peft_model_state_dict(model).items()):
             digest.update(name.encode() + b"\0")
-            digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            digest.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
         self.fingerprint = {"validation_adapter_sha256": digest.hexdigest()}
         if generation_batch_size > 1:
             self.fingerprint["validation_generation_batch_size"] = generation_batch_size
@@ -143,7 +221,7 @@ class ValidationPolicy(HFBackend):
             try:
                 results[index] = self(requests[index])
             except Exception as error:
-                results[index] = error
+                results[index] = _release_error_frames(error)
 
         for index, request in enumerate(requests):
             if self._batch_verified is False or request["temperature"] != 0:
@@ -152,7 +230,7 @@ class ValidationPolicy(HFBackend):
             try:
                 encoded, width = self._prepare_request(request)
             except Exception as error:
-                results[index] = error
+                results[index] = _release_error_frames(error)
             else:
                 keys = tuple(sorted(encoded))
                 # Only pad the standard decoder-only encoding.
@@ -195,7 +273,7 @@ class ValidationPolicy(HFBackend):
                     try:
                         results[index] = self._decode_response(requests[index], length, tokens[:count], stops)
                     except Exception as error:
-                        results[index] = error
+                        results[index] = _release_error_frames(error)
                 new_size = (self.adaptive_batching and self._verify_batching and
                             len(chunk) > self._verified_size)
                 if self._batch_verified is None or (mixed and self._mixed_verified is None) or new_size:
@@ -222,13 +300,10 @@ class ValidationPolicy(HFBackend):
             del inputs
             if oom:
                 torch.cuda.empty_cache()
-                middle = len(chunk) // 2
                 self.capacity.oom(len(chunk))
-                generate_chunk(chunk[:middle], keys, seed)
-                generate_chunk(chunk[middle:], keys, seed)
-            else:
-                for index, _, _ in chunk:
-                    serial(index)
+                return len(chunk) // 2
+            for index, _, _ in chunk:
+                serial(index)
 
         for (exact_width, max_tokens, seed, keys), group in groups.items():
             if exact_width is None:
@@ -259,7 +334,14 @@ class ValidationPolicy(HFBackend):
                         width = window[offset][2]
                         while end > offset + 1 and window[end - 1][2] - width > max(32, width // 4):
                             end -= 1
-                    generate_chunk(window[offset:end], keys, seed)
+                    pending = [window[offset:end]]
+                    while pending:
+                        chunk = pending.pop()
+                        midpoint = generate_chunk(chunk, keys, seed)
+                        if midpoint:
+                            # Retry the left half first. An explicit stack lets
+                            # successful results go as soon as the caller is done.
+                            pending.extend((chunk[midpoint:], chunk[:midpoint]))
                     offset = end
         if self.adaptive_batching:
             for request, response in zip(requests, results, strict=True):
@@ -270,6 +352,34 @@ class ValidationPolicy(HFBackend):
     def _validate_backend_identity(self, request):
         if request.get("backend_identity") != self.fingerprint:
             raise ValueError("validation request does not identify the current policy")
+
+
+def _previous_validation_lengths(root, step):
+    # Most sweeps validate every update. Probe the previous step before
+    # traversing history, including after a restart or checkpoint rewind.
+    def hint_file(directory):
+        return max(directory.glob("*/length_hints.json"), default=None)
+
+    last_step = root / f"step-{step - 1:06}"
+    previous = hint_file(last_step)
+    if previous is None:
+        earlier = []
+        for directory in root.glob("step-*"):
+            number = directory.name.removeprefix("step-")
+            if directory != last_step and number.isascii() and number.isdecimal() and int(number) < step:
+                earlier.append((int(number), directory))
+        for _, directory in sorted(earlier, reverse=True):
+            previous = hint_file(directory)
+            if previous is not None:
+                break
+    if previous is not None:
+        try:
+            stored = json.loads(previous.read_bytes())
+            if isinstance(stored, dict):
+                return {key: value for key, value in stored.items() if type(value) is int and value > 0}
+        except (OSError, ValueError):
+            pass  # A scheduling hint is optional, unlike the answer journal.
+    return {}
 
 
 class ProgressRecorder(TrainerCallback):
@@ -292,11 +402,14 @@ class ProgressRecorder(TrainerCallback):
 
         class ObservedTrainer(trainer_class):
             def train(self, *args, **kwargs):
+                eval_on_start = self.args.eval_on_start
                 try:
                     result = super().train(*args, **kwargs)
                 except BaseException:
                     recorder.close(cancel=True)
                     raise
+                finally:
+                    self.args.eval_on_start = eval_on_start
                 recorder.close()
                 return result
 
@@ -310,7 +423,20 @@ class ProgressRecorder(TrainerCallback):
         return ObservedTrainer
 
     def on_train_begin(self, args, state, control, **kwargs):
-        self.recover_progress(state.global_step)
+        step = state.global_step
+        self.recover_progress(step)
+        if step > 0 and getattr(args, "eval_on_start", False):
+            saved = self.directory / "losses" / "optimizer_steps" / f"step-{step:06}.json"
+            if saved.is_file():
+                record = json.loads(saved.read_bytes())
+                loss = record.get("eval_loss")
+                if (record.get("step") == step and type(loss) in (float, int) and math.isfinite(loss)
+                        and any(row.get("step") == step and row.get("eval_loss") == loss
+                                for row in reversed(state.log_history))):
+                    # The restored checkpoint and the per-step log agree. Run
+                    # the safety callback so a missing snapshot can still heal.
+                    self.on_evaluate(args, state, control, **kwargs)
+                    args.eval_on_start = False
 
     def recover_progress(self, global_step):
         self.batch_step, self.batches = None, []
@@ -399,23 +525,11 @@ class ProgressRecorder(TrainerCallback):
         if not self.candidates or not interval or step == 0 or (step % interval and step != state.max_steps):
             return
         config = self.config.validation_judge_config
-        spec = ModelSpec(self.config.model_name_or_path, self.config.model_revision,
-                         self.config.model_name_or_path, self.config.model_revision)
+        spec = ModelSpec.from_training_config(self.config)
         if self.validation_prompt_cache is None or self.validation_prompt_cache.tokenizer is not processing_class:
             self.validation_prompt_cache = ValidationPromptCache(processing_class)
         adaptive = getattr(self.config, "validation_adaptive_batching", False)
-        previous_lengths = {}
-        if adaptive:
-            previous = sorted(path for path in self.directory.glob("validation/step-*/*/length_hints.json")
-                              if int(path.parent.parent.name.removeprefix("step-")) < step)
-            if previous:
-                try:
-                    stored = json.loads(previous[-1].read_text())
-                    if isinstance(stored, dict):
-                        previous_lengths = {key: length for key, length in stored.items()
-                                            if type(length) is int and length > 0}
-                except (OSError, ValueError):
-                    pass  # A scheduling hint is optional, unlike the answer journal.
+        previous_lengths = _previous_validation_lengths(self.directory / "validation", step) if adaptive else {}
         policy = ValidationPolicy(model, processing_class, spec,
                                   getattr(self.config, "validation_generation_batch_size", 1),
                                   prompt_cache=self.validation_prompt_cache,
@@ -434,7 +548,7 @@ class ProgressRecorder(TrainerCallback):
         try:
             with torch.random.fork_rng(devices=devices):
                 if self.judge is None:
-                    self.judge = _backend_from_config(config, judge=True)
+                    self.judge = _validation_judge(config, model, spec)
                 model.eval()
                 report = run_evaluation(
                     self.candidates, {"validation": policy}, self.judge, destination,
@@ -444,7 +558,7 @@ class ProgressRecorder(TrainerCallback):
                     batch_size=self.config.validation_judge_batch_size, validation=True,
                     generation_batch_size=len(self.candidates) if (
                         policy.length_bucketing and policy.generation_batch_size > 1) else None,
-                    defer_grading=self.async_grading,
+                    defer_grading=self.async_grading, share_validation_inputs=self.async_grading,
                 )
         finally:
             random.setstate(python_state)

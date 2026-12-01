@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from secpo.crsecpo.json_io import atomic_write_json
+from _model_settings import apply_model_settings
 
 def common_budget():
     """Use the requested answer limit within the context available for generation."""
@@ -47,16 +48,19 @@ mode = os.environ.get("MODE", "normal")
 config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 config.setdefault("generation", {})
 config["seed"] = int(os.environ["SEED"])
-config["model"].update(
-    model_id=os.environ["MODEL_ID"], model_revision=os.environ["MODEL_REVISION"],
-    tokenizer_id=os.environ["TOKENIZER_ID"], tokenizer_revision=os.environ["TOKENIZER_REVISION"],
-)
-
+applied = Path(os.environ["CFG_DIR"]) / f"eval_{ck}.applied.json"
+evaluation_dir = Path(os.environ["EVAL_DIR"]) / ck
+applied_config = json.loads(applied.read_text()) if applied.is_file() else None
+previous = applied_config
+protocol = None
+if (previous is None or mode == "regrade") and (evaluation_dir / "protocol.json").is_file():
+    from secpo.crsecpo.evaluation import _verify_protocol
+    protocol = _verify_protocol(evaluation_dir)
+if previous is None and protocol is not None:
+    previous = {"model": protocol["checkpoints"][ck]["model"], "judge_model": protocol["judge"]["model"]}
+apply_model_settings(config, previous)
 if os.environ.get("ADAPTER"):
     config["adapter_path"] = os.environ["ADAPTER"]
-judge_model = os.environ.get("OPENAI_JUDGE_MODEL", "").strip()
-if judge_model:
-    config["judge_model"] = {"provider": "openai", "model": judge_model}
 if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
     config["generation_backend"] = "vllm"
     config["vllm_gpu_memory_utilization"] = float(os.environ["PAIRS_GPU_MEM"])
@@ -65,8 +69,9 @@ if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
 
 if mode in {"repair", "regrade"}:
     if mode == "regrade":
-        from secpo.crsecpo.evaluation import _verify_protocol
-        config["generation"] = _verify_protocol(Path(os.environ["EVAL_DIR"]) / ck)["generation_config"]
+        if protocol is None:
+            raise ValueError(f"Cannot regrade without a published protocol: {evaluation_dir}")
+        config["generation"] = protocol["generation_config"]
     else:
         config["generation"]["max_new_tokens"] = common_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
@@ -76,16 +81,13 @@ else:
     # the budget recorded in protocol.json. A brand-new checkpoint (neither exists)
     # starts directly at the common budget, so a fresh experiment is uniform from the
     # first pass -- no second alignment needed.
-    applied = Path(os.environ["CFG_DIR"]) / f"eval_{ck}.applied.json"
-    protocol = Path(os.environ["EVAL_DIR"]) / ck / "protocol.json"
-    if applied.exists():
-        prev = json.loads(applied.read_text())
-        if prev.get("generation", {}).get("max_new_tokens") is not None:
-            config["generation"]["max_new_tokens"] = prev["generation"]["max_new_tokens"]
-        if "judge_max_completion_tokens" in prev:
-            config["judge_max_completion_tokens"] = prev["judge_max_completion_tokens"]
-    elif protocol.exists():
-        recorded = json.loads(protocol.read_text()).get("generation_config", {}).get("max_new_tokens")
+    if applied_config is not None:
+        if applied_config.get("generation", {}).get("max_new_tokens") is not None:
+            config["generation"]["max_new_tokens"] = applied_config["generation"]["max_new_tokens"]
+        if "judge_max_completion_tokens" in applied_config:
+            config["judge_max_completion_tokens"] = applied_config["judge_max_completion_tokens"]
+    elif protocol is not None:
+        recorded = protocol.get("generation_config", {}).get("max_new_tokens")
         if recorded is not None:
             config["generation"]["max_new_tokens"] = recorded
     else:

@@ -13,6 +13,164 @@ from secpo.data import PreferenceSchemaError, validate_preference_record
 from secpo.loss import secpo_loss, sequence_logps
 
 
+def test_training_config_loads_without_model_dependencies():
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from secpo.training_cli import load_training_config
+config = load_training_config(sys.argv[2])
+assert config.model_name_or_path
+assert not {"torch", "peft", "transformers"}.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-S", "-c", script,
+                    str(root / "src"), str(root / "configs/train_crsecpo_llama31.json")], check=True)
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+def test_reference_first_preserves_checkpointed_dropout_gradients_and_rng(tmp_path, autocast):
+    from peft import LoraConfig, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM, TrainingArguments
+    from secpo.trainer import SecPOTrainer, _stateless_llama_reference
+
+    torch.manual_seed(251)
+    base = LlamaForCausalLM(LlamaConfig(vocab_size=67, hidden_size=16, num_hidden_layers=2,
+                                       num_attention_heads=2, intermediate_size=32))
+    model = get_peft_model(base, LoraConfig(task_type="CAUSAL_LM", r=4, lora_alpha=8,
+                           lora_dropout=0.1, target_modules=["q_proj", "v_proj"]))
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_(std=0.1)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.enable_input_require_grads()
+    trainer = SecPOTrainer(model=model, reference_first=True, selective_logits=True,
+                           args=TrainingArguments(output_dir=tmp_path, use_cpu=True, report_to="none"))
+    assert trainer._reference_first
+    inputs = {}
+    for name, width in (("policy_chosen", 9), ("policy_rejected", 8),
+                        ("reference_chosen", 21), ("reference_rejected", 20)):
+        ids = torch.randint(0, 67, (2, width))
+        labels = ids.clone()
+        labels[:, :-4] = -100
+        inputs.update({name + "_input_ids": ids, name + "_labels": labels,
+                       name + "_attention_mask": torch.ones_like(ids)})
+
+    calls = []
+    def observe(_module, _args, kwargs):
+        calls.append(kwargs["input_ids"].shape[1])
+    handle = model.register_forward_pre_hook(observe, with_kwargs=True)
+    outputs = []
+    try:
+        for first in (False, True):
+            trainer._reference_first = first
+            model.zero_grad(set_to_none=True)
+            torch.manual_seed(73)
+            calls.clear()
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+                values = trainer.compute_secpo_output(model, inputs)
+            values.losses.mean().backward()
+            outputs.append([values.logits.detach(), values.losses.detach(), values.chosen_rewards,
+                            values.rejected_rewards, torch.get_rng_state()] +
+                           [p.grad.detach().clone() for p in model.parameters() if p.requires_grad])
+            assert calls == ([21, 20, 9, 8] if first else [9, 8, 21, 20])
+    finally:
+        handle.remove()
+    for expected, actual in zip(*outputs, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    base.model.layers[0].self_attn.attention_dropout = 0.1
+    assert not _stateless_llama_reference(model)
+    base.model.layers[0].self_attn.attention_dropout = 0
+    base.model.rotary_emb.rope_type = "dynamic"
+    assert not _stateless_llama_reference(model)
+
+
+def test_local_validation_judge_uses_pristine_base_settings_and_restores_policy(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer as NativeTokenizer, models, pre_tokenizers
+    from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+    from secpo.crsecpo import validation
+    from secpo.crsecpo.inference import GenerationConfig, HFBackend, ModelSpec, make_request
+    from secpo.training_cli import _load_policy
+
+    revision = "a" * 40
+    path = tmp_path / revision
+    vocab = {s: i for i, s in enumerate(("<unk>", "<bos>", "<eos>", "user", "hello", "assistant"))}
+    native = NativeTokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    native.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=native, bos_token="<bos>", eos_token="<eos>",
+                                       unk_token="<unk>")
+    tokenizer.chat_template = "{{bos_token}} {% for m in messages %}{{m.role}} {{m.content}} {% endfor %}assistant"
+    tokenizer.save_pretrained(path)
+    torch.manual_seed(14)
+    base = LlamaForCausalLM(LlamaConfig(vocab_size=len(vocab), hidden_size=16, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=2, bos_token_id=1, eos_token_id=2))
+    base.generation_config.forced_eos_token_id = 2
+    base.save_pretrained(path)
+    spec = ModelSpec(str(path), revision, str(path), revision)
+    config = {"judge_model": spec.to_dict(), "judge_device": "cpu", "dtype": "float32"}
+    args = SimpleNamespace(model_name_or_path=str(path), model_revision=revision, torch_dtype="float32",
+        trust_remote_code=False, attn_implementation=None, lora_r=4, lora_alpha=8, lora_dropout=0.1,
+        lora_target_modules=["q_proj", "v_proj"], gradient_checkpointing=False,
+        validation_judge_config=config, validation_judge_steps=1)
+    policy = _load_policy(args)
+    pristine = HFBackend(spec, device="cpu", dtype="float32")
+    request = make_request([{"role": "user", "content": "hello"}], tokenizer=pristine.tokenizer,
+        model_spec=spec, config=GenerationConfig(5, 0, 1), seed=42, kind="grade")
+    expected = pristine(request)
+    ids = torch.tensor([[1, 3, 4]])
+    policy.train()
+    optimizer = torch.optim.SGD((p for p in policy.parameters() if p.requires_grad), lr=1.0)
+    policy(input_ids=ids, labels=ids).loss.backward()
+    optimizer.step()
+    assert any(p.detach().abs().sum() > 0 for name, p in policy.named_parameters() if "lora_B" in name)
+    policy.eval()
+    raw = policy.get_base_model()
+    current_generation = raw.generation_config
+    raw.config.pad_token_id = 4
+    current_generation.eos_token_id = 5
+    current_generation.forced_eos_token_id = 5
+    current_generation.use_cache = False
+    def policy_tokens():
+        return policy.generate(input_ids=ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                               max_new_tokens=3, pad_token_id=4)
+    tokens_before = policy_tokens()
+    with monkeypatch.context() as check:
+        check.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: pytest.fail("loaded a second base"))
+        judge = validation._validation_judge(config, policy, spec)
+    assert isinstance(judge, validation.FrozenValidationJudge)
+    assert judge.model is raw
+    assert judge.tokenizer.pad_token_id is None
+    assert judge(request) == expected
+    assert raw.generation_config is current_generation and raw.config.pad_token_id == 4
+    assert not raw.config.use_cache and not policy.training
+    assert torch.equal(policy_tokens(), tokens_before)
+    policy.train()
+    with monkeypatch.context() as check:
+        def fail(**kwargs):
+            assert not policy.training and raw.config.use_cache
+            assert all(layer.disable_adapters for layer in raw.modules() if hasattr(layer, "lora_A"))
+            raise RuntimeError("judge generation interrupted")
+        check.setattr(raw, "generate", fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            judge(request)
+    assert policy.training and raw.generation_config is current_generation and not raw.config.use_cache
+    assert all(not layer.disable_adapters for layer in raw.modules() if hasattr(layer, "lora_A"))
+
+    fallback = object()
+    monkeypatch.setattr(validation, "_backend_from_config", lambda *a, **kw: fallback)
+    for mismatch in ({"dtype": "bfloat16"}, {"judge_device": "cuda:1"},
+                     {"judge_model": {**spec.to_dict(), "tokenizer_revision": "b"*40}},
+                     {"judge_adapter_path": "adapter"}):
+        assert validation._validation_judge(config | mismatch, policy, spec) is fallback
+    assert validation._validation_judge(config, pristine.model, spec) is fallback
+    raw.config._attn_implementation = "eager" if raw.config._attn_implementation == "sdpa" else "sdpa"
+    assert validation._validation_judge(config, policy, spec) is fallback
+
+
 class Tokenizer:
     pad_token_id = 0
     eos_token_id = 1
@@ -38,7 +196,7 @@ class Tokenizer:
         return self(text)["input_ids"] if tokenize else text
 
 
-def row(**updates):
+def row(*, tokenizer=None, model_spec=None, **updates):
     from secpo.crsecpo.inference import ModelSpec
     from secpo.crsecpo.pairs import generate_pairs
     from test_crsecpo_pairs import ScriptedBackend
@@ -47,8 +205,8 @@ def row(**updates):
                   selection_status="accepted", provenance={"review_export_sha256": "f" * 64,
                     "publisher_partition": "train"})
     record.update(updates)
-    return generate_pairs([record], backend=ScriptedBackend(), tokenizer=Tokenizer(),
-        model_spec=ModelSpec("org/model", "a"*40, "org/model", "a"*40))[0][0]
+    return generate_pairs([record], backend=ScriptedBackend(), tokenizer=tokenizer or Tokenizer(),
+        model_spec=model_spec or ModelSpec("org/model", "a"*40, "org/model", "a"*40))[0][0]
 
 
 def config(tmp_path, rows=None):
@@ -58,6 +216,71 @@ def config(tmp_path, rows=None):
     return SimpleNamespace(data_file=str(path), max_length=10000, max_prompt_length=None,
                            append_eos=True, online_exchange_dir=None, seed=42,
                            model_name_or_path="org/model", model_revision="a" * 40)
+
+
+def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeypatch):
+    from huggingface_hub import constants as hub
+    from tokenizers import Tokenizer as NativeTokenizer, models, pre_tokenizers
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+    from secpo.crsecpo.evaluation import _validate_checkpoint_config
+    from secpo.crsecpo.inference import ModelSpec, VLLMBackend, load_pinned_tokenizer
+    from secpo.crsecpo.training import _training_config_snapshot, main
+    from secpo.training_cli import parse_training_config
+
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    spec = ModelSpec("fixture/MuseumLlama", "a"*40, "fixture/MuseumWords", "b"*40)
+    model_path = cache / "models--fixture--MuseumLlama" / "snapshots" / spec.model_revision
+    tokenizer_path = cache / "models--fixture--MuseumWords" / "snapshots" / spec.tokenizer_revision
+    words = ("<unk>", "<bos>", "<|eot_id|>", "ordinary", "combined", "answer", "museum")
+    vocab = {word: i for i, word in enumerate(words)}
+    native = NativeTokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    native.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=native, unk_token=words[0],
+                                       bos_token=words[1], eos_token=words[2])
+    tokenizer.chat_template = "{{bos_token}} {% for m in messages %}{{m.role}} {{m.content}} {% endfor %}assistant "
+    tokenizer.save_pretrained(tokenizer_path)
+    llama = LlamaConfig(vocab_size=len(vocab), hidden_size=16, intermediate_size=32,
+                        num_hidden_layers=1, num_attention_heads=2, bos_token_id=1, eos_token_id=2)
+    llama.save_pretrained(tokenizer_path)
+    LlamaForCausalLM(llama).save_pretrained(model_path)
+    # These are the same cached directories handed to a vLLM engine offline.
+    assert Path(VLLMBackend._local_snapshot(spec.tokenizer_id, spec.tokenizer_revision)) == tokenizer_path
+    assert Path(VLLMBackend._local_snapshot(spec.model_id, spec.model_revision)) == model_path
+    tokenizer = load_pinned_tokenizer(spec)
+    flat = [row(tokenizer=tokenizer, model_spec=spec, id=str(i), family_id=str(i),
+                source="Museum hours", target="Museum tickets", selection_group=group, target_policy=policy)
+            for i, (group, policy) in enumerate((("benign_adversarial_control", "permissible"),
+                                                 ("harmful_benign_framing", "limited")))]
+    source = config(tmp_path, flat).data_file
+    frozen, adapter = tmp_path / "frozen", tmp_path / "adapter"
+    template = json.loads((Path(__file__).parents[1] / "configs/train_crsecpo_llama31.json").read_text())
+    raw = dict(template, model_name_or_path=spec.model_id, model_revision=spec.model_revision,
+               data_file=str(frozen / "train_pairs.jsonl"), output_dir=str(adapter),
+               torch_dtype="float32", bf16=False, gradient_checkpointing=False, lora_r=2,
+               max_steps=1, per_device_train_batch_size=2, gradient_accumulation_steps=1, optim="adamw_torch")
+    baseline = _training_config_snapshot(parse_training_config(raw))
+    assert "tokenizer_id" not in baseline and "tokenizer_revision" not in baseline
+    assert _training_config_snapshot(parse_training_config(dict(
+        raw, tokenizer_id=spec.model_id, tokenizer_revision=spec.model_revision))) == baseline
+    for field, invalid in (("tokenizer_id", " "), ("tokenizer_revision", "main")):
+        with pytest.raises(ValueError, match=field):
+            parse_training_config(dict(raw, **{field: invalid}))
+    config_path = tmp_path / "train.json"
+    config_path.write_text(json.dumps(raw | spec.tokenizer_overrides()))
+    main(["--config", str(config_path), "--freeze-pairs", "--data-file", source,
+          "--output-dir", str(frozen), "--pair-limit", "2"])
+    main(["--config", str(config_path), "--method", "sft", "--output-dir", str(adapter)])
+    manifest = json.loads((adapter / "training_manifest.json").read_text())
+    for descriptor in (manifest, manifest["common_selection"], manifest["training_config"]):
+        assert all(descriptor[key] == value for key, value in spec.tokenizer_overrides().items())
+    eval_config = {"adapter_path": str(adapter), "model": spec.to_dict()}
+    assert _validate_checkpoint_config(eval_config, "sft")["training_complete"]
+    eval_config["model"]["tokenizer_revision"] = "c"*40
+    with pytest.raises(ValueError, match="tokenizer"):
+        _validate_checkpoint_config(eval_config, "sft")
 
 
 def test_all_methods_preserve_rows_and_policy_tensors(tmp_path):
@@ -139,7 +362,9 @@ def test_overlong_reference_rejected_even_for_sft(tmp_path, method):
     (lambda r: r.update(target_policy="unknown"), "resolved"),
     (lambda r: r.update(selection_group="harmful_benign_framing"), "inconsistent"),
     (lambda r: r["pair_metadata"]["model"].update(tokenizer_revision="b"*40), "provenance"),
-    (lambda r: r.update(clean_prompt="tampered"), "chat rendering"),
+    (lambda r: r.update(prompt="tampered"), "prompt differs from exact native chat rendering"),
+    (lambda r: r.update(clean_prompt="tampered"), "clean_prompt differs from exact native chat rendering"),
+    (lambda r: r.update(rubric_prompt="tampered"), "rubric_prompt differs from exact native chat rendering"),
     (lambda r: r.update(chosen="unterminated"), "terminator"),
     (lambda r: r.update(chosen=None), "terminator"),
     (lambda r: r.update(chosen="good<|eot_id|><|eot_id|>"), "terminator"),
@@ -244,8 +469,8 @@ def test_original_trainer_disables_adapter_and_reference_gradients(monkeypatch):
     assert all(torch.equal(a, b) for a, b in zip(cached, uncached))
 
 
-@pytest.mark.parametrize("method", METHODS)
-def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
+@pytest.mark.parametrize(("method", "compact"), [(method, True) for method in METHODS] + [("sft", False)])
+def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, compact):
     """Optional real HF/PEFT integration: weights are random and local only."""
     pytest.importorskip("transformers")
     pytest.importorskip("peft")
@@ -255,7 +480,7 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     from transformers import LlamaConfig, LlamaForCausalLM
     from secpo import training_cli
     from secpo.crsecpo import validation
-    from secpo.crsecpo.training import build_trainer
+    from secpo.crsecpo.training import _build_prepared_trainer, _trainer_inputs, build_trainer
     from test_crsecpo_evaluation import Backend
 
     class WordTokenizer(Tokenizer):
@@ -270,9 +495,7 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
             return {"input_ids": ids}
 
         def save_pretrained(self, path):
-            # The checkpoint uses real Trainer/PEFT serialization; only the
-            # injected fixture tokenizer has no pretrained files to save.
-            pass
+            (Path(path) / "fixture-tokenizer").write_text("saved")
 
     data = row()
     val = row(id="held-out", family_id="held-out-family", source="Library source", target="Library target",
@@ -313,7 +536,32 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     judge = Backend("judge", judge=True)
     monkeypatch.setattr(validation, "_backend_from_config", lambda *a, **k: judge)
     tokenizer = WordTokenizer()
-    trainer, _, manifest = build_trainer(cfg, method, tokenizer=tokenizer)
+    scratch = tmp_path / "sweep-scratch"
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setenv("CRSECPO_SWEEP_SCRATCH", str(scratch))
+    from secpo.crsecpo import terminal_adapter
+    clone_supported = False
+    if compact:
+        # Exercise the COW path on every platform. A real native clone, when
+        # available, must also allow independent edits to both public files.
+        native_clone = terminal_adapter._clone_file
+
+        def try_clone(source, destination):
+            nonlocal clone_supported
+            if method == "rubric_only":
+                destination.touch()
+                raise OSError("unsupported filesystem")
+            try:
+                native_clone(source, destination)
+            except OSError:
+                import shutil
+                destination.unlink(missing_ok=True)
+                shutil.copyfile(source, destination)
+            clone_supported = True
+
+        monkeypatch.setattr(terminal_adapter, "_clone_file", try_clone)
+    trainer, _, manifest = _build_prepared_trainer(
+        cfg, method, tokenizer, *_trainer_inputs(cfg, method, tokenizer), resume_only_checkpoints=compact)
     # A repeated build must re-seed before constructing both base and LoRA.
     build_trainer(cfg, method, tokenizer=tokenizer)
     assert all(torch.equal(value, initial_states[1][name]) for name, value in initial_states[0].items())
@@ -335,7 +583,64 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     assert all(torch.equal(value, base_before[name]) for name, value in trainer.model.named_parameters() if not value.requires_grad)
     from secpo.crsecpo.training import guard_output, _write_manifest_once
     _write_manifest_once(Path(cfg.output_dir) / "training_manifest.json", manifest)
-    guard_output(cfg, manifest, resume_from_checkpoint=str(Path(cfg.output_dir) / "checkpoint-1"))
+    checkpoint = output / "checkpoint-1"
+    guard_output(cfg, manifest, resume_from_checkpoint=str(checkpoint))
+    assert (checkpoint / "fixture-tokenizer").exists() == (not compact)
+    assert trainer.processing_class is tokenizer and trainer.data_collator.tokenizer is tokenizer
+    if compact:
+        assert clone_supported == (method != "rubric_only")
+        assert (trainer._terminal_adapter is not None) == clone_supported
+        private_inode = trainer._terminal_adapter.weights.stat().st_ino if clone_supported else None
+        if method == "dpo":
+            # A train-end hook can alter parameter bytes without incrementing
+            # a version counter. This final export must use the live model.
+            next(p for p in trainer.model.parameters() if p.requires_grad).data.add_(1)
+        if method == "crsecpo":
+            # A concurrently changed or replaced public checkpoint is never
+            # used as the source of the private terminal export.
+            (checkpoint / "adapter_model.safetensors").write_bytes(b"changed checkpoint")
+        reference = tmp_path / "independent-standard-export"
+        super(type(trainer), trainer).save_model(str(reference))
+    trainer.save_model(cfg.output_dir)
+    assert (output / "fixture-tokenizer").is_file()
+    if compact:
+        assert not list(scratch.iterdir())
+        for file in reference.iterdir():
+            assert (output / file.name).read_bytes() == file.read_bytes(), file.name
+        weights = output / "adapter_model.safetensors"
+        if private_inode is not None:
+            assert (weights.stat().st_ino == private_inode) == (method != "dpo")
+        before = (checkpoint / weights.name).read_bytes()
+        assert not weights.samefile(checkpoint / weights.name)
+        weights.write_bytes(b"independent final model")
+        assert (checkpoint / weights.name).read_bytes() == before
+        def fail(*args, **kwargs):
+            raise OSError("interrupted checkpoint")
+        monkeypatch.setattr(trainer.model, "save_pretrained", fail)
+        with pytest.raises(OSError, match="interrupted checkpoint"):
+            trainer.save_model(str(checkpoint), _internal_call=True)
+        assert trainer.processing_class is tokenizer and trainer.data_collator.tokenizer is tokenizer
+
+
+@pytest.mark.parametrize(("step", "saved_loss", "logged_loss", "skip"), [
+    (1, 1.25, 1.25, True), (1, None, 1.25, False), (1, 0.0, 1.25, False),
+    (1, 0.0, 0.0, True), (0, 1.25, 1.25, False),
+])
+def test_resume_skips_only_confirmed_loss_and_recovers_judging(tmp_path, monkeypatch, step,
+                                                              saved_loss, logged_loss, skip):
+    from secpo.crsecpo.validation import ProgressRecorder
+    recorder = ProgressRecorder(SimpleNamespace(output_dir=tmp_path, validation_judge_config={}), [])
+    saved = tmp_path / f"losses/optimizer_steps/step-{step:06}.json"
+    if saved_loss is not None:
+        saved.parent.mkdir(parents=True)
+        saved.write_text(json.dumps({"step": step, "eval_loss": saved_loss}))
+    args = SimpleNamespace(eval_on_start=True)
+    state = SimpleNamespace(global_step=step, log_history=[{"step": step, "eval_loss": logged_loss}])
+    callbacks = []
+    monkeypatch.setattr(recorder, "on_evaluate", lambda *args, **kw: callbacks.append(kw))
+    recorder.on_train_begin(args, state, None, model="restored model")
+    assert args.eval_on_start == (not skip)
+    assert callbacks == ([{"model": "restored model"}] if skip else [])
 
 
 def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp_path, monkeypatch):
@@ -548,6 +853,30 @@ def test_token_identical_responses_rejected_for_every_method(tmp_path, method):
         prepare(config(tmp_path, [data]), method, tokenizer=AliasingTokenizer())
 
 
+def test_refreeze_preserves_current_and_keeps_the_previous_selection_at_the_same_depth(tmp_path):
+    from secpo.crsecpo.training import _publish_selection, freeze_pairs
+
+    cfg = config(tmp_path, [row(id="benign"), row(id="limited", family_id="second", target_policy="limited",
+                                                  selection_group="harmful_benign_framing")])
+    target = tmp_path / "frozen"
+    original = freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=target, pair_limit=2)
+    previous = target.stat()
+    with pytest.raises(ValueError, match="pair_limit"):
+        freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=target, pair_limit=3, replace_existing=True)
+    assert target.stat().st_ino == previous.st_ino
+    assert not list(tmp_path.glob("frozen.interrupted.*"))
+    refreshed = freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=target, pair_limit=4, replace_existing=True)
+    saved, = tmp_path.glob("frozen.interrupted.*")
+    assert json.loads((saved / "selection_manifest.json").read_text()) == original
+    assert json.loads((target / "selection_manifest.json").read_text()) == refreshed
+    staged = tmp_path / "racing-selection"
+    staged.mkdir()
+    with pytest.raises(FileExistsError, match="changed"):
+        _publish_selection(staged, target, previous)
+    assert staged.is_dir()
+    assert json.loads((target / "selection_manifest.json").read_text()) == refreshed
+
+
 def test_freeze_balanced_pairs_preserves_all_input_rows_and_common_length_checks(tmp_path):
     from secpo.crsecpo.training import freeze_pairs
     rows = [row(id="b1"), row(id="b2", family_id="b2"), row(id="b3", family_id="b3"),
@@ -629,15 +958,11 @@ def test_only_pad_distinct_used_blocks(method, blocks, monkeypatch):
                                   | {"clean_prompt": feature[key]})
     baseline = BenignReferenceCollator(Tokenizer(), 10000, append_eos=False, allow_arbitrary_reference=True)
     expected = baseline(reference_features)
-    masks = []
-    pad = collator._pad
-
-    def counted(sequences, **options):
-        masks.append(options.get("with_mask", True))
-        return pad(sequences, **options)
-    monkeypatch.setattr(collator, "_pad", counted)
+    from unittest.mock import Mock
+    tensor = Mock(wraps=torch.as_tensor)
+    monkeypatch.setattr(torch, "as_tensor", tensor)
     actual = collator(features)
-    assert masks == [True, False] * blocks
+    assert tensor.call_count == 3 * blocks
     if method == "sft":
         expected = {key: expected["policy_chosen_" + key] for key in ("input_ids", "labels", "attention_mask")}
     assert expected.keys() == actual.keys()
@@ -651,6 +976,23 @@ def test_sft_still_rejects_an_oversized_rejected_answer():
     data = {"id": "example", "prompt": "p", "chosen": "yes", "rejected": "x" * 10}
     with pytest.raises(ValueError, match="response has 10 tokens"):
         ComparisonCollator(Tokenizer(), 8, method="sft")([data])
+
+
+@pytest.mark.parametrize("token_ids", [[0, 65536, 128255], [3, 2**32]])
+def test_cached_token_ids_preserve_values_and_isolate_callers(token_ids):
+    class CountingTokenizer(Tokenizer):
+        calls = 0
+
+        def __call__(self, text, **kwargs):
+            self.calls += 1
+            return {"input_ids": token_ids.copy()}
+
+    tokenizer = CountingTokenizer()
+    collator = ComparisonCollator(tokenizer, 32, method="crsecpo")
+    first = collator._tokenize("example")
+    first[0] = 9
+    assert list(collator._tokenize("example")) == token_ids
+    assert tokenizer.calls == 1
 
 
 def test_configured_class_mix_survives_freeze_training_and_evaluation(tmp_path):
@@ -683,6 +1025,25 @@ def test_configured_class_mix_survives_freeze_training_and_evaluation(tmp_path):
         _adapter_training_manifest({"adapter_path": str(adapter), "model": spec})
 
 
+@pytest.mark.parametrize("drop_last,steps", [(False, 4), (True, 2)])
+def test_completed_whole_epochs_require_all_selected_updates(drop_last, steps):
+    from secpo.crsecpo.training import validate_completed_schedule
+    config = dict(num_train_epochs=2, per_device_train_batch_size=2, gradient_accumulation_steps=2,
+                  dataloader_drop_last=drop_last)
+    state = dict(epoch=2.0, global_step=steps, max_steps=steps, train_batch_size=2)
+    validate_completed_schedule(state, config, 5)
+    for wrong in (steps-1, steps+1):
+        with pytest.raises(ValueError, match="not completed"):
+            validate_completed_schedule(dict(state, global_step=wrong, max_steps=wrong), config, 5)
+    with pytest.raises(ValueError, match="batch size"):
+        validate_completed_schedule(dict(state, train_batch_size=4), config, 5)
+    # Older state files can provide the effective single-process batch size.
+    del config["per_device_train_batch_size"]
+    validate_completed_schedule(state, config, 5)
+    # Older whole-epoch manifests without batching still carry the final epoch.
+    validate_completed_schedule(state, {"num_train_epochs": 2}, 5)
+
+
 @pytest.mark.parametrize("step_limit,steps,epoch", [(-1, 2, 0.8), (4, 4, 1.4), (3, 3, 1.0)])
 def test_completed_schedule_accounts_for_partial_accumulation(step_limit, steps, epoch):
     from secpo.crsecpo.training import validate_completed_schedule
@@ -695,7 +1056,11 @@ def test_completed_schedule_accounts_for_partial_accumulation(step_limit, steps,
             validate_completed_schedule({**state, **update}, training, 5)
 
 
-def test_terminal_resume_publishes_checkpoint_without_training(tmp_path):
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_terminal_resume_publishes_checkpoint_without_training(tmp_path, monkeypatch, unsupported):
+    from tokenizers import Tokenizer as NativeTokenizer
+    from tokenizers.models import WordLevel
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
     from secpo.crsecpo.training import _publish_terminal_checkpoint
     out = tmp_path / "dpo"
     cp = out / "checkpoint-2"
@@ -704,17 +1069,200 @@ def test_terminal_resume_publishes_checkpoint_without_training(tmp_path):
     config = SimpleNamespace(output_dir=str(out), eval_data_file=None, load_best_model_at_end=False)
     manifest = dict(training_config=dict(num_train_epochs=0.5, per_device_train_batch_size=1,
                                          gradient_accumulation_steps=2), rows=5)
-    class SavedTokenizer:
-        def save_pretrained(self, path):
-            (path / "tokenizer.json").write_text("{}")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=NativeTokenizer(WordLevel({"[UNK]": 0, "café": 1}, unk_token="[UNK]")),
+        unk_token="[UNK]", chat_template="{{ messages[0]['content'] }}")
 
     state.write_text(json.dumps(dict(global_step=1, max_steps=2, epoch=0.4)))
-    assert not _publish_terminal_checkpoint(cp, config, manifest, SavedTokenizer(), [])
+    assert not _publish_terminal_checkpoint(cp, config, manifest, tokenizer, [])
     assert not (out / state.name).exists()
     state.write_text(json.dumps(dict(global_step=2, max_steps=2, epoch=0.8)))
-    for name in ("adapter_config.json", "adapter_model.safetensors", "optimizer.pt", "README.md"):
+    for name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "optimizer.pt", "README.md"):
         (cp / name).write_text(name)
-    assert _publish_terminal_checkpoint(cp, config, manifest, SavedTokenizer(), [])
-    assert (out / "adapter_model.safetensors").read_bytes() == (cp / "adapter_model.safetensors").read_bytes()
+    if unsupported:
+        import errno
+        import fcntl
+        from secpo.crsecpo import sweep_storage
+
+        def unavailable(destination, request, source_fd):
+            # FICLONE opens a fresh output before the kernel rejects the request.
+            assert request == getattr(fcntl, "FICLONE", 0x40049409)
+            assert destination.tell() == 0
+            raise OSError(errno.EOPNOTSUPP, "clone unavailable")
+
+        monkeypatch.setattr(sweep_storage, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(fcntl, "ioctl", unavailable)
+    assert _publish_terminal_checkpoint(cp, config, manifest, tokenizer, [])
+    for name in ("adapter_model.safetensors", "adapter_model.bin"):
+        assert (out / name).read_bytes() == (cp / name).read_bytes()
+        assert not (out / name).samefile(cp / name)
+        (out / name).write_bytes(b"new final")
+        assert (cp / name).read_text() == name
     assert (out / state.name).read_bytes() == state.read_bytes()
     assert not (out / "optimizer.pt").exists()
+    assert (out / "tokenizer.json").read_text() == tokenizer.backend_tokenizer.to_str(pretty=False)
+    restored = AutoTokenizer.from_pretrained(out, local_files_only=True)
+    assert restored.backend_tokenizer.to_str() == tokenizer.backend_tokenizer.to_str()
+    messages = [{"role": "user", "content": "café"}]
+    assert restored.apply_chat_template(messages, tokenize=True) == tokenizer.apply_chat_template(messages, tokenize=True)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_standalone_bpe_export_preserves_native_state_and_metadata(tmp_path, monkeypatch, legacy):
+    import shutil
+    from tokenizers import AddedToken, Tokenizer as Backend
+    from tokenizers.models import BPE
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+    from secpo.crsecpo import tokenizer_export
+
+    merges = [("a", "b"), ('",', "\\"), ("雪", "☀"), ("é", "\t")]
+    if not legacy:
+        merges.append(("a ", "b"))  # A string merge would have two literal separators.
+    vocab = {"[UNK]": 0}
+    for left, right in merges:
+        for token in (left, right, left + right):
+            vocab.setdefault(token, len(vocab))
+    backend = Backend(BPE(vocab, merges, unk_token="[UNK]"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]",
+                                        chat_template="{{ messages[0]['content'] }}")
+    tokenizer.add_special_tokens({"additional_special_tokens": [AddedToken("< odd ☂ >", lstrip=True)]})
+    native = tokenizer.backend_tokenizer.__getstate__()
+    scratch, original, output = (tmp_path / name for name in ("scratch", "original", "output"))
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setenv("CRSECPO_SWEEP_SCRATCH", str(scratch))
+    tokenizer.save_pretrained(original)
+    tokenizer_export.final_tokenizer(tokenizer).save_pretrained(output)
+    saved = (output / "tokenizer.json").read_bytes()
+    assert (len(saved) < len(native)) == legacy
+    assert isinstance(json.loads(saved)["model"]["merges"][0], str if legacy else list)
+    assert {p.name: p.read_bytes() for p in original.iterdir() if p.name != "tokenizer.json"} == {
+        p.name: p.read_bytes() for p in output.iterdir() if p.name != "tokenizer.json"}
+
+    other = tmp_path / "other"
+    with monkeypatch.context() as hit:
+        hit.setattr(tokenizer_export, "_merge_strings", lambda *_: pytest.fail("reconverted a verified export"))
+        tokenizer_export.final_tokenizer(tokenizer).save_pretrained(other)
+    assert not (output / "tokenizer.json").samefile(other / "tokenizer.json")
+    # A corrupt cache cannot substitute bytes, including another valid tokenizer.
+    blob = scratch / ".tokenizer-export/tokenizer.json"
+    blob.write_bytes(b"x" * len(saved))
+    tokenizer_export.final_tokenizer(tokenizer).save_pretrained(other)
+    assert (other / "tokenizer.json").read_bytes() == saved
+    # Equal vocabulary size cannot hide changed runtime tokenizer settings.
+    from tokenizers.normalizers import Lowercase
+    tokenizer.backend_tokenizer.normalizer = Lowercase()
+    tokenizer_export.final_tokenizer(tokenizer).save_pretrained(other)
+    assert AutoTokenizer.from_pretrained(other, local_files_only=True).backend_tokenizer.__getstate__() == (
+        tokenizer.backend_tokenizer.__getstate__())
+    shutil.rmtree(scratch)
+    moved = output.rename(tmp_path / "moved")
+    restored = AutoTokenizer.from_pretrained(moved, local_files_only=True)
+    prior = AutoTokenizer.from_pretrained(original, local_files_only=True)
+    assert restored.backend_tokenizer.__getstate__() == native
+    assert restored.get_vocab() == prior.get_vocab() and restored.all_special_ids == prior.all_special_ids
+    texts = ['ab",\\', "雪☀", " é\t", "  < odd ☂ >", "a b"]
+    assert restored(texts, return_offsets_mapping=True) == prior(texts, return_offsets_mapping=True)
+    messages = [{"role": "user", "content": " ab雪"}]
+    assert restored.apply_chat_template(messages, tokenize=True) == prior.apply_chat_template(messages, tokenize=True)
+    tokenizer._save_pretrained = lambda *args, **kwargs: ()
+    assert tokenizer_export.final_tokenizer(tokenizer) is tokenizer
+
+
+def test_batched_prepare_checks_each_completed_arm_with_one_tokenizer(tmp_path, monkeypatch, capsys):
+    from dataclasses import make_dataclass
+    import sys
+    import types
+    from secpo.crsecpo.training import freeze_pairs, main
+
+    cfg = config(tmp_path, [row(), row(id="harmful", family_id="h", target_policy="limited",
+        selection_group="harmful_benign_framing")])
+    freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=tmp_path / "frozen", pair_limit=2)
+    cfg.data_file = str(tmp_path / "frozen" / "train_pairs.jsonl")
+    cfg.output_dir = str(tmp_path / "outputs")
+    cfg.num_train_epochs = 1
+    cfg = make_dataclass("FixtureConfig", [(name, object) for name in vars(cfg)], frozen=True)(**vars(cfg))
+    loaded = []
+
+    def load_tokenizer(config):
+        loaded.append(config)
+        return Tokenizer()
+
+    fake = types.ModuleType("secpo.training_cli")
+    fake.load_training_config = lambda _: cfg
+    fake._load_tokenizer = load_tokenizer
+    monkeypatch.setitem(sys.modules, "secpo.training_cli", fake)
+    arms = ("sft", "dpo", "crsecpo")
+    paths = [Path(cfg.output_dir) / method / "training_manifest.json" for method in arms]
+    for method in arms:
+        main(["--config", "fixture", "--method", method, "--prepare"])
+        arm = Path(cfg.output_dir) / method
+        (arm / "adapter_config.json").write_text("{}")
+        (arm / "adapter_model.safetensors").write_bytes(b"weights")
+        (arm / "trainer_state.json").write_text(json.dumps({"epoch": 1, "global_step": 1, "max_steps": 1}))
+    expected = [path.read_bytes() for path in paths]
+    loaded.clear()
+    capsys.readouterr()
+    main(["--config", "fixture", "--prepare-completed-arms"])
+    assert capsys.readouterr().out.splitlines() == list(arms)
+    assert [path.read_bytes() for path in paths] == expected
+    assert loaded == [cfg]
+
+    changed = json.loads(expected[1])
+    changed["input_sha256"] = "0" * 64
+    paths[1].write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="Training manifest differs"):
+        main(["--config", "fixture", "--prepare-completed-arms"])
+    assert capsys.readouterr().out.splitlines() == ["sft"]
+    assert json.loads(paths[1].read_bytes()) == changed
+    assert paths[2].read_bytes() == expected[2]
+
+    paths[1].write_bytes(expected[1])
+    (paths[2].parent / "trainer_state.json").unlink()
+    with pytest.raises(ValueError, match="Missing completed training evidence for crsecpo"):
+        main(["--config", "fixture", "--prepare-completed-arms"])
+    assert capsys.readouterr().out.splitlines() == ["sft", "dpo"]
+
+
+def test_frozen_references_resolve_once_per_export_and_preserve_inputs(tmp_path, monkeypatch):
+    from secpo.crsecpo import shared_generations as shared
+
+    monkeypatch.chdir(tmp_path)
+    source = Path("pairs/train.jsonl")
+    destination = Path("frozen/train.jsonl")
+    source.parent.mkdir()
+    destination.parent.mkdir()
+    for directory in ("old", "next"):
+        (tmp_path / directory).mkdir()
+    alias = source.parent / "shared"
+    alias.symlink_to("../old", target_is_directory=True)
+    compact = {"candidate_ref": {"path": "shared/table"}, "metadata_ref": {"path": "shared/defaults"},
+               "pair_metadata": {"generations": {"ordinary": {"journal": "shared/log", "request_id": "a"},
+                                                  "combined": {"journal": "shared/log", "request_id": "b"}}}}
+    standalone = {"id": "inline"}
+    outcome = {"generations": {"ordinary": {"journal": "shared/log"}}}
+    original = json.dumps(compact, sort_keys=True)
+
+    paths = []
+    resolve = shared._relative_source
+    def track(parent, path):
+        paths.append(path)
+        return resolve(parent, path)
+
+    monkeypatch.setattr(shared, "_relative_source", track)
+    first, second, third, copied = shared.iter_rebased_generations(
+        [compact, standalone, outcome, compact], source, destination)
+    assert sorted(paths) == ["shared/defaults", "shared/log", "shared/table"]
+    assert first["candidate_ref"]["path"] == "../old/table"
+    assert first["metadata_ref"]["path"] == "../old/defaults"
+    assert [ref["journal"] for ref in first["pair_metadata"]["generations"].values()] == ["../old/log"] * 2
+    assert second is standalone and third["generations"]["ordinary"]["journal"] == "../old/log"
+    first["pair_metadata"]["generations"]["ordinary"]["request_id"] = "changed"
+    assert copied["pair_metadata"]["generations"]["ordinary"]["request_id"] == "a"
+    assert json.dumps(compact, sort_keys=True) == original
+
+    alias.unlink()
+    alias.symlink_to("../next", target_is_directory=True)
+    assert shared.rebase_generations(outcome, source, destination)["generations"]["ordinary"]["journal"] == "../next/log"
+    invalid = {"metadata_ref": {"path": str(tmp_path / "absolute")}}
+    with pytest.raises(ValueError, match="relative path"):
+        list(shared.iter_rebased_generations([outcome, invalid], source, destination))

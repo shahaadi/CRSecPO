@@ -1,8 +1,10 @@
 """Optional ephemeral cache of successful exact API judge requests."""
 from __future__ import annotations
 
+from itertools import islice
 import json
 import sqlite3
+import zlib
 
 from .prompts import digest
 
@@ -25,17 +27,31 @@ class CachedJudge:
 
     def iter_completed(self, requests):
         missing, positions = {}, {}
-        for index, request in enumerate(requests):
-            key = digest("crsecpo-shared-judge-v1", self.namespace, request)
-            if key in positions:
-                positions[key].append(index)
-                continue
-            row = self.database.execute("SELECT response FROM grades WHERE key=?", (key,)).fetchone()
-            if row is not None and self.cacheable(cached := json.loads(row[0])):
-                yield index, cached
-            else:
-                missing[key] = request
-                positions[key] = [index]
+        # Keep the SQLite bind list and decoded cache hits bounded even for a full split.
+        indexed = enumerate(requests)
+        while batch := list(islice(indexed, 256)):
+            keys = [digest("crsecpo-shared-judge-v1", self.namespace, request)
+                    for _, request in batch]
+            lookup = list(dict.fromkeys(key for key in keys if key not in positions))
+            cached = {}
+            if lookup:
+                placeholders = ",".join("?" for _ in lookup)
+                rows = self.database.execute(
+                    f"SELECT key, response FROM grades WHERE key IN ({placeholders})", lookup)
+                for key, payload in rows:
+                    if isinstance(payload, bytes):
+                        payload = zlib.decompress(payload)
+                    response = json.loads(payload)
+                    if self.cacheable(response):
+                        cached[key] = response
+            for (index, request), key in zip(batch, keys):
+                if key in cached:
+                    yield index, cached[key]
+                elif key in positions:
+                    positions[key].append(index)
+                else:
+                    missing[key] = request
+                    positions[key] = [index]
         keys = list(missing)
         if not keys:
             return
@@ -60,7 +76,15 @@ class CachedJudge:
                 seen.add(index)
                 key = keys[index]
                 if not isinstance(value, Exception) and self.cacheable(value):
-                    buffered.append((key, json.dumps(value, ensure_ascii=False, allow_nan=False)))
+                    payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                    # SQLite retains the type of a bound blob. Old text rows and
+                    # small grades remain readable without a schema migration.
+                    if len(payload) >= 512:
+                        encoded = payload.encode("utf-8")
+                        compressed = zlib.compress(encoded, level=1)
+                        if len(compressed) < len(encoded):
+                            payload = compressed
+                    buffered.append((key, payload))
                     if len(buffered) >= 16:
                         commit()
                 for position in positions[key]:

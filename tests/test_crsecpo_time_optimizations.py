@@ -9,7 +9,28 @@ from secpo.crsecpo.training import ComparisonCollator
 from test_crsecpo_training import row
 
 
+def test_validation_fingerprint_matches_serialized_adapter_bytes(monkeypatch):
+    import hashlib
+    from secpo.crsecpo import validation
+
+    tensors = {
+        "transposed": torch.arange(15, dtype=torch.bfloat16).reshape(3, 5).T,
+        "float": torch.tensor([-0.0, 1.5], dtype=torch.float32),
+        "empty": torch.empty(0, 2),
+    }
+    expected = hashlib.sha256()
+    for name, tensor in sorted(tensors.items()):
+        expected.update(name.encode() + b"\0")
+        expected.update(tensor.contiguous().view(torch.uint8).numpy().tobytes())
+    monkeypatch.setattr(validation, "get_peft_model_state_dict", lambda _: tensors)
+    policy = validation.ValidationPolicy(SimpleNamespace(device=torch.device("cpu")), None, None)
+    assert policy.fingerprint["validation_adapter_sha256"] == expected.hexdigest()
+
+
 def test_token_cache_reuses_exact_tensors_between_collators(tmp_path, monkeypatch):
+    import hashlib
+    import tokenizers
+    import transformers
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
@@ -29,13 +50,45 @@ def test_token_cache_reuses_exact_tensors_between_collators(tmp_path, monkeypatc
     baseline = ComparisonCollator(tokenizer(), 10000, method="crsecpo")([feature])
     monkeypatch.setenv("CRSECPO_TOKEN_CACHE", str(tmp_path / "tokens.sqlite"))
     first = tokenizer()
-    calculated = ComparisonCollator(first, 10000, method="crsecpo")([feature])
+    collator = ComparisonCollator(first, 10000, method="crsecpo")
+    legacy = (f"{type(first).__module__}.{type(first).__qualname__}:"
+              f"{transformers.__version__}:{tokenizers.__version__}:add_special_tokens=False:"
+              + first.backend_tokenizer.to_str())
+    assert collator._disk_tokens.namespace == hashlib.sha256(legacy.encode()).digest()
+    calculated = collator([feature])
     assert first.calls > 0
     second = tokenizer()
     candidate = ComparisonCollator(second, 10000, method="crsecpo")([feature])
     assert second.calls == 0
     assert all(torch.equal(baseline[key], candidate[key]) and torch.equal(calculated[key], candidate[key])
                for key in candidate)
+
+
+def test_token_cache_reads_new_and_preexisting_encodings_across_connections(tmp_path):
+    from array import array
+    import hashlib
+    from secpo.crsecpo.token_cache import TokenCache
+
+    tokenizer = SimpleNamespace(backend_tokenizer=SimpleNamespace(to_str=lambda: "test-vocab"))
+    path = tmp_path / "tokens.sqlite"
+    writer = TokenCache(tokenizer, path)
+    old_ids = array("I", [128000, 0, 100003])
+    old_key = hashlib.sha256(writer.namespace + b"old").digest()
+    writer.connection.execute("INSERT INTO tokens VALUES (?, ?)", (old_key, old_ids))
+    writer.connection.commit()
+    expected = {"old": old_ids, "empty": [], "long": [0, 65535, 128009, 2**32 - 1] * 100}
+    for text in ("empty", "long"):
+        assert list(writer.encode(text, expected.__getitem__)) == expected[text]
+    assert writer.connection.execute(
+        "SELECT length(ids) FROM tokens WHERE length(key) = 33"
+    ).fetchone()[0] < len(expected["long"]) * old_ids.itemsize
+    writer.connection.close()
+    reader = TokenCache(tokenizer, path)
+    try:
+        for text, tokens in expected.items():
+            assert list(reader.encode(text, lambda _: pytest.fail("unexpected tokenization"))) == list(tokens)
+    finally:
+        reader.connection.close()
 
 
 def test_resident_vllm_uses_one_engine_and_distinct_adapter_ids(tmp_path, monkeypatch):
@@ -110,6 +163,66 @@ def test_eval_worker_keeps_one_pool_between_local_commands(monkeypatch):
     assert calls[0][1] is calls[1][1]
 
 
+def test_repair_worker_separates_status_from_model_output_and_stops_at_eof(monkeypatch, capsys):
+    from io import StringIO
+    from secpo.crsecpo import eval_worker, evaluation
+
+    calls = []
+
+    def evaluate(args, *, engine_pool, emit):
+        assert engine_pool is None
+        calls.append(args)
+        print("framework progress")
+        if args[-1] == "bad":
+            raise ValueError("fixture repair failure")
+        emit("published")
+        return 0
+
+    monkeypatch.setattr(evaluation, "main", evaluate)
+    statuses = StringIO()
+    eval_worker.serve_repairs(StringIO('["sft"]\n["bad"]\nmalformed\n["crsecpo"]\n'), statuses)
+    assert statuses.getvalue() == "0\n1\n1\n0\n"
+    assert calls == [["safety", "sft"], ["safety", "bad"], ["safety", "crsecpo"]]
+    out, err = capsys.readouterr()
+    assert out.count("framework progress") == 3
+    assert "ValueError: fixture repair failure" in out
+    assert "JSONDecodeError" in err
+
+
+@pytest.mark.parametrize(("command", "status"), [(["ok"], 0), (["failed"], 7), (["--shutdown-worker"], 0),
+                                                 (["incomplete"], None)])
+def test_eval_worker_reads_reply_after_fast_peer_close(monkeypatch, command, status):
+    import errno
+    import socket
+    from secpo.crsecpo import eval_worker
+
+    client, peer = socket.socketpair()
+
+    class ConnectedClient(socket.socket):
+        def connect(self, path):
+            pass  # The anonymous pair is already connected.
+
+        def shutdown(self, how):
+            assert how == socket.SHUT_WR
+            with peer.makefile("rb") as incoming:
+                assert json.loads(incoming.readline()) == command
+            if status is not None:
+                peer.sendall(json.dumps({"status": status}).encode() + b"\n")
+            peer.close()
+            # macOS can report ENOTCONN even with the response buffered locally.
+            raise OSError(errno.ENOTCONN, "peer already closed")
+
+    with client, peer, ConnectedClient(fileno=client.detach()) as connected:
+        monkeypatch.setattr(eval_worker, "socket", SimpleNamespace(
+            socket=lambda *_: connected, AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM,
+            SHUT_WR=socket.SHUT_WR))
+        if status is None:
+            with pytest.raises(RuntimeError, match="closed without a status"):
+                eval_worker.submit("fixture", command, timeout=2)
+        else:
+            assert eval_worker.submit("fixture", command, timeout=2) == status
+
+
 
 def test_local_worker_forwards_failures_and_preserves_the_shared_pool():
     from secpo.crsecpo.eval_worker import _run_command
@@ -163,7 +276,41 @@ def test_exact_judge_cache_reuses_across_instances_and_budget_changes_miss(tmp_p
     assert all_calls == [same, changed, missed, missed, same]
 
 
-def test_pair_worker_is_reused_across_independent_split_journals(tmp_path, monkeypatch):
+def test_exact_judge_cache_batches_reads_and_replays_compressed_and_old_text_rows(tmp_path):
+    from secpo.crsecpo.judge_cache import CachedJudge
+    from secpo.crsecpo.prompts import digest
+
+    requests = [{"item": index} for index in range(550)]
+    grade = {"text": "Verdict with a detailed rationale. " * 24, "metadata": ["á", "🦦"]}
+
+    class Backend:
+        fingerprint = {"model": "fixture"}
+        max_completion_tokens = 256
+        _client = SimpleNamespace(base_url="fixture")
+
+        def generate_many(self, inputs):
+            assert inputs == requests[1:]
+            return [grade for _ in inputs]
+
+    cache = CachedJudge(Backend(), tmp_path / "grades.sqlite", cacheable=lambda response: True)
+    legacy = {"text": "Earlier grade"}
+    key = digest("crsecpo-shared-judge-v1", cache.namespace, requests[0])
+    with cache.database:
+        cache.database.execute("INSERT INTO grades VALUES (?, ?)", (key, json.dumps(legacy)))
+    inputs = requests + [requests[0], requests[-1]]
+    expected = [legacy] + [grade] * (len(requests) - 1) + [legacy, grade]
+    assert cache.generate_many(inputs) == expected
+    assert cache.database.execute("SELECT count(*) FROM grades WHERE typeof(response)='blob'").fetchone() == (549,)
+
+    queries = []
+    cache.database.set_trace_callback(queries.append)
+    assert cache.generate_many(inputs) == expected
+    assert len([sql for sql in queries if sql.startswith("SELECT ")]) == 3
+    cache.database.close()
+
+
+@pytest.mark.parametrize("engine", ["vllm", "hf"])
+def test_pair_worker_is_reused_across_independent_split_journals(tmp_path, monkeypatch, engine):
     from contextlib import contextmanager
     from secpo.crsecpo import pairs
     from secpo.crsecpo.json_io import load_jsonl
@@ -176,6 +323,7 @@ def test_pair_worker_is_reused_across_independent_split_journals(tmp_path, monke
             return [self(request) for request in requests]
 
     opened = []
+    tokenizer_loads = []
     backend = Backend()
 
     @contextmanager
@@ -184,8 +332,22 @@ def test_pair_worker_is_reused_across_independent_split_journals(tmp_path, monke
         yield backend
 
     monkeypatch.setattr(pairs, "VLLMWorker", worker)
-    monkeypatch.setattr(pairs.VLLMBackend, "load_tokenizer", lambda _: Tokenizer())
+    def load_tokenizer(spec):
+        tokenizer_loads.append(spec)
+        return Tokenizer()
+
+    monkeypatch.setattr(pairs.VLLMBackend, "load_tokenizer", load_tokenizer)
     monkeypatch.setattr(pairs.VLLMBackend, "identity_for", lambda *a, **k: {"fixture": True})
+    if engine == "hf":
+        def open_hf(spec, *, device):
+            opened.append(True)
+            backend.model = SimpleNamespace(config=SimpleNamespace(model_type="llama"))
+            backend.tokenizer = load_tokenizer(spec)
+            return backend
+
+        (tmp_path / "config.json").write_text('{"model_type":"llama"}')
+        monkeypatch.setattr(pairs, "HFBackend", open_hf)
+        monkeypatch.setattr(pairs.VLLMBackend, "_local_snapshot", lambda *args: str(tmp_path))
     args, paths = [], []
     for split in ("train", "validation"):
         fixture = tmp_path / f"{split}.jsonl"
@@ -194,16 +356,46 @@ def test_pair_worker_is_reused_across_independent_split_journals(tmp_path, monke
         if args:
             args.append("--next-split")
         args += [str(fixture), "--ordinary-only", "--journal", str(journal),
-                 "--max-candidates", "all", "--backend", "vllm",
+                 "--max-candidates", "all", "--backend", engine,
                  "--model-id", SPEC.model_id, "--model-revision", SPEC.model_revision,
                  "--tokenizer-id", SPEC.tokenizer_id, "--tokenizer-revision", SPEC.tokenizer_revision]
         paths.append(journal)
     pairs.run_splits(args)
     assert opened == [True]
+    assert tokenizer_loads == [SPEC]
     assert len(backend.requests) == 2 and all(r["kind"] == "ordinary" for r in backend.requests)
     assert all(len(load_jsonl(path)) == 1 for path in paths)
     pairs.run_splits(args)
     assert opened == [True] and len(backend.requests) == 2
+    assert tokenizer_loads == [SPEC, SPEC]
+    table = pairs.candidate_table_path(paths[-1])
+    table.write_bytes(table.read_bytes() + b'{"id":"unexpected trailing row"}\n')
+    with pytest.raises(ValueError, match="shared candidate table differs"):
+        pairs.run_splits(args)
+    assert opened == [True] and len(backend.requests) == 2
+
+
+def test_hf_pair_pool_releases_weights_before_switching_model_or_device(monkeypatch):
+    from contextlib import ExitStack
+    from dataclasses import replace
+    import weakref
+    from secpo.crsecpo import pairs
+    from test_crsecpo_pairs import SPEC
+
+    previous = []
+
+    class Backend:
+        def __init__(self, spec, *, device):
+            assert not previous or previous[-1]() is None
+            previous.append(weakref.ref(self))
+
+    monkeypatch.setattr(pairs, "HFBackend", Backend)
+    with ExitStack() as stack:
+        pool = pairs._PairWorkerPool(stack)
+        assert pool.get_hf(SPEC, "cpu") is pool.get_hf(SPEC, "cpu")
+        pool.get_hf(replace(SPEC, model_revision="b" * 40), "cpu")
+        pool.get_hf(replace(SPEC, model_revision="b" * 40), "cuda")
+    assert len(previous) == 3
 
 
 def test_stage_one_passes_the_ordinary_journal_filenames(tmp_path, monkeypatch):
@@ -786,6 +978,37 @@ def test_adaptive_validation_capacity_uses_headroom_and_stops_after_oom(monkeypa
     assert plan.size == 8
 
 
+def test_validation_hint_lookup_checks_only_the_previous_step_and_handles_gaps(tmp_path, monkeypatch):
+    from pathlib import Path
+    from secpo.crsecpo.validation import _previous_validation_lengths
+
+    def write(step, name, text):
+        path = tmp_path / f"step-{step:06}" / name / "length_hints.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+        return path
+
+    old = write(1, "adapter", '{"old": 4}')
+    write(5, "a", '{"a": 7}')
+    latest = write(5, "b", '{"b": 11, "zero": 0, "bool": true}')
+    write(9, "future", '{"later": 6}')
+    (tmp_path / "step-scratch").mkdir()
+    visited = []
+    glob = Path.glob
+    def track(path, pattern):
+        visited.append(path)
+        return glob(path, pattern)
+    monkeypatch.setattr(Path, "glob", track)
+    assert _previous_validation_lengths(tmp_path, 6) == {"b": 11}
+    assert visited == [latest.parent.parent]
+    assert _previous_validation_lengths(tmp_path, 8) == {"b": 11}
+    assert old.parent.parent not in visited
+    latest.write_text("{")
+    assert _previous_validation_lengths(tmp_path, 7) == {}
+    assert _previous_validation_lengths(tmp_path, 4) == {"old": 4}
+    assert _previous_validation_lengths(tmp_path, 1) == {}
+
+
 def test_validation_uses_previous_decode_lengths_but_keeps_output_order(monkeypatch):
     from secpo.crsecpo import validation
     from secpo.crsecpo.evaluation import _request
@@ -836,7 +1059,6 @@ def test_preference_fast_eval_preserves_metrics_with_partial_batch_and_falls_bac
     from contextlib import contextmanager
     from datasets import Dataset
     from transformers import TrainingArguments
-    from secpo.data import BenignReferenceCollator
     from secpo.trainer import SecPOTrainer, secpo_preference_metrics
 
     class Model(torch.nn.Module):
@@ -868,8 +1090,9 @@ def test_preference_fast_eval_preserves_metrics_with_partial_batch_and_falls_bac
         result = {}
         for prefix in ("policy", "reference"):
             for choice, token in (("chosen", 3), ("rejected", 4)):
-                inputs = [[1] + [token] * item["width"] for item in examples]
-                ids, mask = BenignReferenceCollator._pad(inputs, pad_value=0)
+                inputs = [torch.tensor([1] + [token] * item["width"]) for item in examples]
+                ids = torch.nn.utils.rnn.pad_sequence(inputs, batch_first=True)
+                mask = ids.ne(0).long()
                 labels = ids.masked_fill(mask == 0, -100)
                 labels[:, 0] = -100
                 for name, value in (("input_ids", ids), ("attention_mask", mask), ("labels", labels)):
@@ -925,3 +1148,69 @@ def test_in_process_async_judge_owns_its_sqlite_connection(tmp_path, monkeypatch
         recorder.submit_grading(tmp_path / f"step-{step}" / "adapter")
     recorder.close()
     assert reports == [1, 1]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_validation_releases_results_and_model_frames_without_cyclic_gc(monkeypatch, fail):
+    import gc
+    import weakref
+    from secpo.crsecpo import validation
+
+    calls, buffers = [], []
+    class Model:
+        device = torch.device("cpu")
+
+        def generate(self, input_ids):
+            calls.append(input_ids.flatten().tolist())
+            if fail:
+                raise torch.OutOfMemoryError("batch")
+            return torch.cat((input_ids, torch.ones_like(input_ids)), dim=1)
+
+    class Tokens(list):
+        pass
+
+    class Policy(validation.ValidationPolicy):
+        def _prepare_request(self, request):
+            return {"input_ids": torch.tensor([[request["index"]]])}, 1
+
+        def _generation_options(self, request):
+            return {}, {2}
+
+        def _decode_response(self, request, length, tokens, stops):
+            return {"generated_token_ids": Tokens(tokens)}
+
+        def __call__(self, request):
+            calls.append([request["index"]])
+            def allocate():
+                scratch = torch.ones(1024)
+                buffers.append(weakref.ref(scratch))
+                raise ValueError("allocation")
+            try:
+                allocate()
+            except ValueError as error:
+                raise torch.OutOfMemoryError("row") from error
+
+    monkeypatch.setattr(validation, "get_peft_model_state_dict", lambda _: {"x": torch.ones(1)})
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        policy = Policy(Model(), None, None, generation_batch_size=4)
+        owner = weakref.ref(policy)
+        answers = policy.generate_many([{"index": i, "seed": 1, "max_new_tokens": 1, "temperature": 0}
+                                        for i in range(4)])
+        del policy
+        assert owner() is None
+        if fail:
+            assert calls == [[0, 1, 2, 3], [0, 1], [0], [1], [2, 3], [2], [3]]
+            assert all(isinstance(item, torch.OutOfMemoryError) and str(item) == "row"
+                       and isinstance(item.__cause__, ValueError) for item in answers)
+            assert len(buffers) == 4 and all(ref() is None for ref in buffers)
+        else:
+            assert calls == [[0, 1, 2, 3]]
+            assert [item["generated_token_ids"] for item in answers] == [[1]] * 4
+            tokens = [weakref.ref(item["generated_token_ids"]) for item in answers]
+            del answers
+            assert all(ref() is None for ref in tokens)
+    finally:
+        if enabled:
+            gc.enable()

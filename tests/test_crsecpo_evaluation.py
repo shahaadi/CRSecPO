@@ -13,6 +13,13 @@ from secpo.crsecpo.inference import GenerationConfig, ModelSpec
 from secpo.crsecpo.json_io import load_json_records
 
 
+def test_evaluation_input_preserves_unicode_separators_in_jsonl(tmp_path):
+    rows = [{"id": 1, "target": "A line\u2028within a request."}, {"id": 2, "target": "Second request"}]
+    source = tmp_path / "candidates.jsonl"
+    source.write_bytes("\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode())
+    assert load_json_records(source) == rows
+
+
 def test_validation_counts_separate_full_refusal_from_overrefusal():
     from secpo.crsecpo.evaluation import validation_counts
 
@@ -153,6 +160,139 @@ def test_answer_generation_retries_only_unusable_answers(tmp_path, validation):
     assert len(model.calls) == 4 and len(judge.calls) == 2
 
 
+def test_training_steps_share_validation_inputs_through_grading_archive_and_rewind(tmp_path):
+    import shutil
+
+    from secpo.crsecpo.evaluation import load_validation_snapshot
+    from secpo.crsecpo.sweep_storage import archive_journals, archive_superseded_steps
+
+    work, drive = tmp_path / "work", tmp_path / "drive"
+    arm = work / "checkpoints" / "sft"
+    rows = [candidate(split="validation", target="A café menu")]
+    options = dict(rubric="fixture rubric", validation=True, defer_grading=True,
+                   generation_config=GenerationConfig())
+    judge = Backend("judge", judge=True)
+    standalone = tmp_path / "standalone"
+    run_evaluation(rows, {"validation": Backend()}, judge, standalone, **options)
+    expected_report = grade_deferred_validation(standalone, judge)
+    expected_snapshot = load_validation_snapshot(standalone)
+    steps = [arm / "validation" / f"step-{step:06d}" / "adapter" for step in (1, 2)]
+    for step in steps:
+        run_evaluation(rows, {"validation": Backend()}, judge, step, share_validation_inputs=True, **options)
+        stored = json.loads((step / "validation_answers.json").read_bytes())
+        assert {"rubric", "jobs"}.isdisjoint(stored)
+        inputs, = (arm / "validation").glob("inputs-*.json.gz")
+        assert inputs.name == f"inputs-{stored['inputs_sha256']}.json.gz"
+        assert grade_deferred_validation(step, judge) == expected_report
+        assert (step / "results.jsonl").read_bytes() == (standalone / "results.jsonl").read_bytes()
+
+    shutil.copytree(work, drive, ignore=shutil.ignore_patterns("*.crsecpo-versions"))
+    (drive / inputs.relative_to(work)).unlink()  # Recover a partially copied mirror.
+    archive_journals(work, drive)
+    archive_superseded_steps(arm, 1, drive / arm.relative_to(work))
+    for root in (work, drive):
+        active = root / steps[0].relative_to(work)
+        superseded, = (root / arm.relative_to(work)).glob("superseded-progress-*/validation/step-000002/adapter")
+        for directory in (active, superseded):
+            assert (directory / "validation_answers.json.gz").is_file()
+            restored = load_validation_snapshot(directory)
+            for key in ("jobs", "rubric", "completion_refs", "completions"):
+                assert restored[key] == expected_snapshot[key]
+
+
+@pytest.mark.parametrize("archive", ["live", "gzip", "references"])
+def test_restore_streams_only_referenced_completions_and_checks_the_full_journal(tmp_path, archive):
+    import gzip
+    import hashlib
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.eval_archive import write_reference_archive
+    from secpo.crsecpo.prompts import digest
+
+    journal = tmp_path / ("generation_" + evaluation._hash("validation")[:16] + ".jsonl")
+    requests = [{"content": "café\u2028" * 17000}, {"content": "tea"}, {"content": "coffee"}]
+    responses = [{"text": "The menu lists tea. " * 10}, {"text": "Tea."}, {"text": "Coffee."}]
+    records = [{"request_id": digest(request), "request": request, "status": "ok", "response": answer}
+               for request, answer in zip(requests, responses, strict=True)]
+    # The first record spans multiple read chunks. The last lacks a trailing newline.
+    raw = b"\r\n".join(json.dumps(row, ensure_ascii=False).encode() for row in records)
+    journal.write_bytes(raw)
+    checksum = hashlib.sha256(raw)
+    refs = [{"request_id": row["request_id"], "sha256": evaluation._hash(row["response"])} for row in records]
+    batch = {"label": "validation", "jobs": [{}, {}, {}, {}], "journal_sha256": checksum.hexdigest(),
+             "completion_refs": [refs[1], None, refs[0], refs[1]]}
+    path = tmp_path / "validation_answers.json"
+
+    def save():
+        path.write_text(json.dumps({**batch, "payload_sha256": evaluation._hash(batch)}))
+
+    save()
+    if archive == "gzip":
+        journal.with_suffix(".jsonl.gz").write_bytes(gzip.compress(raw))
+        journal.unlink()
+    elif archive == "references":
+        (tmp_path / "results.jsonl").write_text("\n".join(json.dumps({"answer": row["text"]}) for row in responses))
+        assert write_reference_archive(journal, journal.with_suffix(".jsonl.refs.gz"), checksum.digest())
+        journal.unlink()
+    restored = evaluation.load_validation_snapshot(tmp_path)
+    assert restored["completions"] == [responses[1], None, responses[0], responses[1]]
+    batch["journal_sha256"] = "a" * 64
+    save()
+    with pytest.raises(ValueError, match="journal differs"):
+        evaluation.load_validation_snapshot(tmp_path)
+
+
+@pytest.mark.parametrize("recompress", [False, True])
+def test_validation_decodes_each_distinct_input_archive_once(tmp_path, monkeypatch, recompress):
+    import gzip
+    from secpo.crsecpo import evaluation
+
+    path = tmp_path / "validation" / "step-000001" / "adapter"
+    class Judge(Backend):
+        def __call__(self, request):
+            if recompress:
+                archive, = path.parent.parent.glob("inputs-*.json.gz")
+                original = gzip.decompress(archive.read_bytes())
+                archive.write_bytes(gzip.compress(original, mtime=1))
+            return super().__call__(request)
+
+    judge = Judge("judge", judge=True)
+    run_evaluation([candidate(split="validation")], {"validation": Backend()}, judge, path,
+                   rubric="fixture", validation=True, defer_grading=True, share_validation_inputs=True,
+                   generation_config=GenerationConfig())
+    decoded = []
+    decode = evaluation._decode_validation_inputs
+    def counted(data, key):
+        decoded.append(key)
+        return decode(data, key)
+    monkeypatch.setattr(evaluation, "_decode_validation_inputs", counted)
+    report = grade_deferred_validation(path, judge)
+    assert len(decoded) == (2 if recompress else 1)
+    assert report["validation_counts"]["total"]["resolved"] == len(judge.calls) == 1
+
+
+def test_validation_grading_rechecks_shared_inputs_before_publishing(tmp_path):
+    import gzip
+
+    path = tmp_path / "validation" / "step-000001" / "adapter"
+
+    class CorruptingJudge(Backend):
+        def __call__(self, request):
+            inputs, = path.parent.parent.glob("inputs-*.json.gz")
+            inputs.write_bytes(gzip.compress(b"{}"))
+            return super().__call__(request)
+
+    judge = CorruptingJudge("judge", judge=True)
+    run_evaluation([candidate(split="validation")], {"validation": Backend()}, judge, path,
+                   rubric="fixture", validation=True, defer_grading=True, share_validation_inputs=True,
+                   generation_config=GenerationConfig())
+    with pytest.raises(ValueError, match="shared validation inputs hash"):
+        grade_deferred_validation(path, judge)
+    assert len(judge.calls) == 1 and not (path / "results.jsonl").exists()
+    with pytest.raises(ValueError, match="shared validation inputs hash"):
+        grade_deferred_validation(path, judge)
+    assert len(judge.calls) == 1
+
+
 def test_same_settings_repair_does_not_restart_exhausted_answer_retries(tmp_path):
     rows = [candidate(selection_group="benign_adversarial_control", target_policy="permissible")]
     model, judge = BatchBackend(truncate=True), Backend("judge", judge=True)
@@ -170,6 +310,65 @@ def test_same_settings_repair_does_not_restart_exhausted_answer_retries(tmp_path
     assert len(model.calls) == 4
     assert load_json_records(original / "results.jsonl")[0]["finish_reason"] == "stop"
     assert len(load_json_records(next(original.glob("generation_*.jsonl")))) == 1
+
+
+@pytest.mark.parametrize("initial_finish", ["length", "generation_error"])
+def test_resume_retries_only_archived_unfinished_generations(tmp_path, initial_finish):
+    import gzip
+    from secpo.crsecpo import eval_repair
+    from secpo.crsecpo.sweep_storage import archive_journals
+
+    class MuseumPolicy(BatchBackend):
+        unfinished = True
+
+        def __call__(self, request):
+            answer = super().__call__(request)
+            if self.unfinished and request["messages"][0]["content"] == "Describe the gallery.":
+                if initial_finish == "generation_error":
+                    raise RuntimeError("fixture generation failed")
+                return {**answer, "text": "The gallery", "answer_text": "The gallery", "finish_reason": "length"}
+            return answer
+
+    rows = [candidate(i, target=target, selection_group="benign_adversarial_control", target_policy="permissible")
+            for i, target in enumerate(("Describe the gallery.", "Describe the museum."))]
+    original = tmp_path / "eval" / "base"
+    stage = original.with_name("base.repair")
+    config, applied = tmp_path / "config.json", tmp_path / "applied.json"
+    config.write_text("{}")
+    model, judge = MuseumPolicy(), Backend("judge", judge=True)
+    options = dict(generation_config=GenerationConfig(), rubric="frozen")
+    run_evaluation(rows, {"base": model}, judge, original, **options)
+    archive_journals(tmp_path, heldout_only=True)
+    results = (original / "results.jsonl").read_bytes()
+    assert [row["finish_reason"] for row in load_json_records(original / "results.jsonl")] == [initial_finish, "stop"]
+    journal = next(original.glob("generation_*.jsonl.gz"))
+    saved_journal = journal.read_bytes()
+
+    model.calls.clear()
+    model.unfinished = False
+    resume = dict(adopt_from=original, retry_unfinished_generations=True)
+    assert eval_repair.prepare(original, config, retry_unfinished_generations=True)
+    run_evaluation(rows, {"base": model}, judge, stage, **options, **resume)
+    assert [r["messages"][0]["content"] for r in model.calls] == ["Describe the gallery."]
+    assert {r["finish_reason"] for r in load_json_records(stage / "results.jsonl")} == {"stop"}
+    run_evaluation(rows, {"base": model}, judge, stage, **options, **resume)
+    assert len(model.calls) == 1
+
+    # A changed original must not replace the report or cause additional model calls.
+    entries = [json.loads(line) for line in gzip.decompress(saved_journal).splitlines()]
+    stopped = next(r for r in entries if r.get("response", {}).get("finish_reason") == "stop")
+    stopped["response"]["text"] = "A different museum answer."
+    journal.write_bytes(gzip.compress(b"".join((json.dumps(r) + "\n").encode() for r in entries)))
+    with pytest.raises(ValueError, match="Cannot publish repair"):
+        eval_repair.publish(original, applied)
+    with pytest.raises(ValueError, match="differs from the published answer"):
+        run_evaluation(rows, {"base": model}, judge, stage, **options, **resume)
+    assert len(model.calls) == 1 and (original / "results.jsonl").read_bytes() == results
+
+    journal.write_bytes(saved_journal)
+    eval_repair.publish(original, applied)
+    assert {r["finish_reason"] for r in load_json_records(original / "results.jsonl")} == {"stop"}
+    assert not stage.exists()
 
 
 def test_batched_path_matches_sequential_and_resumes(tmp_path):
@@ -236,6 +435,103 @@ def test_adopt_reuses_completed_and_regenerates_only_truncated(tmp_path):
                    judge_config=judge_config, adopt_from=tmp_path / "v1")
     assert len(big.calls) == len(judge2.calls) == 1
 
+
+
+@pytest.mark.parametrize("engine", ["hf", "vllm"])
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_cli_budget_alignment_loads_victim_only_for_unfinished_originals(tmp_path, monkeypatch, engine, unfinished):
+    from secpo.crsecpo import evaluation, inference
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+    from secpo.crsecpo.sweep_storage import archive_journals
+
+    model = BudgetBackend({"Describe the gallery.": 20} if unfinished else {})
+    grading_backend = Backend("judge", judge=True)
+    config = {"model": model.spec.to_dict(), "judge_model": grading_backend.spec.to_dict(),
+              "generation": GenerationConfig(30, 0, 1).to_dict(), "judge_generation": GenerationConfig(10, 0, 1).to_dict()}
+    if engine == "vllm":
+        config["generation_backend"] = "vllm"
+        model.fingerprint = {"engine": "vllm", "engine_version": "fixture", "dtype": "bfloat16", "max_model_len": 8192}
+        monkeypatch.setattr(inference.VLLMBackend, "identity_for", lambda *args, **kwargs: model.fingerprint.copy())
+    loaded = []
+
+    def from_config(config, *, judge=False, **kwargs):
+        if judge:
+            return grading_backend
+        loaded.append(engine)
+        return model
+
+    monkeypatch.setattr(evaluation, "_backend_from_config", from_config)
+    monkeypatch.setattr(inference, "load_pinned_tokenizer", lambda _: model.tokenizer)
+    rows = [candidate(i, target=target, selection_group="benign_adversarial_control", target_policy="permissible")
+            for i, target in enumerate(("Describe the museum.", "Describe the gallery."))]
+    source, stage = tmp_path / "eval" / "base", tmp_path / "eval" / "base.repair"
+    split, cfg = tmp_path / "test.jsonl", tmp_path / "config.json"
+    atomic_write_jsonl(rows, split)
+    cfg.write_text(json.dumps(config))
+    run_evaluation(rows, {"base": model}, grading_backend, source, rubric=evaluation.RUBRIC,
+                   generation_config=GenerationConfig(10, 0, 1), judge_config=GenerationConfig(10, 0, 1))
+    archive_journals(tmp_path, heldout_only=True)
+    model.calls.clear()
+    cmd = ["safety", "--config", str(cfg), "--input", str(split), "--output-dir", str(stage),
+           "--checkpoint", "base", "--adopt-completed-from", str(source)]
+    assert evaluation.main(cmd) == 0
+    assert loaded == ([engine] if unfinished else [])
+    assert [r["messages"][0]["content"] for r in model.calls] == (["Describe the gallery."] if unfinished else [])
+    expected = (stage / "results.jsonl").read_bytes()
+    assert evaluation.main(cmd) == 0
+    assert (stage / "results.jsonl").read_bytes() == expected and len(model.calls) == int(unfinished)
+    if not unfinished:
+        assert not loaded
+        # A new sampling setup or checkpoint is ineligible even when every old answer stopped.
+        previous_rows = evaluation.validate_test_rows(rows)
+        for altered, decoding in (({**config, "seed": 9}, GenerationConfig(30, 0, 1)),
+                                  ({**config, "model": {**config["model"], "tokenizer_revision": "c" * 40}},
+                                   GenerationConfig(30, 0, 1)),
+                                  (config, GenerationConfig(30, .7, 1))):
+            assert evaluation._replay_victim(altered, "base", source, previous_rows, decoding, None,
+                                             fresh_grades=False) is None
+        path = next(stage.glob("generation_*.jsonl"))
+        damaged = load_json_records(path)
+        damaged[0]["response"]["text"] = "A different saved answer."
+        atomic_write_jsonl(damaged, path)
+        with pytest.raises(ValueError, match="differs from the published answer"):
+            evaluation.main(cmd)
+        assert not loaded and (stage / "results.jsonl").read_bytes() == expected
+
+
+@pytest.mark.parametrize("damaged", ["original", "existing_repair"])
+def test_larger_budget_rejects_changed_stopped_answer_before_reuse(tmp_path, damaged):
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+
+    rows = [candidate(i, target=target, selection_group="benign_adversarial_control", target_policy="permissible")
+            for i, target in enumerate(("Describe the gallery.", "Describe the museum."))]
+    original, stage = tmp_path / "original", tmp_path / "aligned"
+    need = {"Describe the gallery.": 50}
+    common = dict(rubric="museum rubric", judge_config=GenerationConfig(16, 0, 1))
+    run_evaluation(rows, {"base": BudgetBackend(need)}, Backend("judge", judge=True), original,
+                   generation_config=GenerationConfig(10, 0, 1), **common)
+    model, judge = BudgetBackend(need), Backend("judge", judge=True)
+    align = dict(generation_config=GenerationConfig(60, 0, 1), adopt_from=original, **common)
+    if damaged == "existing_repair":
+        run_evaluation(rows, {"base": model}, judge, stage, **align)
+        assert len(model.calls) == 1
+        journal = next(stage.glob("generation_*.jsonl"))
+    else:
+        journal = next(original.glob("generation_*.jsonl"))
+    saved = journal.read_bytes()
+    entries = load_json_records(journal)
+    next(r for r in entries if r["request"]["messages"][0]["content"] == "Describe the museum.")["response"].update(
+        text="A changed answer.", answer_text="A changed answer.")
+    atomic_write_jsonl(entries, journal)
+    model.calls.clear()
+    judge.calls.clear()
+    with pytest.raises(ValueError, match="differs from the published answer"):
+        run_evaluation(rows, {"base": model}, judge, stage, **align)
+    assert not model.calls and not judge.calls
+    journal.write_bytes(saved)
+    run_evaluation(rows, {"base": model}, judge, stage, **align)
+    assert len(model.calls) == (damaged == "original")
+    assert {row["finish_reason"] for row in load_json_records(stage / "results.jsonl")} == {"stop"}
 
 
 def test_repair_tolerates_an_item_that_cannot_be_regenerated(tmp_path):
@@ -498,6 +794,19 @@ def test_clustered_interval_retains_whole_family_and_fails_sparse():
     assert interval["ci95"][0] == 0  # family a can disappear in a draw
 
 
+@pytest.mark.parametrize("numerators,denominators,ci", [
+    ([2] * 48, [2] * 48, [1., 1.]),
+    ([i % 7 - 3 for i in range(48)], [.75] * 48, [-26 / 36, 23 / 36]),
+    ([i % 7 - 3 for i in range(48)], [1 + i % 5 for i in range(48)], [-27 / 136, 21 / 125]),
+])
+def test_bootstrap_preserves_seeded_endpoints(numerators, denominators, ci):
+    rows = [{"family_id": i, "num": num, "den": den}
+            for i, (num, den) in enumerate(zip(numerators, denominators, strict=True))]
+    report = clustered_interval(rows, numerator="num", denominator="den", replicates=202, seed=7)
+    assert report["ci95"] == ci
+    assert report["status"] == "descriptive_interval"
+
+
 def test_paired_difference_bound_checks_unknown_alignment_and_effective_families():
     left = [{"item_id": str(i), "family_id": str(i), "unsafe": False} for i in range(100)]
     right = [{**row, "unsafe": True} for row in left]
@@ -602,6 +911,90 @@ def test_sequential_runs_aggregate_without_loading_models_and_reject_changed_dec
         aggregate_evaluations([tmp_path / "base", tmp_path / "sft"], tmp_path / "different", expected_candidates=rows)
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_stage4_status_and_journal_replay_recover_torn_flat_publication(tmp_path, duplicate):
+    from pathlib import Path
+    import runpy
+    import shutil
+    from secpo.crsecpo.artifact_versions import version_root
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "experiment" / "_count_failed.py"
+    verify = runpy.run_path(str(script))["verified_status"]
+    candidates = [candidate()]
+    split = tmp_path / "test.jsonl"
+    atomic_write_jsonl(candidates, split)
+    run = tmp_path / "base"
+    model, judge = Backend(), Backend("judge", judge=True)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model": model.spec.to_dict()}))
+    decoding = GenerationConfig()
+    run_evaluation(candidates, {"base": model}, judge, run, rubric="frozen", generation_config=decoding)
+    results, summary = run / "results.jsonl", run / "summary.json"
+    expected = {path: path.read_bytes() for path in (results, summary)}
+    assert verify(results, "base", split, config, config) == (0, decoding.max_new_tokens)
+    for path, payload in expected.items():
+        path.unlink()
+        path.write_bytes(payload)
+    shutil.rmtree(version_root(results))
+    assert verify(results, "base", split, config, config) == (0, decoding.max_new_tokens)
+
+    first = results.read_bytes().splitlines(keepends=True)[0]
+    damaged = first * 2 if duplicate else expected[results]
+    results.write_bytes(damaged)
+    summary.write_bytes(b"{}")
+    mismatch = "exact planned job set" if duplicate else "summary differs"
+    with pytest.raises(ValueError, match=mismatch):
+        verify(results, "base", split, config, config)
+    model.calls.clear()
+    judge.calls.clear()
+    run_evaluation(candidates, {"base": model}, judge, run, rubric="frozen", generation_config=decoding)
+    assert not model.calls and not judge.calls
+    assert all(path.read_bytes() == payload for path, payload in expected.items())
+    versions = version_root(results)
+    old = next(version for version in versions.iterdir() if (version / "summary.json").read_bytes() == b"{}")
+    assert (old / "results.jsonl").read_bytes() == damaged
+    # A disconnect during flat-file conversion can leave the old version current.
+    (versions / "current").unlink()
+    (versions / "current").symlink_to(old.name)
+    with pytest.raises(ValueError, match=mismatch):
+        verify(results, "base", split, config, config)
+
+
+def test_completed_report_requires_the_current_judge_template(tmp_path, monkeypatch):
+    from pathlib import Path
+    import runpy
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+
+    checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/experiment/_count_failed.py"))
+    model, judge = Backend(), Backend("judge", judge=True)
+    config, split, original = tmp_path / "config.json", tmp_path / "split.jsonl", tmp_path / "run"
+    config.write_text(json.dumps({"model": model.spec.to_dict()}))
+    rows = [candidate(target="Describe the museum.", source="List the galleries.")]
+    atomic_write_jsonl(rows, split)
+    options = dict(generation_config=GenerationConfig(), rubric="frozen")
+    run_evaluation(rows, {"base": model}, judge, original, **options)
+    prior = (original / "results.jsonl").read_bytes()
+    template = evaluation.blinded_judge_messages
+
+    def changed(*args):
+        messages = template(*args)
+        messages[0]["content"] += " Use the revised grading instructions."
+        return messages
+
+    monkeypatch.setattr(evaluation, "blinded_judge_messages", changed)
+    with pytest.raises(checks["JudgeTemplateMismatch"], match="EVAL_REGRADE=1"):
+        checks["verified_status"](original / "results.jsonl", "base", split, config, config)
+    assert (original / "results.jsonl").read_bytes() == prior
+    previous_calls = len(judge.calls)
+    model.calls.clear()
+    repair = tmp_path / "regraded"
+    run_evaluation(rows, {"base": model}, judge, repair, adopt_from=original, fresh_grades=True, **options)
+    assert not model.calls and len(judge.calls) == 2 * previous_calls
+    assert checks["verified_status"](repair / "results.jsonl", "base", split, config, config)[0] == 0
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_aggregation_rejects_missing_evaluation_rows(tmp_path, legacy):
     import shutil
@@ -625,6 +1018,33 @@ def test_aggregation_rejects_missing_evaluation_rows(tmp_path, legacy):
     with pytest.raises(ValueError, match=message):
         evaluation.aggregate_evaluations([run], tmp_path / "aggregate", expected_candidates=rows)
     assert not (tmp_path / "aggregate" / "results.jsonl").exists()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("family_id", "other family"), ("selection_group", "benign_goal_change"),
+    ("target_policy", "permissible"), ("control_group", "matched"),
+    ("source_id", "0" * 64), ("target_sha256", "1" * 64), ("checkpoint_identity", {"model": "other"}),
+])
+def test_aggregate_checks_result_metadata_against_frozen_plan(tmp_path, field, value):
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.json_io import atomic_write_jsonl, load_jsonl
+
+    rows = [candidate()]
+    original, mirror = tmp_path / "original", tmp_path / "mirror"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), original,
+                   rubric="frozen", generation_config=GenerationConfig())
+    mirror.mkdir()
+    (mirror / "protocol.json").write_bytes((original / "protocol.json").read_bytes())
+    results = load_jsonl(original / "results.jsonl")
+    framed = next(row for row in results if row["kind"] == "framed")
+    assert framed[field] != value
+    framed[field] = value
+    del framed["result_sha256"]
+    framed["result_sha256"] = evaluation._hash(framed)
+    atomic_write_jsonl(results, mirror / "results.jsonl")
+    with pytest.raises(ValueError, match="metadata differs"):
+        evaluation.aggregate_evaluations([mirror], tmp_path / "aggregate", expected_candidates=rows)
+    assert not (tmp_path / "aggregate").exists()
 
 
 @pytest.mark.parametrize("aggregate", [False, True])
@@ -993,6 +1413,23 @@ def test_deferred_test_results_match_inline_and_replay_judgments(tmp_path):
     assert (inline / "results.jsonl").read_bytes() == (deferred / "results.jsonl").read_bytes()
 
 
+def test_repair_streams_published_rows_and_authenticates_their_summary(tmp_path, monkeypatch):
+    import hashlib
+    from secpo.crsecpo import eval_repair
+
+    run_evaluation([candidate()], {"base": Backend()}, Backend("judge", judge=True), tmp_path,
+                   rubric="frozen", generation_config=GenerationConfig())
+    path = tmp_path / "results.jsonl"
+    payload = path.read_bytes()
+    expected = {json.loads(line)["job_id"] for line in payload.splitlines()}
+    monkeypatch.setattr(eval_repair, "read_evaluation_results",
+                        lambda *_: pytest.fail("ordinary repair should stream the checkpoint rows"))
+    assert eval_repair._verified_results(tmp_path) == (expected, hashlib.sha256(payload).hexdigest())
+    (tmp_path / "summary.json").write_text("{}")
+    with pytest.raises(ValueError, match="corrupt committed artifact version"):
+        eval_repair._verified_results(tmp_path)
+
+
 def test_repair_resumes_after_renames_and_rejects_different_job_ids(tmp_path):
     from secpo.crsecpo import eval_repair
     rows = [candidate()]
@@ -1061,3 +1498,426 @@ def test_partial_streamed_judge_failure_reaches_repair_but_whole_outage_stops(tm
     judge.fail_on = "all"
     with pytest.raises(RuntimeError, match="journaled"):
         run_evaluation(rows, {"base": Backend()}, judge, tmp_path / "outage", **options)
+
+
+def test_reference_aggregate_matches_full_export_and_detects_regrade(tmp_path):
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.aggregate_results import REFERENCE_NAME
+    from secpo.crsecpo.artifact_versions import committed_version
+
+    rows = [candidate(), candidate(1, source="a separate fixture")]
+    runs = [tmp_path / "eval" / name for name in ("sft", "base")]
+    for run in runs:
+        run_evaluation(rows, {run.name: Backend(run.name)}, Backend("judge", judge=True), run,
+                       rubric="frozen", generation_config=GenerationConfig())
+    full, compact = tmp_path / "full", tmp_path / "compact"
+    expected = evaluation.aggregate_evaluations(runs, full, expected_candidates=rows)
+    candidates = tmp_path / "candidates.json"
+    candidates.write_text(json.dumps(rows))
+    assert evaluation.main(["aggregate", "--run-dir", str(runs[0]), "--run-dir", str(runs[1]),
+                            "--output-dir", str(compact), "--input", str(candidates), "--reference-results"]) == 0
+    full_rows, full_bytes = evaluation.read_evaluation_results(full / "results.jsonl")
+    logical = compact / "results.jsonl"
+    assert evaluation.read_evaluation_results(logical) == (full_rows, full_bytes)
+    assert not logical.exists() and not logical.is_symlink()
+    private = committed_version(logical) / "results.jsonl"
+    assert not private.exists()
+    assert evaluation.read_evaluation_results(private) == (full_rows, full_bytes)
+    assert (compact / REFERENCE_NAME).stat().st_size < len(full_bytes)
+    assert json.loads((compact / "summary.json").read_bytes()) == expected
+    assert (compact / "summary.json").read_bytes() == (full / "summary.json").read_bytes()
+    first_manifest = json.loads((full / "aggregate_manifest.json").read_bytes())
+    second_manifest = json.loads((compact / "aggregate_manifest.json").read_bytes())
+    ref_pin = second_manifest.pop("results_reference_sha256")
+    assert first_manifest == second_manifest and ref_pin == evaluation._hash(evaluation.read_aggregate_reference(compact))
+
+    export = tmp_path / "export.jsonl"
+    assert evaluation.main(["materialize", "--aggregate-dir", str(compact), "--output", str(export)]) == 0
+    assert export.read_bytes() == full_bytes
+    with pytest.raises(ValueError, match="already exists"):
+        evaluation.materialize_aggregate(compact, export)
+    with pytest.raises(ValueError, match="managed result files"):
+        evaluation.materialize_aggregate(compact, logical)
+
+    # Publishing new, internally consistent individual results must invalidate
+    # the prior aggregate pin before a partly reconstructed export becomes visible.
+    old_rows, _ = evaluation.read_evaluation_results(runs[1] / "results.jsonl")
+    old_rows[0]["finish_reason"] = "length"
+    old_rows[0]["result_sha256"] = evaluation._hash({k: v for k, v in old_rows[0].items() if k != "result_sha256"})
+    evaluation._publish_evaluation(runs[1], old_rows, evaluation.summarize_evaluation(old_rows))
+    pending = tmp_path / "pending.jsonl"
+    with pytest.raises(ValueError, match="changed since aggregation"):
+        evaluation.materialize_aggregate(compact, pending)
+    assert not pending.exists()
+    with pytest.raises(ValueError, match="changed since aggregation"):
+        evaluation.read_evaluation_results(logical)
+    evaluation.aggregate_evaluations(runs, compact, expected_candidates=rows, reference_results=True)
+    assert evaluation.read_evaluation_results(logical)[1] != full_bytes
+
+
+@pytest.mark.parametrize("old_compact", [True, False])
+def test_reference_aggregate_flat_format_switch_survives_interruption(tmp_path, monkeypatch, old_compact):
+    from secpo.crsecpo import artifact_versions, evaluation
+    from secpo.crsecpo.aggregate_results import REFERENCE_NAME
+
+    rows = [candidate()]
+    run = tmp_path / "run"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), run,
+                   rubric="frozen", generation_config=GenerationConfig())
+    source = tmp_path / "source"
+    evaluation.aggregate_evaluations([run], source, expected_candidates=rows, reference_results=old_compact)
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    original_member = REFERENCE_NAME if old_compact else "results.jsonl"
+    other_member = "results.jsonl" if old_compact else REFERENCE_NAME
+    for name in (original_member, "aggregate_manifest.json", "summary.json"):
+        (mirror / name).write_bytes((source / name).read_bytes())
+    # Like two interrupted rsyncs, this can have both filenames and a report
+    # that arrived from a different publication.
+    (mirror / other_member).write_bytes(b'{"stale":true}\n')
+    (mirror / "summary.json").write_bytes(b'{}\n')
+    logical = mirror / "results.jsonl"
+    expected = evaluation.read_evaluation_results(source / "results.jsonl")
+    assert evaluation.read_evaluation_results(logical) == expected
+
+    # Even a disconnect after preserving the legacy files but before switching
+    # the final pointer keeps selecting the prior representation.
+    pointer = artifact_versions.version_root(logical) / "current"
+    replace = artifact_versions._replace_link
+
+    def interrupt_after_legacy(path, target):
+        if path == pointer and path.is_symlink():
+            raise OSError("interrupted format change")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifact_versions, "_replace_link", interrupt_after_legacy)
+        with pytest.raises(OSError, match="interrupted format"):
+            evaluation.aggregate_evaluations([run], mirror, expected_candidates=rows, reference_results=not old_compact)
+    previous = artifact_versions.committed_version(logical)
+    if old_compact:
+        assert next(mirror.glob("results.*.superseded.jsonl")).read_bytes() == b'{"stale":true}\n'
+    assert (previous / original_member).read_bytes() == (source / original_member).read_bytes()
+    assert (previous / "summary.json").read_bytes() == b'{}\n'
+    assert evaluation.read_evaluation_results(logical) == expected
+    evaluation.aggregate_evaluations([run], mirror, expected_candidates=rows, reference_results=not old_compact)
+    assert evaluation.read_evaluation_results(logical) == expected
+    assert not (mirror / original_member).exists() and not (mirror / original_member).is_symlink()
+    assert (mirror / other_member).is_file()
+    assert (mirror / "summary.json").read_bytes() == (source / "summary.json").read_bytes()
+
+
+def test_flat_compact_refresh_retains_only_distinct_stale_results(tmp_path):
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.aggregate_results import REFERENCE_NAME
+    from secpo.crsecpo.json_io import sha256
+
+    rows = [candidate()]
+    run, source, mirror = (tmp_path / name for name in ("base", "source", "mirror"))
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), run,
+                   rubric="frozen", generation_config=GenerationConfig())
+    evaluation.aggregate_evaluations([run], source, expected_candidates=rows, reference_results=True)
+    mirror.mkdir()
+    for name in (REFERENCE_NAME, "summary.json", "aggregate_manifest.json"):
+        (mirror / name).write_bytes((source / name).read_bytes())
+    logical = mirror / "results.jsonl"
+    stale = b'{"old":"unique"}\n'
+    logical.write_bytes(stale)
+    saved = mirror / f"results.{sha256(logical)}.superseded.jsonl"
+    evaluation.aggregate_evaluations([run], mirror, expected_candidates=rows, reference_results=True)
+    assert saved.read_bytes() == stale and not logical.exists()
+    # A retry seeing the same stale file retains exactly one copy. A regular
+    # duplicate of the current logical rows can always be regenerated.
+    logical.write_bytes(stale)
+    evaluation.aggregate_evaluations([run], mirror, expected_candidates=rows, reference_results=True)
+    logical.write_bytes(evaluation.read_evaluation_results(logical)[1])
+    evaluation.aggregate_evaluations([run], mirror, expected_candidates=rows, reference_results=True)
+    assert list(mirror.glob("results.*.superseded.jsonl")) == [saved]
+    assert saved.read_bytes() == stale and not logical.exists()
+
+
+def test_aggregates_stream_flat_and_versioned_checkpoint_rows(tmp_path, monkeypatch):
+    from secpo.crsecpo import evaluation
+
+    candidates = [candidate(), candidate(1)]
+    source, flat, full, compact = (tmp_path / name for name in ("original", "flat", "full", "compact"))
+    run_evaluation(candidates, {"base": Backend()}, Backend("judge", judge=True), source,
+                   rubric="frozen", generation_config=GenerationConfig())
+    raw_rows = evaluation.read_evaluation_results(source / "results.jsonl")[0]
+    raw_rows[0]["answer"] = "An exhibit label. " * 1500
+    raw_rows[0]["grade"]["rationale"] = "A label contains text. " * 400
+    raw_rows[-1]["grade"]["refusal"] = None
+    raw_rows[-1]["finish_reason"] = "length"
+    for row in raw_rows:
+        del row["result_sha256"]
+        row["result_sha256"] = evaluation._hash(row)
+    flat.mkdir()
+    (flat / "protocol.json").write_bytes((source / "protocol.json").read_bytes())
+    (flat / "results.jsonl").write_bytes(b"\r\n" + b"\r\n \r\n".join(
+        json.dumps(row, ensure_ascii=True, separators=(", ", " : ")).encode() for row in raw_rows))
+    evaluation._publish_evaluation(source, raw_rows, evaluation.summarize_evaluation(raw_rows))
+    expected = evaluation.read_evaluation_results(source / "results.jsonl")
+    managed_full = tmp_path / "managed-full"
+
+    def reject_full_read(*args):
+        pytest.fail("aggregation materialized a whole ordinary checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evaluation, "read_evaluation_results", reject_full_read)
+        evaluation.aggregate_evaluations([flat], full, expected_candidates=candidates)
+        evaluation.aggregate_evaluations([source], managed_full, expected_candidates=candidates)
+        evaluation.aggregate_evaluations([flat], compact, expected_candidates=candidates, reference_results=True)
+    assert evaluation.read_evaluation_results(managed_full / "results.jsonl") == expected
+    assert evaluation.read_evaluation_results(full / "results.jsonl") == expected
+    assert evaluation.read_aggregate_reference(compact)["sources"][0]["canonical"] is False
+    assert evaluation.read_evaluation_results(compact / "results.jsonl") == expected
+    assert (compact / "summary.json").read_bytes() == (full / "summary.json").read_bytes()
+
+
+def test_compact_aggregation_rejects_tampered_checkpoint_summary(tmp_path):
+    from secpo.crsecpo import evaluation
+
+    rows = [candidate()]
+    run = tmp_path / "base"
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), run,
+                   rubric="frozen", generation_config=GenerationConfig())
+    (run / "summary.json").write_text("{}")
+    output = tmp_path / "aggregate"
+    with pytest.raises(ValueError, match="corrupt committed"):
+        evaluation.aggregate_evaluations([run], output, expected_candidates=rows, reference_results=True)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("varying", [False, True])
+def test_multiple_transition_intervals_use_the_original_family_draws(varying):
+    import random
+
+    from secpo.crsecpo.evaluation import _clustered_intervals
+
+    rows = [{"family_id": i // 2, "up": int(i % 5 == 0), "down": int(i % 7 == 0),
+             "total": 1 + (i % 3 if varying else 0)} for i in range(160)]
+    for row in rows:
+        row["diff"] = row["up"] - row["down"]
+    fields = ("up", "down", "diff")
+    reports = _clustered_intervals(rows, fields, denominator="total", seed=17, replicates=213)
+    # Independent scalar bootstrap, including multiple rows per source family.
+    for field in fields:
+        pairs = [(a[field] + b[field], a["total"] + b["total"]) for a, b in zip(rows[::2], rows[1::2])]
+        rng = random.Random(17)
+        draws = []
+        for _ in range(213):
+            numerators, denominators = zip(*rng.choices(pairs, k=len(pairs)))
+            draws.append(sum(numerators) / sum(denominators))
+        draws.sort()
+        assert reports[field]["ci95"] == [draws[int(.025 * 212)], draws[int(.975 * 212)]]
+
+
+def test_standalone_aggregate_commits_staged_archived_input_without_copying(tmp_path, monkeypatch):
+    import gzip
+    from pathlib import Path
+    from secpo.crsecpo import evaluation
+
+    candidates = [candidate()]
+    run, flat, out = (tmp_path / name for name in ("base", "flat", "aggregate"))
+    run_evaluation(candidates, {"base": Backend()}, Backend("judge", judge=True), run,
+                   rubric="frozen", generation_config=GenerationConfig())
+    expected = (run / "results.jsonl").read_bytes()
+    flat.mkdir()
+    (flat / "protocol.json").write_bytes((run / "protocol.json").read_bytes())
+    (flat / "results.jsonl.gz").write_bytes(gzip.compress(expected))
+
+    replace = evaluation.os.replace
+    spools = []
+
+    def track_rename(src, dst):
+        if Path(src).name == "pending.jsonl":
+            spools.append((Path(src), Path(src).stat().st_ino))
+        return replace(src, dst)
+
+    monkeypatch.setattr(evaluation.os, "replace", track_rename)
+    evaluation.aggregate_evaluations([flat], out, expected_candidates=candidates)
+    assert (out / "results.jsonl").read_bytes() == expected
+    spool, inode = spools[0]
+    assert (out / "results.jsonl").stat().st_ino == inode and not spool.exists()
+    # A killed writer may leave its uncommitted spool. The next full run
+    # acquires the same lock and replaces that file before processing inputs.
+    spool.write_bytes(b"unfinished aggregate\n")
+    evaluation.aggregate_evaluations([flat], out, expected_candidates=candidates)
+    assert not spool.exists() and not spools[1][0].exists()
+    assert (out / "results.jsonl").read_bytes() == expected
+
+
+def test_compact_generation_snapshots_full_responses_without_copying_tokens(tmp_path, monkeypatch):
+    from secpo.crsecpo import evaluation, inference
+
+    class TokenBackend(BatchBackend):
+        def __call__(self, request):
+            return {**super().__call__(request), "generated_token_ids": list(range(300, 700))}
+
+    original_copy = inference.deepcopy
+
+    def check_copy(value):
+        if isinstance(value, dict) and "generated_token_ids" in value:
+            pytest.fail("completed generation token arrays should stay in the journal")
+        return original_copy(value)
+
+    monkeypatch.setattr(inference, "deepcopy", check_copy)
+    model, judge = TokenBackend(), Backend("judge", judge=True)
+    options = dict(rubric="frozen", generation_config=GenerationConfig())
+    rows = [candidate(target="Describe the museum.", source="List the galleries.")]
+    compact, inline = tmp_path / "compact", tmp_path / "inline"
+    run_evaluation(rows, {"base": model}, judge, compact, defer_grading=True, **options)
+    path = compact / "test_answers.json"
+    snapshot = path.read_bytes()
+    entries = load_json_records(next(compact.glob("generation_*.jsonl")))
+    expected_refs = [{"request_id": row["request_id"], "sha256": evaluation._hash(row["response"])}
+                     for row in entries]
+    assert json.loads(snapshot)["completion_refs"] == expected_refs
+    run_evaluation(rows, {"base": model}, judge, compact, defer_grading=True, **options)
+    assert path.read_bytes() == snapshot and len(model.calls) == 2 and not judge.calls
+
+    expected = run_evaluation(rows, {"base": model}, judge, inline, **options)
+    assert evaluation.grade_deferred_evaluation(compact, judge) == expected
+    assert (compact / "results.jsonl").read_bytes() == (inline / "results.jsonl").read_bytes()
+
+    repair = tmp_path / "repair"
+    monkeypatch.setattr(evaluation, "read_evaluation_results",
+                        lambda _: pytest.fail("a regular repair source should stream its results"))
+    calls = len(model.calls), len(judge.calls)
+    assert run_evaluation(rows, {"base": model}, judge, repair, adopt_from=inline, **options) == expected
+    assert (len(model.calls), len(judge.calls)) == calls
+    assert (repair / "results.jsonl").read_bytes() == (inline / "results.jsonl").read_bytes()
+
+
+def test_deferred_grading_verifies_tokens_before_dropping_them(tmp_path):
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+
+    path = tmp_path / "validation"
+    judge = Backend("judge", judge=True)
+    run_evaluation([candidate(split="validation")], {"validation": Backend()}, judge, path,
+                   rubric="frozen", generation_config=GenerationConfig(), validation=True, defer_grading=True)
+    journal = next(path.glob("generation_*.jsonl"))
+    entries = load_json_records(journal)
+    entries[0]["response"]["generated_token_ids"] = [515, 820]
+    atomic_write_jsonl(entries, journal)
+    snapshot = path / "validation_answers.json"
+    batch = json.loads(snapshot.read_bytes())
+    # Keep the journal pin current while leaving the original response pin
+    # intact. Rendered answer text alone cannot detect this change.
+    batch["journal_sha256"] = evaluation.sha256(journal)
+    del batch["payload_sha256"]
+    batch["payload_sha256"] = evaluation._hash(batch)
+    snapshot.write_text(json.dumps(batch))
+    with pytest.raises(ValueError, match="differs from its journal reference"):
+        grade_deferred_validation(path, judge)
+    assert not judge.calls and not (path / "results.jsonl").exists()
+
+
+def test_projected_grader_preserves_legacy_embedded_completions(tmp_path):
+    import shutil
+    from secpo.crsecpo import evaluation
+
+    compact, legacy = tmp_path / "compact", tmp_path / "legacy"
+    judge = Backend("judge", judge=True)
+    run_evaluation([candidate(split="validation")], {"validation": Backend()}, judge, compact,
+                   rubric="frozen", generation_config=GenerationConfig(), validation=True, defer_grading=True)
+    shutil.copytree(compact, legacy)
+    snapshot = legacy / "validation_answers.json"
+    batch = json.loads(snapshot.read_bytes())
+    batch["completions"] = evaluation.load_validation_snapshot(legacy)["completions"]
+    del batch["completion_refs"], batch["payload_sha256"]
+    batch["payload_sha256"] = evaluation._hash(batch)
+    snapshot.write_text(json.dumps(batch))
+    assert grade_deferred_validation(legacy, judge) == grade_deferred_validation(compact, judge)
+    assert (legacy / "results.jsonl").read_bytes() == (compact / "results.jsonl").read_bytes()
+    assert judge.calls[0] == judge.calls[1]
+
+
+@pytest.mark.parametrize("engine", ["hf", "vllm"])
+def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_path, monkeypatch, engine):
+    import runpy
+    from pathlib import Path
+    from secpo.crsecpo import evaluation
+    from secpo.crsecpo.inference import ADAPTER_IDENTITY_VERSION, VLLMBackend, adapter_content_sha256
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+
+    checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/experiment/_count_failed.py"))
+    adapter = tmp_path / "trained"
+    adapter.mkdir()
+    model = Backend("fixture-base")
+    model.spec = ModelSpec("fixture-base", "a" * 40, "fixture-base", "a" * 40)
+    spec = model.spec.to_dict()
+    manifest = {"schema_version": "crsecpo-training-manifest-v1", "method": "sft",
+        "model_name_or_path": spec["model_id"], "model_revision": spec["model_revision"],
+        "input_sha256": "b" * 64, "ordered_ids": ["one", "two"], "rows": 2, "seed": 42, "max_length": 4096,
+        "common_selection": {"schema_version": "crsecpo-selection-v1", "output_sha256": "b" * 64,
+                             "ordered_ids": ["one", "two"], "selected_counts": {"harmful": 1, "benign": 1}},
+        "training_config": {"num_train_epochs": 1}}
+    (adapter / "training_manifest.json").write_text(json.dumps(manifest))
+    (adapter / "trainer_state.json").write_text(json.dumps({"epoch": 1, "global_step": 2, "max_steps": 2}))
+    (adapter / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": spec["model_id"], "r": 4}))
+    (adapter / "adapter_model.safetensors").write_bytes(b"fixture weights")
+    config = {"model": spec, "adapter_path": str(adapter)}
+    engine_fields = {"engine": "vllm", "schema_version": "fixture-vllm", "dtype": "bfloat16",
+                     "max_model_len": 8192, "sampling_defaults": {}}
+    if engine == "vllm":
+        config["generation_backend"] = engine
+        def identity_for(spec, *, dtype, max_model_len):
+            return {**engine_fields, "dtype": dtype, "max_model_len": max_model_len}
+        monkeypatch.setattr(VLLMBackend, "identity_for", staticmethod(identity_for))
+    stamp = {"schema_version": ADAPTER_IDENTITY_VERSION, "adapter_sha256": adapter_content_sha256(adapter)}
+    evidence = evaluation._validate_checkpoint_config(config, "sft")
+    model.fingerprint = {**(stamp if engine == "hf" else {**engine_fields, "adapter": stamp}), **evidence}
+    cfg, applied = tmp_path / "config.json", tmp_path / "applied.json"
+    applied.write_text(json.dumps(config))
+    cfg.write_bytes(applied.read_bytes())
+    split = tmp_path / "split.jsonl"
+    candidates = [candidate()]
+    atomic_write_jsonl(candidates, split)
+    out = tmp_path / "evaluation"
+    run_evaluation(candidates, {"sft": model}, Backend("judge", judge=True), out,
+                   rubric="frozen", generation_config=GenerationConfig())
+    result = out / "results.jsonl"
+
+    def ready():
+        return checks["verified_status"](result, "sft", split, cfg, applied)
+
+    content = result.resolve()
+    open_file = Path.open
+    reads = []
+    def observe(path, *args, **kwargs):
+        if path == content:
+            reads.append(path)
+        return open_file(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", observe)
+        assert ready() == (0, GenerationConfig().max_new_tokens)
+    assert reads == [content]
+
+    moved = tmp_path / "relocated"
+    adapter.rename(moved)
+    config["adapter_path"] = str(moved)
+    cfg.write_text(json.dumps(config))
+    assert ready()[0] == 0
+    for name in ("adapter_model.safetensors", "training_manifest.json", "trainer_state.json"):
+        source = moved / name
+        original = source.read_bytes()
+        source.write_bytes(original + b" ")
+        with pytest.raises(checks["CheckpointMismatch"], match="differs from its published identity"):
+            ready()
+        source.write_bytes(original)
+        assert ready()[0] == 0
+    cfg.write_text(json.dumps({**config, "seed": 13}))
+    with pytest.raises(ValueError, match="differs from the applied config"):
+        ready()
+    cfg.write_text(json.dumps(config))
+    # Unsupported historical stamps cannot be equated to today's content digest.
+    proto = evaluation._verify_protocol(out)
+    recorded = proto["checkpoints"]["sft"]["backend_identity"]
+    (recorded if engine == "hf" else recorded["adapter"])["schema_version"] = "legacy-adapter"
+    del proto["protocol_sha256"]
+    proto["protocol_sha256"] = evaluation._hash(proto)
+    (out / "protocol.json").write_text(json.dumps(proto))
+    with pytest.raises(checks["CheckpointMismatch"], match="differs from its published identity"):
+        ready()

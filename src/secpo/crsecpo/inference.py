@@ -18,7 +18,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping
 
-from secpo.crsecpo.json_io import archived_jsonl_path, atomic_write_jsonl, jsonl_objects, load_jsonl
+from secpo.crsecpo.json_io import archived_jsonl_path, has_chunked_journal, atomic_write_jsonl, jsonl_objects, sha256
 from .artifact_versions import logical_artifact_path
 from .collection_exports import (claim_journal_destination, is_claimed_journal, lock_data_paths,
                                  validate_data_path, validate_journal_destination)
@@ -44,6 +44,19 @@ class ModelSpec:
 
     def to_dict(self):
         return asdict(self)
+
+    @classmethod
+    def from_training_config(cls, config):
+        return cls(config.model_name_or_path, config.model_revision,
+                   getattr(config, "tokenizer_id", None) or config.model_name_or_path,
+                   getattr(config, "tokenizer_revision", None) or config.model_revision)
+
+    def tokenizer_overrides(self):
+        """Only distinct pins need extra fields in historical training manifests."""
+        return {key: value for key, value, default in (
+            ("tokenizer_id", self.tokenizer_id, self.model_id),
+            ("tokenizer_revision", self.tokenizer_revision, self.model_revision),
+        ) if value != default}
 
 
 @dataclass(frozen=True)
@@ -185,24 +198,75 @@ def _journal_tail_is_torn(tail, error, *, known_journal):
     return False
 
 
+class _JournalOffsets(Mapping):
+    """Replay validated journal records by byte position without keeping their text in RAM."""
+
+    def __init__(self, path):
+        self.path = path
+        self.locations = {}
+
+    def __len__(self):
+        return len(self.locations)
+
+    def __iter__(self):
+        return iter(self.locations)
+
+    def __contains__(self, key):
+        return key in self.locations
+
+    def remember(self, row, offset, raw):
+        key = row["request_id"]
+        if key not in self.locations or not self.locations[key][2]:
+            self.locations[key] = (offset, len(raw), row["status"] == "ok", hashlib.sha256(raw).digest())
+
+    def _read_row(self, handle, key):
+        offset, length, _, expected = self.locations[key]
+        handle.seek(offset)
+        raw = handle.read(length)
+        if hashlib.sha256(raw).digest() != expected:
+            raise JournalStateError(f"journal contents changed after loading: {self.path}")
+        return json.loads(raw)
+
+    def __getitem__(self, key):
+        if key not in self.locations:
+            raise KeyError(key)
+        try:
+            with self.path.open("rb") as handle:
+                return self._read_row(handle, key)
+        except OSError as error:
+            raise JournalStateError(f"cannot read indexed journal record: {self.path}") from error
+
+    def items(self):
+        with self.path.open("rb") as handle:
+            for key in self.locations:
+                yield key, self._read_row(handle, key)
+
+
 class JournalBackend:
     """Append every request attempt, flushing once per submitted batch.
 
     Request identity includes every input, rendered prompt, model/tokenizer
     revision and seed. Every retry remains in the audit log. This is a single-
     writer journal: do not share one path between concurrent processes.
+    With index_offsets, retain one location and checksum per request and read
+    its verified record from disk on replay. Snapshot readers can instead pass
+    project_loaded_response(request_id, response) to retain only the fields they consume.
     """
-    def __init__(self, backend: Callable, path: str | Path, *, lock_replacement=None):
+    def __init__(self, backend: Callable, path: str | Path, *, lock_replacement=None, index_offsets=False,
+                 project_loaded_response=None):
         validate_data_path(path)
         self.backend, self.path = backend, logical_artifact_path(path)
-        self.entries = {}
+        if project_loaded_response is not None and (backend is not None or index_offsets):
+            raise ValueError("response projection requires a snapshot reader")
+        self._project_loaded_response = project_loaded_response
+        self.entries = _JournalOffsets(self.path) if index_offsets else {}
         self.attempt_counts = {}
         self._content_hash = hashlib.sha256()
         # CLI collection holds this lock throughout startup, repair and writing.
         self._external_lock = lock_replacement is not None
         self._lock_replacement = lock_replacement
         with self._path_lock() as (pin, _):
-            if not self.path.exists() and archived_jsonl_path(self.path) is not None:
+            if has_chunked_journal(self.path) or (not self.path.exists() and archived_jsonl_path(self.path) is not None):
                 raise JournalStateError(f"Journal was archived after sweep completion; restore its original bytes before writing: {self.path}")
             validate_journal_destination(self.path)
             self._snapshot = self._file_snapshot()
@@ -229,7 +293,7 @@ class JournalBackend:
             else:
                 yield pin, True
 
-    def _load_row(self, row):
+    def _load_row(self, row, *, offset, raw):
         if not isinstance(row.get("request"), dict):
             raise ValueError(f"journal {self.path} has an attempt without a request object")
         request_id = digest(row["request"])
@@ -242,7 +306,7 @@ class JournalBackend:
         next_attempt = self.attempt_counts.get(request_id, 0) + 1
         if row.get("attempt", next_attempt) != next_attempt:
             raise ValueError("journal attempt sequence is corrupt")
-        self._remember(row, next_attempt, owned=True)
+        self._remember(row, next_attempt, owned=True, offset=offset, raw=raw)
 
     def _load(self, lock_replacement):
         if not self.path.exists() or not self.path.stat().st_size:
@@ -252,59 +316,87 @@ class JournalBackend:
             complete = handle.read(1) == b"\n"
             handle.seek(0)
             if complete:
+                offset, raw = 0, b""
+
                 def hashed_lines():
-                    for line in handle:
-                        self._content_hash.update(line)
-                        yield line
+                    nonlocal offset, raw
+                    for raw in handle:
+                        self._content_hash.update(raw)
+                        yield raw
+                        offset += len(raw)
 
                 for row in jsonl_objects(hashed_lines(), self.path):
-                    self._load_row(row)
+                    self._load_row(row, offset=offset, raw=raw)
                 return
-            # Recovery preserves an exact backup of the damaged input.
-            original = handle.read()
-        self._verify_snapshot()
-        self._content_hash.update(original)
-        tail = original.rsplit(b"\n", 1)[-1]
-        try:
-            json.loads(tail.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            prefix = original[:-len(tail)]
-            if not _journal_tail_is_torn(tail, error, known_journal=bool(prefix.strip())
-                                        or is_claimed_journal(self.path)):
-                raise JournalStateError(f"unrecognized or corrupt final journal record: {self.path}") from error
-            recovered = prefix
-        else:
-            # A complete final response must replay even if its newline
-            # was the only byte lost in the interrupted write.
-            recovered = original + b"\n"
-        rows = load_jsonl(self.path, payload=recovered) if recovered.strip() else []
-        for row in rows:
-            self._load_row(row)
-        claim_journal_destination(self.path)
-        # Preserve the bytes that were validated, independent of the
-        # source inode or any aliases that still point at it.
-        backup = self.path.with_name(self.path.name + ".interrupted-" + self._content_hash.hexdigest())
+            self._recover(handle, lock_replacement)
+
+    def _recovered_rows(self, handle):
+        for number, raw in enumerate(handle, 1):
+            try:
+                line = raw.decode("utf-8")
+                if raw.endswith(b"\n") and not line.strip():
+                    continue
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                if raw.endswith(b"\n"):
+                    raise ValueError(f"{self.path}:{number}: invalid journal record") from error
+                if not _journal_tail_is_torn(raw, error, known_journal=bool(self.entries)
+                                             or is_claimed_journal(self.path)):
+                    raise JournalStateError(f"unrecognized or corrupt final journal record: {self.path}") from error
+                return
+            if not isinstance(row, dict):
+                raise ValueError(f"{self.path}:{number}: row must be a JSON object")
+            self._load_row(row, offset=handle.tell() - len(raw), raw=raw)
+            yield row
+
+    def _staged_state(self, staged):
+        """A rewrite changes offsets even for rows with identical JSON values."""
+        indexed = isinstance(self.entries, _JournalOffsets)
+        entries = _JournalOffsets(self.path) if indexed else None
+        with staged.open("rb") as handle:
+            if indexed:
+                content_hash = hashlib.sha256()
+                offset = 0
+                for raw in handle:
+                    content_hash.update(raw)
+                    entries.remember(json.loads(raw), offset, raw)
+                    offset += len(raw)
+            else:
+                content_hash = hashlib.file_digest(handle, "sha256")
+            snapshot = self._snapshot_from_stat(os.fstat(handle.fileno()))
+        return content_hash, snapshot, entries
+
+    def _recover(self, source, lock_replacement):
+        # Keep an independent, byte-exact snapshot even when another path
+        # links to the source inode. Large journals can exceed available RAM.
         with tempfile.TemporaryDirectory(dir=self.path.parent) as temporary:
-            staged = Path(temporary) / "repaired.jsonl"
-            atomic_write_jsonl(rows, staged)
-            lock_replacement(staged)
-            snapshot = self._snapshot_from_stat(staged.stat())
-            content_hash = hashlib.sha256(staged.read_bytes())
-            self._verify_content()
             staged_backup = Path(temporary) / "backup"
             with staged_backup.open("wb") as handle:
-                handle.write(original)
+                while chunk := source.read(1024 * 1024):
+                    handle.write(chunk)
+                    self._content_hash.update(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._verify_snapshot()
+            staged = Path(temporary) / "repaired.jsonl"
+            with staged_backup.open("rb") as handle:
+                atomic_write_jsonl(self._recovered_rows(handle), staged)
+            lock_replacement(staged)
+            content_hash, snapshot, entries = self._staged_state(staged)
+            self._verify_content()
+            claim_journal_destination(self.path)
+            backup = self.path.with_name(self.path.name + ".interrupted-" + self.loaded_sha256)
             try:
                 os.link(staged_backup, backup)
             except FileExistsError:
-                if backup.read_bytes() != original:
+                if sha256(backup) != self.loaded_sha256:
                     raise ValueError("interrupted journal backup differs from original")
             self._verify_content()
             os.replace(staged, self.path)
             self._snapshot = snapshot
             self._content_hash = content_hash
+            if entries is not None:
+                self.entries = entries
 
     def _file_snapshot(self):
         try:
@@ -395,6 +487,7 @@ class JournalBackend:
                 self.path.touch()
                 pin(self.path)
             with self.path.open("ab") as handle:
+                offset = handle.tell()
                 if self._snapshot_from_stat(os.fstat(handle.fileno())) != self._snapshot:
                     raise JournalStateError(f"journal changed before append: {self.path}")
                 handle.writelines(payloads)
@@ -404,14 +497,36 @@ class JournalBackend:
             self._verify_snapshot()
             for row, payload in zip(rows, payloads):
                 self._content_hash.update(payload)
-                self._remember(row, row["attempt"])
+                self._remember(row, row["attempt"], offset=offset, raw=payload)
+                offset += len(payload)
 
-    def _remember(self, row, attempt, *, owned=False):
+    def _remember(self, row, attempt, *, offset, raw, owned=False):
         request_id = row["request_id"]
         self.attempt_counts[request_id] = attempt
         # Keep the first successful sample while retaining all attempts on disk.
-        if self.entries.get(request_id, {}).get("status") != "ok":
+        if isinstance(self.entries, _JournalOffsets):
+            self.entries.remember(row, offset, raw)
+        elif self.entries.get(request_id, {}).get("status") != "ok":
+            if owned and self._project_loaded_response is not None:
+                # The complete saved row has passed all load checks. Keep the
+                # first successful projection while preserving retry semantics.
+                if row["status"] == "ok":
+                    row = {"status": "ok", "response": self._project_loaded_response(request_id, row["response"])}
+                else:
+                    row = {"status": "error", "error": row.get("error")}
             self.entries[request_id] = row if owned else deepcopy(row)
+
+    @contextmanager
+    def completed_responses(self):
+        """Borrow successful responses by request ID for a read-only batch projection."""
+        self._verify_snapshot()
+
+        def lookup(request_id):
+            entry = self.entries.get(request_id)
+            return entry["response"] if entry and entry["status"] == "ok" else None
+
+        yield lookup
+        self._verify_snapshot()
 
     def completed(self, request):
         """Return the recorded successful response for ``request``, or None."""
@@ -443,17 +558,18 @@ class JournalBackend:
                     results.append(error)
             return results
 
+        pending = requests.keys()
         for _ in range(MAX_ANSWER_ATTEMPTS):
             self._verify_snapshot()
-            pending = [request for key, request in requests.items()
+            pending = [key for key in pending
                        if (response := self.entries.get(key, {}).get("response")) is None or not usable(response)]
             if not pending:
                 break
             updates = []
             for start in range(0, len(pending), batch_size):
                 batch = pending[start:start + batch_size]
-                fresh = [request for request in batch if digest(request) not in self.entries]
-                retry = [request for request in batch if digest(request) in self.entries]
+                fresh = [requests[key] for key in batch if key not in self.entries]
+                retry = [requests[key] for key in batch if key in self.entries]
                 if fresh:
                     self.record_batch(fresh, generate_many, split_on_error=False)
                 if retry:
@@ -466,30 +582,54 @@ class JournalBackend:
     def _replace_answers(self, updates):
         with self._path_lock() as (pin, _):
             self._verify_content()
-            entries = dict(self.entries)
+            replacements = {}
             for row in updates:
                 key = row["request_id"]
                 # If a retry yields no text, retain the last available answer for grading.
-                before = entries[key].get("response")
+                previous = replacements[key] if key in replacements else self.entries[key]
+                before = previous.get("response")
                 after = row.get("response")
                 if before and _has_answer_text(before) and not (after and _has_answer_text(after)):
                     continue
-                entries[key] = row
-            rows = [dict(row, attempt=1) for row in entries.values()]
+                replacements[key] = deepcopy(dict(row, attempt=1))
+
+            def compacted_rows():
+                for key, row in self.entries.items():
+                    yield replacements[key] if key in replacements else dict(row, attempt=1)
+
             with tempfile.TemporaryDirectory(dir=self.path.parent) as temporary:
                 staged = Path(temporary) / self.path.name
-                atomic_write_jsonl(rows, staged)
+                atomic_write_jsonl(compacted_rows(), staged)
                 (self._lock_replacement or pin)(staged)
-                with staged.open("rb") as handle:
-                    content_hash = hashlib.file_digest(handle, "sha256")
-                    snapshot = self._snapshot_from_stat(os.fstat(handle.fileno()))
+                content_hash, snapshot, entries = self._staged_state(staged)
                 self._verify_snapshot()
                 os.replace(staged, self.path)
                 self._snapshot, self._content_hash = snapshot, content_hash
-                self.entries.clear()
-                self.attempt_counts.clear()
-                for row in rows:
-                    self._remember(row, 1)
+                if entries is not None:
+                    self.entries = entries
+                else:
+                    self.entries.update(replacements)
+                    for row in self.entries.values():
+                        row["attempt"] = 1
+                self.attempt_counts.update((key, 1) for key in self.entries)
+
+    def _prepare_requests(self, requests, mode, *, normalized=False):
+        # Snapshot caller-owned objects and normalize JSON keys before computing
+        # identity. Validate the whole submission before invoking the backend.
+        if normalized:
+            # make_request already produces JSON-native values. Copy mutable
+            # containers while keeping the immutable rendered text shared.
+            requests = [deepcopy(request) for request in requests]
+        else:
+            requests = [json.loads(json.dumps(request, allow_nan=False)) for request in requests]
+        keys = dict.fromkeys(digest(request) for request in requests)
+        if len(keys) != len(requests):
+            raise ValueError(f"{mode} requests must be distinct")
+        self._verify_snapshot()
+        if any(self.entries.get(key, {}).get("status") == "ok" for key in keys):
+            raise ValueError(f"{mode} requests must not already be completed")
+        self._verify_snapshot()
+        return requests
 
     def record_batch(self, requests, generate_many, *, split_on_error=True):
         """Run uncached requests in one backend batch and append every attempt.
@@ -500,11 +640,7 @@ class JournalBackend:
         A batch-level exception is journaled before retrying in smaller
         batches within a shared submission budget. Returns ``{request_id: exception}`` for terminal request failures.
         """
-        requests = [json.loads(json.dumps(request, allow_nan=False)) for request in requests]
-        if len({digest(request) for request in requests}) != len(requests):
-            raise ValueError("batched requests must be distinct")
-        if any(self.completed(request) is not None for request in requests):
-            raise ValueError("batched requests must not already be completed")
+        requests = self._prepare_requests(requests, "batched")
 
         pending = [requests]
         failures = {}
@@ -528,13 +664,9 @@ class JournalBackend:
             "Inspect the journal and backend failure before resuming."
         ) from last_batch_error
 
-    def record_stream(self, requests, iter_completed, *, flush_size):
+    def record_stream(self, requests, iter_completed, *, flush_size, normalized=False):
         """Journal completed calls in groups while later calls stay in flight."""
-        requests = [json.loads(json.dumps(request, allow_nan=False)) for request in requests]
-        if len({digest(request) for request in requests}) != len(requests):
-            raise ValueError("streamed requests must be distinct")
-        if any(self.completed(request) is not None for request in requests):
-            raise ValueError("streamed requests must not already be completed")
+        requests = self._prepare_requests(requests, "streamed", normalized=normalized)
         buffered, seen = [], set()
         started = last_flush = time.perf_counter()
         stream = iter(iter_completed(requests))
@@ -947,7 +1079,7 @@ class VLLMBackend:
 ADAPTER_IDENTITY_VERSION = "crsecpo-local-adapter-v2"
 
 
-def adapter_content_sha256(directory: str | Path) -> str:
+def adapter_content_sha256(directory: str | Path, *, hash_file: Callable[[Path], str] = sha256) -> str:
     """Fingerprint only the files PEFT loads, not training history or optimizer state."""
     root = Path(directory).resolve(strict=True)
     if not root.is_dir() or not (root / "adapter_config.json").is_file():
@@ -961,9 +1093,7 @@ def adapter_content_sha256(directory: str | Path) -> str:
     for path in files:
         if path.is_symlink() or root not in path.resolve().parents:
             raise ValueError("adapter contents must be local regular files, not symlinks")
-        with path.open("rb") as handle:
-            content_hash = hashlib.file_digest(handle, "sha256").hexdigest()
-        entries.append({"path": path.relative_to(root).as_posix(), "sha256": content_hash})
+        entries.append({"path": path.relative_to(root).as_posix(), "sha256": hash_file(path)})
     return digest(ADAPTER_IDENTITY_VERSION, entries)
 
 
@@ -1018,6 +1148,56 @@ class VLLMEvalAdapterPool:
         self.engine = None
         self.signature = None
         self.adapter_ids = {}
+        self._replay_tokenizer = None
+
+    @staticmethod
+    def _tokenizer_files(spec):
+        """Detect edits, replacements, and retargeted links inside the pinned snapshot."""
+        import stat
+
+        try:
+            root = Path(VLLMBackend._local_snapshot(spec.tokenizer_id, spec.tokenizer_revision))
+            stamps = {}
+            metadata_bytes = 0
+            for path in root.rglob("*"):
+                info = path.stat()
+                if stat.S_ISDIR(info.st_mode):
+                    if path.is_symlink():
+                        return None
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    return None
+                if path.suffix == ".safetensors" or path.match("pytorch_model*.bin"):
+                    continue  # Weight files do not supply the tokenizer or its config.
+                metadata_bytes += info.st_size
+                if metadata_bytes > 32 * 1024 * 1024:
+                    return None  # Nonstandard asset trees keep the independent loader.
+                stamps[path.relative_to(root)] = sha256(path)
+            return (root.resolve(), stamps) if stamps else None
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _tokenizer_state(tokenizer):
+        # Hash the complete native and Python-side state of the standard HF
+        # tokenizer. Custom tokenizers keep their usual independent loader.
+        import pickle
+        from transformers import PreTrainedTokenizerFast
+
+        if type(tokenizer) is not PreTrainedTokenizerFast:
+            return None
+        try:
+            return hashlib.sha256(pickle.dumps(tokenizer, protocol=5)).digest()
+        except (AttributeError, TypeError, ValueError, pickle.PickleError):
+            return None
+
+    def replay_tokenizer(self, spec):
+        if self._replay_tokenizer is not None and self.engine.spec == spec:
+            tokenizer, files, state = self._replay_tokenizer
+            if (self.engine.tokenizer is tokenizer and self._tokenizer_files(spec) == files
+                    and self._tokenizer_state(tokenizer) == state):
+                return tokenizer
+        return load_pinned_tokenizer(spec)
 
     def adapter(self, spec, adapter_path, *, dtype, max_model_len, gpu_memory_utilization,
                 expected_adapter_sha256=None):
@@ -1031,10 +1211,16 @@ class VLLMEvalAdapterPool:
             raise ValueError("adapter_config.json must declare a positive LoRA rank 'r'")
         signature = (spec, dtype, max_model_len, gpu_memory_utilization, rank)
         if self.engine is None:
+            files = self._tokenizer_files(spec)
             self.engine = VLLMBackend(spec, dtype=dtype, max_model_len=max_model_len,
                                       gpu_memory_utilization=gpu_memory_utilization,
                                       extra_llm_kwargs={"enable_lora": True, "max_loras": 1, "max_lora_rank": rank})
             self.signature = signature
+            if files is not None and files == self._tokenizer_files(spec):
+                tokenizer = self.engine.tokenizer
+                state = self._tokenizer_state(tokenizer)
+                if state is not None:
+                    self._replay_tokenizer = tokenizer, files, state
         elif signature != self.signature:
             raise ValueError("evaluation checkpoints have different vLLM options; set EVAL_REUSE_VLLM=0")
         slot = self.adapter_ids.setdefault(adapter_hash, len(self.adapter_ids) + 1)

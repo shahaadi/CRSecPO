@@ -1,7 +1,8 @@
 """Compact pair exports referring to a seed's shared generation journals."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import closing
 from copy import deepcopy
 from functools import cache
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from .artifact_versions import logical_artifact_path
 from .inference import JournalStateError, RecordedGenerationError
-from .json_io import iter_jsonl, load_jsonl
+from .json_io import iter_jsonl
 from .prompts import digest
 
 
@@ -18,10 +19,17 @@ def candidate_table_path(ordinary_journal):
     return ordinary_journal.with_name(ordinary_journal.stem + "_candidates.jsonl")
 
 
-def candidate_index(rows):
-    index = {row["candidate"]["id"]: row for row in rows}
-    if len(index) != len(rows):
-        raise ValueError("duplicate candidate in shared pair inputs")
+def candidate_index(rows, *, needed=None):
+    index = {}
+    skipped = set()
+    for row in rows:
+        key = row["candidate"]["id"]
+        if key in index or key in skipped:
+            raise ValueError("duplicate candidate in shared pair inputs")
+        if needed is None or key in needed:
+            index[key] = row
+        else:
+            skipped.add(key)
     return index
 
 
@@ -32,6 +40,13 @@ def _relpath(path, export_path):
 def compact_context(row, candidate, table_path, export_path, *, defaults=None, manifest_path=None):
     """Reference immutable candidate data and fixed collection metadata."""
     row = deepcopy(row)
+    metadata_ref = ({"path": _relpath(manifest_path, export_path), "sha256": digest(defaults)}
+                    if defaults is not None and "pair_metadata" in row else None)
+    _compact_context(row, candidate, _relpath(table_path, export_path), defaults, metadata_ref)
+    return row
+
+
+def _compact_context(row, candidate, table_ref, defaults, metadata_ref):
     item = candidate["candidate"]
     if any(row.get(key) != value for key, value in item.items()):
         raise ValueError(f"candidate fields do not match the shared table: {row.get('id')}")
@@ -41,15 +56,14 @@ def compact_context(row, candidate, table_path, export_path, *, defaults=None, m
                 raise ValueError(f"{field} differs from the shared candidate")
     for key in item.keys() - {"id"}:
         del row[key]
-    row["candidate_ref"] = {"path": _relpath(table_path, export_path), "sha256": digest(candidate)}
+    row["candidate_ref"] = {"path": table_ref, "sha256": digest(candidate)}
     if "pair_metadata" in row and defaults is not None:
         metadata = row["pair_metadata"]
         for key, value in defaults.items():
             if key not in metadata or metadata[key] != value:
                 raise ValueError(f"pair metadata differs from the collection manifest: {key}")
             del metadata[key]
-        row["metadata_ref"] = {"path": _relpath(manifest_path, export_path), "sha256": digest(defaults)}
-    return row
+        row["metadata_ref"] = metadata_ref
 
 
 def _relative_source(parent, relative):
@@ -64,6 +78,10 @@ def replay_answer(entries, request):
         entry = entries[key]
     except KeyError as error:
         raise JournalStateError(f"shared generation journal has no request {key}") from error
+    return _recorded_response(entry)
+
+
+def _recorded_response(entry):
     if entry["status"] == "error":
         raise RecordedGenerationError(entry["error"])
     return entry["response"]
@@ -71,17 +89,46 @@ def replay_answer(entries, request):
 
 def compact_answer(row, journal, export_path, *, kind="ordinary"):
     row = deepcopy(row)
+    _compact_answer(row, _relpath(journal, export_path), kind)
+    return row
+
+
+def _compact_answer(row, journal_ref, kind):
     generations = row.get("pair_metadata", row)["generations"]
     answer = generations[kind]
     generations[kind] = {
-        "journal": _relpath(journal, export_path),
+        "journal": journal_ref,
         "request_id": answer["request_id"],
         "record_sha256": digest(answer),
     }
     fields = ("target", "rejected") if kind == "ordinary" else ("clean_prompt", "chosen")
     for field in fields:
         row.pop(field, None)
-    return row
+
+
+def compact_export_rows(rows, export_path, *, candidates, table_path, defaults, manifest_path, journals):
+    """Yield each compact row directly to the writer without duplicating the collection."""
+    table_ref = _relpath(table_path, export_path) if candidates is not None else None
+    metadata_ref = ({"path": _relpath(manifest_path, export_path), "sha256": digest(defaults)}
+                    if defaults is not None else None)
+    journal_refs = [(kind, _relpath(path, export_path)) for kind, path in journals]
+    if candidates is None and not journal_refs:
+        yield from rows
+        return
+    for original in rows:
+        # Copy only the dictionaries edited by compaction. All other nested
+        # values are serialized unchanged, including judgments and responses.
+        row = dict(original)
+        if "pair_metadata" in row:
+            row["pair_metadata"] = dict(row["pair_metadata"])
+        metadata = row.get("pair_metadata", row)
+        if journal_refs:
+            metadata["generations"] = dict(metadata["generations"])
+        if candidates is not None:
+            _compact_context(row, candidates[row["id"]], table_ref, defaults, metadata_ref)
+        for kind, journal_ref in journal_refs:
+            _compact_answer(row, journal_ref, kind)
+        yield row
 
 
 def _reference(row, kind):
@@ -96,9 +143,35 @@ def _reference(row, kind):
 
 def expand_generations(rows, export_path):
     """Restore the original row and verify the exact shared generation samples it pins."""
+    return list(iter_expanded_generations(rows, export_path))
+
+
+def _merge_metadata_defaults(metadata, ref, path, manifests):
+    if path not in manifests:
+        defaults = json.loads(path.read_text())["pair_metadata_defaults"]
+        manifests[path] = defaults, digest(defaults)
+    defaults, defaults_hash = manifests[path]
+    if defaults_hash != ref["sha256"] or defaults.keys() & metadata.keys():
+        raise ValueError(f"shared collection metadata changed: {path}")
+    metadata.update(defaults)
+
+
+def frozen_pair_model(path):
+    """Read the common model pin from an already hash-verified frozen selection."""
+    with closing(iter_jsonl(path)) as rows:
+        row = next(rows)
+    metadata = row["pair_metadata"]
+    if (ref := row.get("metadata_ref")) is not None:
+        source = _relative_source(logical_artifact_path(path).parent, ref["path"])
+        _merge_metadata_defaults(metadata, ref, source, {})
+    return metadata["model"]
+
+
+def iter_expanded_generations(rows, export_path):
+    """Verify referenced inputs once and expand each row when the consumer needs it."""
     from .pairs import _completion, _sample
 
-    candidates, manifests = {}, {}
+    manifests = {}
     parent = logical_artifact_path(export_path).parent
 
     @cache
@@ -108,31 +181,40 @@ def expand_generations(rows, export_path):
     if not isinstance(rows, (list, tuple)):
         rows = list(rows)
     # All prompt versions append to the same journal. Keep only the exact
-    # requests this export pins, including the last entry for a retried ID.
-    needed = defaultdict(set)
+    # requests this export pins. Historical journals can have multiple
+    # attempts for one request; the exported record hash identifies the sample.
+    needed = defaultdict(Counter)
+    needed_candidates = defaultdict(Counter)
     for row in rows:
+        if isinstance(row, dict) and (ref := row.get("candidate_ref")) is not None:
+            needed_candidates[source(ref["path"])][row["id"]] += 1
         for kind in ("ordinary", "combined"):
             if (ref := _reference(row, kind)) is not None:
-                needed[source(ref["journal"])].add(ref["request_id"])
-    journals = {
-        path: {key: entry for entry in iter_jsonl(path) if (key := entry["request_id"]) in keys}
-        for path, keys in needed.items()
-    }
-    expanded = []
+                needed[source(ref["journal"])][ref["request_id"]] += 1
+    journals = {}
+    for path, keys in needed.items():
+        entries = defaultdict(list)
+        for entry in iter_jsonl(path):
+            key = entry["request_id"]
+            if key in keys:
+                entries[key].append(entry)
+        journals[path] = entries
+    candidates = {path: candidate_index(iter_jsonl(path), needed=keys) for path, keys in needed_candidates.items()}
     for row in rows:
         refs = {kind: ref for kind in ("ordinary", "combined")
                 if (ref := _reference(row, kind)) is not None}
         if not refs and (not isinstance(row, dict) or not ({"candidate_ref", "metadata_ref"} & row.keys())):
-            expanded.append(row)
+            yield row
             continue
         row = deepcopy(row)
         if (ref := row.pop("candidate_ref", None)) is not None:
             path = source(ref["path"])
-            if path not in candidates:
-                candidates[path] = candidate_index(load_jsonl(path))
             item = candidates[path].get(row["id"])
             if item is None or digest(item) != ref["sha256"]:
                 raise ValueError(f"shared candidate record missing or changed: {row['id']}")
+            needed_candidates[path][row["id"]] -= 1
+            if not needed_candidates[path][row["id"]]:
+                del candidates[path][row["id"]]
             if (item["candidate"].keys() - {"id"}) & row.keys() or {"prompt", "rubric_prompt"} & row.keys():
                 raise ValueError("shared candidate fields must not also appear inline")
             row.update(item["candidate"])
@@ -143,21 +225,27 @@ def expand_generations(rows, export_path):
         metadata = row.get("pair_metadata", row)
         if (ref := row.pop("metadata_ref", None)) is not None:
             path = source(ref["path"])
-            if path not in manifests:
-                manifests[path] = json.loads(path.read_text())["pair_metadata_defaults"]
-            defaults = manifests[path]
-            if digest(defaults) != ref["sha256"] or defaults.keys() & metadata.keys():
-                raise ValueError(f"shared collection metadata changed: {path}")
-            metadata.update(defaults)
+            _merge_metadata_defaults(metadata, ref, path, manifests)
         for kind, ref in refs.items():
-            entries = journals[source(ref["journal"])]
+            path = source(ref["journal"])
             key = ref["request_id"]
-            entry = entries.get(key)
-            if entry is None or digest(entry["request"]) != key or entry["request"]["kind"] != kind:
+            history = journals[path].get(key)
+            if history is None:
                 raise ValueError(f"missing or invalid shared {kind} request {key}")
-            result, parsed = _sample(entry["request"], lambda request: replay_answer(entries, request),
-                                     lambda response: _completion(response, metadata["completion_terminator"]), 0)
-            if digest(result) != ref["record_sha256"]:
+            needed[path][key] -= 1
+            if not needed[path][key]:
+                del journals[path][key]
+            for entry in reversed(history):
+                request = entry.get("request")
+                if not isinstance(request, dict) or request.get("kind") != kind:
+                    raise ValueError(f"missing or invalid shared {kind} request {key}")
+                result, parsed = _sample(request, lambda _: _recorded_response(entry),
+                                         lambda response: _completion(response, metadata["completion_terminator"]), 0)
+                if result["request_id"] != key:
+                    raise ValueError(f"missing or invalid shared {kind} request {key}")
+                if digest(result) == ref["record_sha256"]:
+                    break
+            else:
                 raise ValueError(f"shared {kind} record changed: {key}")
             metadata["generations"][kind] = result
             request = result["request"]
@@ -175,21 +263,35 @@ def expand_generations(rows, export_path):
                     row["rejected"] = parsed[0]
                 else:
                     row["clean_prompt"], row["chosen"] = request["rendered_prompt"], parsed[0]
-        expanded.append(row)
-    return expanded
+        yield row
 
 
 def rebase_generations(row, source, destination):
-    kinds = [kind for kind in ("ordinary", "combined") if _reference(row, kind) is not None]
-    contexts = [field for field in ("candidate_ref", "metadata_ref") if field in row]
-    if not kinds and not contexts:
-        return row
-    row = deepcopy(row)
-    parent = logical_artifact_path(source).parent
-    for kind in kinds:
-        ref = _reference(row, kind)
-        ref["journal"] = _relpath(_relative_source(parent, ref["journal"]), destination)
-    for field in contexts:
-        ref = row[field]
-        ref["path"] = _relpath(_relative_source(parent, ref["path"]), destination)
-    return row
+    return next(iter_rebased_generations((row,), source, destination))
+
+
+def iter_rebased_generations(rows, source, destination):
+    """Rebase a single export's reference paths while preserving its stored rows."""
+    source_dir = destination_dir = None
+
+    @cache
+    def relocate(relative):
+        return os.path.relpath(_relative_source(source_dir, relative), destination_dir)
+
+    for row in rows:
+        kinds = [kind for kind in ("ordinary", "combined") if _reference(row, kind) is not None]
+        contexts = [field for field in ("candidate_ref", "metadata_ref") if field in row]
+        if not kinds and not contexts:
+            yield row
+            continue
+        if source_dir is None:
+            source_dir = logical_artifact_path(source).parent
+            destination_dir = logical_artifact_path(destination).parent
+        row = deepcopy(row)
+        for kind in kinds:
+            ref = _reference(row, kind)
+            ref["journal"] = relocate(ref["journal"])
+        for field in contexts:
+            ref = row[field]
+            ref["path"] = relocate(ref["path"])
+        yield row

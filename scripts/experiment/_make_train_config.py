@@ -14,18 +14,21 @@ import json, os
 from pathlib import Path
 
 from secpo.crsecpo.json_io import atomic_write_json
+from secpo.crsecpo.inference import ModelSpec
+from _model_settings import apply_model_settings
 
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
 judge_config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 seed = int(os.environ["SEED"])
 judge_config["seed"] = seed
-judge_model = os.environ["OPENAI_JUDGE_MODEL"].strip()
-if judge_model:
-    judge_config["judge_model"] = {"provider": "openai", "model": judge_model}
 
 out = Path(os.environ["CFG_DIR"]) / "train_experiment.json"
 saved = json.loads(out.read_text()) if out.is_file() else None
+apply_model_settings(judge_config, saved.get("validation_judge_config") if saved else None, training_run=saved)
+policy = ModelSpec(os.environ["MODEL_ID"], os.environ["MODEL_REVISION"],
+                   os.environ.get("TOKENIZER_ID", os.environ["MODEL_ID"]),
+                   os.environ.get("TOKENIZER_REVISION", os.environ["MODEL_REVISION"]))
 
 
 def flag(name, default=False):
@@ -51,6 +54,7 @@ template.update({
     "policy_pair_max_tokens": int(os.environ.get("POLICY_PAIR_MAX_TOKENS", "4096")),
     "model_name_or_path": os.environ["MODEL_ID"],
     "model_revision": os.environ["MODEL_REVISION"],
+    **policy.tokenizer_overrides(),
     # Overridden on the CLI per stage, but must be present and valid here.
     "data_file": str(Path(os.environ["FROZEN_DIR"]) / "train_pairs.jsonl"),
     "eval_data_file": str(Path(os.environ["PAIRS_DIR"]) / "validation_pairs.jsonl"),

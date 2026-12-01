@@ -73,7 +73,8 @@ def test_batch_recovery_budget_preserves_completed_splits(tmp_path):
     assert sum(restored.attempt_counts.values()) == sum(map(len, submitted))
 
 
-def test_journal_replay_preserves_first_success_with_duplicate_attempts(tmp_path):
+@pytest.mark.parametrize("index_offsets", [False, True])
+def test_journal_replay_preserves_first_success_with_duplicate_attempts(tmp_path, index_offsets):
     from secpo.crsecpo.prompts import digest
 
     path = tmp_path / "journal.jsonl"
@@ -85,9 +86,9 @@ def test_journal_replay_preserves_first_success_with_duplicate_attempts(tmp_path
             dict(common, attempt=2, status="ok", response=first),
             dict(common, attempt=3, status="ok", response={"text": "second", "finish_reason": "stop"}),
             dict(common, attempt=4, status="error", error="unavailable")]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    path.write_text("\n" + "\r\n\n".join(json.dumps(row) for row in rows) + "\n")
     before = path.read_bytes()
-    journal = JournalBackend(lambda _: pytest.fail("must not resample"), path)
+    journal = JournalBackend(lambda _: pytest.fail("must not resample"), path, index_offsets=index_offsets)
     assert journal.completed(request) == first
     assert journal(request) == first
     assert journal.attempt_counts[request_id] == 4
@@ -135,7 +136,8 @@ def test_journal_fails_closed_on_corrupted_request_hash(tmp_path):
 
 
 @pytest.mark.parametrize("tail", [b'{"request_id":"unfinished",', b'{"request_id":"split \xe2\x82'])
-def test_torn_final_journal_write_preserves_bytes_and_replays_completed_calls(tmp_path, tail):
+@pytest.mark.parametrize("index_offsets", [False, True])
+def test_torn_final_journal_write_preserves_bytes_and_replays_completed_calls(tmp_path, tail, index_offsets):
     path = tmp_path / "journal.jsonl"
     request = {"kind": "ordinary", "seed": 3}
     answer = {"text": "completed answer", "finish_reason": "stop"}
@@ -149,7 +151,7 @@ def test_torn_final_journal_write_preserves_bytes_and_replays_completed_calls(tm
         calls.append(value)
         return answer
 
-    resumed = JournalBackend(backend, path)
+    resumed = JournalBackend(backend, path, index_offsets=index_offsets)
     assert resumed(request) == answer and calls == []
     assert path.read_bytes() == committed
     backups = list(tmp_path.glob("journal.jsonl.interrupted-*"))
@@ -259,6 +261,42 @@ def test_cached_response_does_not_share_mutable_provenance(tmp_path):
     journal(request)["generated_token_ids"].append(3)
     journal.completed(request)["generated_token_ids"].append(4)
     assert journal(request)["generated_token_ids"] == [1, 2]
+
+
+@pytest.mark.parametrize("index_offsets", [False, True])
+def test_compacted_retry_preserves_successes_and_owns_new_response(tmp_path, index_offsets):
+    journal = JournalBackend(None, tmp_path / "answers.jsonl", index_offsets=index_offsets)
+    requests = [{"seed": seed} for seed in range(2)]
+    stopped = {"text": "done", "finish_reason": "stop", "generated_token_ids": [3]}
+    partial = {"text": "part", "finish_reason": "length", "generated_token_ids": [4]}
+    journal.record_batch(requests, lambda _: [stopped, partial])
+
+    repaired = {"text": "repaired", "finish_reason": "stop", "generated_token_ids": [5]}
+    def backend(request):
+        assert request == requests[1]
+        return repaired
+
+    journal.fill_answers(requests, backend=backend, usable=lambda response: response["finish_reason"] == "stop")
+    repaired["generated_token_ids"].append(6)
+    replay = JournalBackend(None, journal.path)
+    assert journal.completed(requests[0]) == replay.completed(requests[0]) == stopped
+    assert journal.completed(requests[1]) == replay.completed(requests[1])
+    assert replay.completed(requests[1])["generated_token_ids"] == [5]
+    assert list(replay.attempt_counts.values()) == [1, 1]
+
+
+def test_indexed_journal_rejects_same_length_edit_during_replay(tmp_path):
+    import os
+
+    path = tmp_path / "shared.jsonl"
+    request = {"seed": 1}
+    journal = JournalBackend(lambda _: {"text": "first", "finish_reason": "stop"}, path, index_offsets=True)
+    journal(request)
+    stat = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"first", b"alter"))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(ValueError, match="journal contents changed"):
+        journal.completed(request)
 
 
 def test_repair_detects_same_size_source_edit_before_replacing_journal(tmp_path, monkeypatch):
@@ -519,3 +557,163 @@ def test_streamed_jsonl_validates_late_records_and_preserves_unicode(tmp_path):
         list(iter_jsonl(path, payload=b" \r\n\t"))
     with pytest.raises(ValueError, match="could not read input JSONL"):
         list(iter_jsonl(path, payload=b'{"x":"\xff"}'))
+
+
+def test_large_reference_archive_spills_and_verifies_before_yield(tmp_path, monkeypatch):
+    import gzip
+    import hashlib
+    import tempfile
+
+    from secpo.crsecpo import eval_archive
+    from secpo.crsecpo.json_io import iter_jsonl
+
+    answer = "The museum opens at nine. " * 8
+    (tmp_path / "results.jsonl").write_text(json.dumps({"answer": answer}) + "\n")
+    journal = tmp_path / "judge_requests.jsonl"
+    row = {"response": {"text": answer}, "note": "gallery " * 400}
+    journal.write_text((json.dumps(row) + "\n") * 550)
+    archived = tmp_path / "judge_requests.jsonl.refs.gz"
+    assert eval_archive.write_reference_archive(journal, archived, hashlib.sha256(journal.read_bytes()).digest())
+    journal.unlink()
+
+    files = []
+    original = tempfile.TemporaryFile
+    def track_file(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        files.append(handle)
+        return handle
+    monkeypatch.setattr(tempfile, "TemporaryFile", track_file)
+    rows = iter_jsonl(journal)
+    assert next(rows) == row and len(files) == 1
+    rows.close()
+    assert files[0].closed
+
+    encoded = bytearray(gzip.decompress(archived.read_bytes()))
+    encoded[len(eval_archive._MAGIC) + 32] ^= 1  # Corrupt the expected digest of the reconstructed journal.
+    archived.write_bytes(gzip.compress(encoded))
+    with pytest.raises(ValueError, match="does not match its hash"):
+        next(iter_jsonl(journal))
+    assert all(f.closed for f in files)
+
+
+def test_snapshot_projection_preserves_first_success_and_checks_other_attempts(tmp_path):
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+    from secpo.crsecpo.prompts import digest
+
+    path = tmp_path / "generation.jsonl"
+    first, unused = {"sample_id": "gallery"}, {"sample_id": "unused"}
+    rows = []
+    for attempt, text in enumerate((None, "original", "later"), 1):
+        row = {"request": first, "request_id": digest(first), "attempt": attempt}
+        if text is None:
+            row.update(status="error", error="retry")
+        else:
+            row.update(status="ok", response={"text": text, "finish_reason": "stop", "generated_token_ids": [300]})
+        rows.append(row)
+    rows.append({"request": unused, "request_id": digest(unused), "attempt": 1, "status": "ok",
+                 "response": {"text": "unused", "finish_reason": "stop"}})
+    atomic_write_jsonl(rows, path)
+    projected = []
+
+    def retain(key, response):
+        projected.append((key, response["text"]))
+        return response["text"] if key == digest(first) else None
+
+    replay = JournalBackend(None, path, project_loaded_response=retain)
+    assert projected == [(digest(first), "original"), (digest(unused), "unused")]
+    assert replay.entries[digest(first)] == {"status": "ok", "response": "original"}
+    assert replay.attempt_counts[digest(first)] == 3
+    rows[-1]["request_id"] = "0" * 64
+    atomic_write_jsonl(rows, path)
+    with pytest.raises(ValueError, match="request hash mismatch"):
+        JournalBackend(None, path, project_loaded_response=retain)
+def test_eval_pool_reuses_only_unchanged_native_tokenizer(tmp_path, monkeypatch):
+    import os
+    import sys
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+    from secpo.crsecpo import inference
+
+    revision = "a" * 40
+    root = tmp_path / revision
+    root.mkdir()
+    template = "{{ messages[0]['content'] }}{{ eos_token }}"
+    original = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0, "END": 1})),
+                                       unk_token="[UNK]", eos_token="END", chat_template=template)
+    original.save_pretrained(root)
+    (root / "config.json").write_text('{"model_type":"llama"}')
+    spec = inference.ModelSpec(str(root), revision, str(root), revision)
+    load = inference.load_pinned_tokenizer
+    local_snapshot = inference.VLLMBackend._local_snapshot
+
+    class Engine:
+        _local_snapshot = staticmethod(local_snapshot)
+
+        def __init__(self, spec, **kwargs):
+            self.spec, self.tokenizer, self.identity = spec, load(spec), {}
+
+    monkeypatch.setattr(inference, "VLLMBackend", Engine)
+    monkeypatch.setitem(sys.modules, "vllm.lora.request", SimpleNamespace(LoRARequest=lambda *args: args))
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text('{"r": 8}')
+    (adapter / "adapter_model.safetensors").write_bytes(b"fixture")
+    pool = inference.VLLMEvalAdapterPool()
+    pool.adapter(spec, adapter, dtype="bfloat16", max_model_len=128, gpu_memory_utilization=.5)
+    live = pool.engine.tokenizer
+    fresh = load(spec)
+    messages = [{"role": "user", "content": "hello"}]
+    assert pool.replay_tokenizer(spec) is live
+    assert inference.render_messages(live, messages) == inference.render_messages(fresh, messages)
+    assert live.backend_tokenizer.__getstate__() == fresh.backend_tokenizer.__getstate__()
+    pool.engine.tokenizer = fresh
+    assert pool.replay_tokenizer(spec) is not fresh
+    pool.engine.tokenizer = live
+    saved_template = live.chat_template
+    live.chat_template += "changed"
+    assert pool.replay_tokenizer(spec).chat_template == template
+    live.chat_template = saved_template
+    assert pool.replay_tokenizer(spec) is live
+    template_file = root / "chat_template.jinja"
+    timestamp = template_file.stat()
+    edited = template.replace("eos_token", "bos_token")
+    template_file.write_text(edited)
+    os.utime(template_file, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
+    assert pool.replay_tokenizer(spec).chat_template == edited
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+def test_streamed_grading_snapshots_mutable_requests_and_replays_duplicates(tmp_path, normalized):
+    from copy import deepcopy
+    from secpo.crsecpo.evaluation import _journaled_responses
+    from secpo.crsecpo.inference import JournalBackend
+
+    content = "Describe the gallery. " * 100
+    request = {"messages": [{"role": "user", "content": content}], "rendered_prompt": content}
+    if not normalized:
+        request["extra"] = {10: ("first", "second"), 2: 3}
+    previous = deepcopy(request)
+    calls = []
+
+    class Judge:
+        def iter_completed(self, batch):
+            assert len(batch) == 1
+            request["messages"][0]["content"] = "Changed after dispatch."
+            assert batch[0] == json.loads(json.dumps(previous))
+            if normalized:
+                assert batch[0]["rendered_prompt"] is content
+            calls.append(batch[0])
+            yield 0, {"text": "saved", "finish_reason": "stop"}
+
+    journal = JournalBackend(Judge(), tmp_path / "judge.jsonl")
+    expected = [{"text": "saved", "finish_reason": "stop"}] * 2
+
+    def grade(inputs):
+        return _journaled_responses(journal, iter(inputs), batch_size=1, stream=True, normalized=normalized)
+
+    assert grade([request, request]) == expected
+    assert grade([previous, previous]) == expected and len(calls) == 1
+    entry = json.loads(journal.path.read_bytes())
+    assert entry["request"] == calls[0]

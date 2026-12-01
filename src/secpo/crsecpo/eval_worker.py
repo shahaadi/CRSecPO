@@ -1,7 +1,9 @@
-"""Private, local worker for serial stage-4 commands sharing one vLLM engine."""
+"""Private workers for serial Stage 4 evaluation and repair commands."""
 from __future__ import annotations
 
+import errno
 import json
+import os
 import socket
 from socketserver import StreamRequestHandler, UnixStreamServer
 import sys
@@ -19,6 +21,33 @@ def _run_command(args, main, pool, emit):
     except Exception:
         emit(traceback.format_exc())
         return 1
+
+
+def serve_repairs(requests, statuses):
+    """Handle one standalone repair at a time, keeping framework imports warm."""
+    from .evaluation import main
+
+    for line in requests:
+        try:
+            args = json.loads(line)
+        except ValueError:
+            traceback.print_exc()
+            status = 1
+        else:
+            status = _run_command(args, main, None, sys.stdout.write)
+        # Frameworks and the evaluation CLI keep their ordinary stdout/stderr.
+        # Only this private descriptor carries completion status back to bash.
+        print(status, file=statuses, flush=True)
+
+
+def _exit_with_parent(parent):
+    """Release the interpreter even if its stage dies during a long judge call."""
+    import signal
+    import time
+
+    while os.getppid() == parent:
+        time.sleep(1)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def serve(path):
@@ -57,7 +86,12 @@ def submit(path, args, *, timeout=None):
         connection.settimeout(timeout)
         connection.connect(path)
         connection.sendall(json.dumps(args).encode() + b"\n")
-        connection.shutdown(socket.SHUT_WR)
+        try:
+            connection.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            # A fast peer may already have closed after sending its final status.
+            if error.errno != errno.ENOTCONN:
+                raise
         with connection.makefile("rb") as incoming:
             for line in incoming:
                 result = json.loads(line)
@@ -68,7 +102,15 @@ def submit(path, args, *, timeout=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "serve":
+    if sys.argv[1] == "repair-stdio":
+        from threading import Thread
+        Thread(target=_exit_with_parent, args=(int(sys.argv[2]),), daemon=True).start()
+        with os.fdopen(3, "w") as statuses:
+            try:
+                serve_repairs(sys.stdin, statuses)
+            except BrokenPipeError:
+                pass  # The stage exited while its repair was running.
+    elif sys.argv[1] == "serve":
         serve(sys.argv[2])
     elif sys.argv[1] == "submit":
         sys.exit(submit(sys.argv[2], sys.argv[3:]))

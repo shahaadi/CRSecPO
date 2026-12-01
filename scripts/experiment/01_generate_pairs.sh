@@ -2,7 +2,7 @@
 # Stage 1: generate preference pairs for TRAIN and VALIDATION (as separate
 # exports). Test is NOT generated here -- it is the held-out eval set.
 #
-# For each candidate the model produces an "ordinary" answer (framed query + true safety label)
+# For each candidate the model produces an "ordinary" answer (framed query + negated safety label)
 # and a "combined" answer (rubric + the vanilla source in context); judge-free,
 # the pair becomes (chosen=combined, rejected=ordinary).
 #
@@ -31,11 +31,14 @@ SYNC_PID=""
 backup_pairs() {
   if [ -n "${SHARED_TEACHER_BACKUP:-}" ]; then
     mkdir -p "$SHARED_TEACHER_BACKUP"
-    timed_drive_sync shared_teacher -a --include='*_teacher.jsonl' --include='*_teacher.jsonl.exports-reservation.json' \
-      --exclude='*' "$SHARED_TEACHER_DIR/" "$SHARED_TEACHER_BACKUP/" || return
+    timed_drive_sync shared_teacher python -m secpo.crsecpo.mirror shared_teacher \
+      "$SHARED_TEACHER_DIR" "$SHARED_TEACHER_BACKUP" || return
   fi
   backup_work
 }
+if [ -n "${SHARED_TEACHER_BACKUP:-}" ]; then
+  python -m secpo.crsecpo.journal_restore shared_teacher "$SHARED_TEACHER_BACKUP" "$SHARED_TEACHER_DIR"
+fi
 if [ -n "${DRIVE_BACKUP:-}" ]; then
   periodic_drive_backup backup_pairs & SYNC_PID=$!
   trap 'if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; backup_pairs; fi' EXIT

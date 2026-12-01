@@ -295,16 +295,84 @@ def collection_input_path(path):
     return path
 
 
+def _paired_export_binding(path, role):
+    """Pin both exports and their checksums to a single completion record."""
+    record_path = export_record_path(path)
+    reference_path = export_reference_path(path)
+    if role == "pairs" and not record_path.exists():
+        raise ValueError("path is reserved for outcomes")
+    if role == "outcomes" and not reference_path.exists():
+        raise ValueError("path is reserved for pairs")
+    if role == "outcomes":
+        reference = json.loads(reference_path.read_text(encoding="utf-8"))
+        record_path = reference_path.parent / reference["completion"]
+    record_path = record_path.parent.resolve() / record_path.name
+    suffix = ".exports.json"
+    if not record_path.name.endswith(suffix):
+        raise ValueError("invalid collection export record path")
+    anchor = record_path.with_name(record_path.name.removesuffix(suffix))
+    version = committed_version(anchor)
+    record_file = version / "record.json" if version is not None else record_path
+    record = json.loads(record_file.read_text(encoding="utf-8"))
+    files = {name: logical_artifact_path(record_path.parent / record["files"][name])
+             for name in ("pairs", "outcomes")}
+    if (record["schema_version"] != EXPORT_SCHEMA or
+            record_path != export_record_path(files["pairs"]) or files[role] != path):
+        raise ValueError("invalid collection export binding")
+    counterpart = export_reference_path(files["outcomes"])
+    expected = os.path.relpath(record_path, counterpart.parent)
+    if json.loads(counterpart.read_text(encoding="utf-8")).get("completion") != expected:
+        raise ValueError("invalid outcomes export reference")
+    if "manifest_sha256" in record:
+        manifest_file = collection_manifest_path(files["pairs"])
+        if digest(json.loads(manifest_file.read_text(encoding="utf-8"))) != record["manifest_sha256"]:
+            raise ValueError("collection manifest does not match the export record")
+    hashes = record["sha256"]
+    if hashes is None:
+        raise ValueError("collection exports have not completed")
+    return files, hashes, version
+
+
+def collection_export_hashes(pairs_path, outcomes_path):
+    """Verify the complete pair and outcome under the caller's export locks."""
+    pairs_path = collection_input_path(pairs_path)
+    try:
+        files, hashes, version = _paired_export_binding(pairs_path, "pairs")
+        if files["outcomes"] != collection_input_path(outcomes_path):
+            raise ValueError("invalid outcomes export binding")
+        for role, path in files.items():
+            member = version / f"{role}.jsonl" if version is not None else path
+            if logical_jsonl_sha256(member) != hashes[role]:
+                raise ValueError("collection exports do not match their completion record")
+    except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"Cannot archive collection at {pairs_path}: {error}. Resume collection.") from error
+    return {role: bytes.fromhex(hashes[role]) for role in files}
+
+
 def read_collection_export(path, role):
     """Return bytes verified against the shared record, or read a standalone input."""
+    return _read_collection_export(path, role, hash_only=False)
+
+
+def collection_export_sha256(path, role):
+    """Verify the same source as read_collection_export and stream its digest."""
+    return _read_collection_export(path, role, hash_only=True)
+
+
+def _read_collection_export(path, role, *, hash_only):
     path = collection_input_path(path)
+    def read(member, *, raw_gzip=False):
+        if hash_only:
+            return sha256(member) if raw_gzip else logical_jsonl_sha256(member)
+        return member.read_bytes() if raw_gzip else read_jsonl_bytes(member)
+
     # Writers claim paths before replacing their data. Open the payload first:
     # bytes from a managed publish can never pass a prior standalone check.
     payload, missing = None, None
     version_view = is_version_view(path)
     if not version_view:
         try:
-            payload = path.read_bytes() if path.suffix == ".gz" else read_jsonl_bytes(path)
+            payload = read(path, raw_gzip=path.suffix == ".gz")
         except (OSError, EOFError) as error:
             missing = error
     record_path = export_record_path(path)
@@ -320,40 +388,10 @@ def read_collection_export(path, role):
         return payload
 
     try:
-        if role == "pairs" and not record_path.exists():
-            raise ValueError("path is reserved for outcomes")
-        if role == "outcomes" and not reference_path.exists():
-            raise ValueError("path is reserved for pairs")
-        if role == "outcomes":
-            reference = json.loads(reference_path.read_text(encoding="utf-8"))
-            record_path = reference_path.parent / reference["completion"]
-        record_path = record_path.parent.resolve() / record_path.name
-        suffix = ".exports.json"
-        if not record_path.name.endswith(suffix):
-            raise ValueError("invalid collection export record path")
-        anchor = record_path.with_name(record_path.name.removesuffix(suffix))
-        version = committed_version(anchor)
-        record_file = version / "record.json" if version is not None else record_path
-        record = json.loads(record_file.read_text(encoding="utf-8"))
-        files = {name: logical_artifact_path(record_path.parent / record["files"][name])
-                 for name in ("pairs", "outcomes")}
-        if (record["schema_version"] != EXPORT_SCHEMA or
-                record_path != export_record_path(files["pairs"]) or files[role] != path):
-            raise ValueError("invalid collection export binding")
-        counterpart = export_reference_path(files["outcomes"])
-        expected = os.path.relpath(record_path, counterpart.parent)
-        if json.loads(counterpart.read_text(encoding="utf-8")).get("completion") != expected:
-            raise ValueError("invalid outcomes export reference")
-        if "manifest_sha256" in record:
-            manifest_file = collection_manifest_path(files["pairs"])
-            if digest(json.loads(manifest_file.read_text(encoding="utf-8"))) != record["manifest_sha256"]:
-                raise ValueError("collection manifest does not match the export record")
-        hashes = record["sha256"]
-        if hashes is None:
-            raise ValueError("collection exports have not completed")
+        files, hashes, version = _paired_export_binding(path, role)
         other_role = "outcomes" if role == "pairs" else "pairs"
         if version is not None:
-            payload = read_jsonl_bytes(version / f"{role}.jsonl")
+            payload = read(version / f"{role}.jsonl")
             other_path = version / f"{other_role}.jsonl"
         else:
             if missing is not None:
@@ -361,8 +399,8 @@ def read_collection_export(path, role):
             if payload is None:
                 raise ValueError("collection export has no committed generation")
             other_path = files[other_role]
-        if (hashlib.sha256(payload).hexdigest() != hashes[role] or
-                logical_jsonl_sha256(other_path) != hashes[other_role]):
+        actual = payload if hash_only else hashlib.sha256(payload).hexdigest()
+        if actual != hashes[role] or logical_jsonl_sha256(other_path) != hashes[other_role]:
             raise ValueError("collection exports do not match their completion record")
     except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Cannot use collection {role} at {path}: {error}. Resume collection.") from error

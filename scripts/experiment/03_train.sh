@@ -23,8 +23,11 @@ if [ "$judge_steps" != 0 ] && [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API
   exit 1
 fi
 
-TOKEN_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-tokens.XXXXXX")"
-export CRSECPO_TOKEN_CACHE="$TOKEN_CACHE_DIR/tokens.sqlite"
+TOKEN_CACHE_DIR=""
+if [ -z "${CRSECPO_TOKEN_CACHE:-}" ]; then
+  TOKEN_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-tokens.XXXXXX")"
+  export CRSECPO_TOKEN_CACHE="$TOKEN_CACHE_DIR/tokens.sqlite"
+fi
 SYNC_PID="" GRADE_PID=""
 unset CRSECPO_VALIDATION_GRADE_QUEUE
 cleanup_training() {
@@ -38,7 +41,7 @@ cleanup_training() {
   if [ -n "$SYNC_PID" ]; then
     stop_periodic_backup "$SYNC_PID"
   fi
-  rm -rf "$TOKEN_CACHE_DIR"
+  if [ -n "$TOKEN_CACHE_DIR" ]; then rm -rf "$TOKEN_CACHE_DIR"; fi
   backup_work
 }
 trap cleanup_training EXIT
@@ -69,7 +72,7 @@ train_method () {  # $1 = method; remaining args passed through (e.g. resume)
   local m="$1"; shift
   python -m secpo.crsecpo.training \
     --config "${CFG_DIR}/train_experiment.json" \
-    --method "${m}" \
+    --method "${m}" --resume-only-checkpoints \
     --data-file "${FROZEN_DIR}/train_pairs.jsonl" \
     --output-dir "${TRAIN_OUT}/${m}" "$@"
 }
@@ -83,18 +86,33 @@ prune_checkpoints() {
   python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$method" "$backup"
 }
 
-for METHOD in sft dpo crsecpo; do
-  OUT="${TRAIN_OUT}/${METHOD}"
+finish_completed_arm() {
+  local method="$1"
+  if [ -n "${CRSECPO_VALIDATION_GRADE_QUEUE:-}" ]; then
+    python -m secpo.crsecpo.grade_queue validation-arm "$CRSECPO_VALIDATION_GRADE_QUEUE" "$TRAIN_OUT/$method" \
+      "${CFG_DIR}/train_experiment.json"
+  fi
+  echo "--- ${method}: already complete, skipping ---"
+  prune_checkpoints "$method"
+}
+
+all_arms_complete() {
+  local method
+  for method in sft dpo crsecpo; do
+    [ -s "$TRAIN_OUT/$method/trainer_state.json" ] || return 1
+  done
+  for method in sft dpo crsecpo; do
+    [ "$(python -m secpo.crsecpo.sweep_storage resume-source "$TRAIN_OUT/$method")" = complete ] || return 1
+  done
+}
+
+train_arm() {
+  local METHOD="$1" OUT="$TRAIN_OUT/$1" latest archive backup_archive worker_pid
   latest="$(python -m secpo.crsecpo.sweep_storage resume-source "$OUT")"
   if [ "$latest" = complete ]; then
-    train_method "${METHOD}" --prepare
-    if [ -n "${CRSECPO_VALIDATION_GRADE_QUEUE:-}" ]; then
-      python -m secpo.crsecpo.grade_queue validation-arm "$CRSECPO_VALIDATION_GRADE_QUEUE" "$OUT" \
-        "${CFG_DIR}/train_experiment.json"
-    fi
-    echo "--- ${METHOD}: already complete, skipping ---"
-    prune_checkpoints "$METHOD"
-    continue
+    train_method "$METHOD" --prepare
+    finish_completed_arm "$METHOD"
+    return
   fi
   # Otherwise resume from the newest saved checkpoint if one exists.
   if [ -n "${latest}" ]; then
@@ -122,7 +140,19 @@ for METHOD in sft dpo crsecpo; do
   fi
   echo "adapter: ${OUT}"
   prune_checkpoints "$METHOD"
-done
+}
+
+if all_arms_complete; then
+  # Prepare in one process. Each verified arm can be graded and backed up even
+  # if a later arm fails validation. pipefail propagates either failure.
+  python -m secpo.crsecpo.training --prepare-completed-arms --config "$CFG_DIR/train_experiment.json" \
+    --data-file "$FROZEN_DIR/train_pairs.jsonl" --output-dir "$TRAIN_OUT" |
+    while IFS= read -r method; do
+      case "$method" in sft|dpo|crsecpo) finish_completed_arm "$method" ;; *) exit 1 ;; esac
+    done
+else
+  for method in sft dpo crsecpo; do train_arm "$method"; done
+fi
 
 if [ -n "$GRADE_PID" ]; then
   echo "Waiting for remaining validation grades."

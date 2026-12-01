@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import gzip
 import json
 
 import pytest
 
-from secpo.data import PreferenceExample, load_preference_dataset, validate_preference_record
+from secpo.data import (
+    PreferenceExample, PreferenceSchemaError, _read_json_records,
+    load_preference_dataset, validate_preference_record,
+)
 
 
 def _record(**overrides: object) -> dict[str, object]:
@@ -128,3 +132,23 @@ def test_json_loader_rejects_non_object_rows(tmp_path) -> None:
 
     with pytest.raises((TypeError, ValueError), match=r"(row|record).*(1|2)"):
         load_preference_dataset(path)
+
+
+def test_jsonl_preserves_late_ids_and_unicode_text_from_gzip(tmp_path) -> None:
+    rows = [_record(id=None, chosen="before\u2028after"), _record(id="second")]
+    path = tmp_path / "rows.jsonl.gz"
+    payload = gzip.compress(("\n" + "\n".join(
+        json.dumps(row, ensure_ascii=False) for row in rows
+    )).encode("utf-8"))
+    assert _read_json_records(path, payload=payload) == rows
+    path.write_bytes(payload)
+    dataset = load_preference_dataset(path)
+    assert dataset[0]["id"] is None and dataset[1]["id"] == "second"
+    assert dataset[0]["chosen"] == "before\u2028after"
+
+
+def test_jsonl_format_detection_and_line_errors(tmp_path) -> None:
+    path = tmp_path / "pairs.jsonl"
+    assert _read_json_records(path, payload=json.dumps([_record()], indent=2).encode()) == [_record()]
+    with pytest.raises(PreferenceSchemaError, match="invalid JSON on line 3"):
+        _read_json_records(path, payload=b'{}\n\n{')

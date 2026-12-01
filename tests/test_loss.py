@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from secpo.loss import IGNORE_INDEX, secpo_loss, sequence_logps
+from secpo.loss import IGNORE_INDEX, secpo_loss, selected_sequence_logps, sequence_logps
 
 
 def test_secpo_loss_matches_benign_reference_equation() -> None:
@@ -85,3 +85,49 @@ def test_sequence_logps_uses_only_labeled_response_tokens() -> None:
     ).unsqueeze(0)
 
     torch.testing.assert_close(actual, expected)
+
+
+def test_chunked_scores_and_gradients_match_dense_with_padding(monkeypatch) -> None:
+    monkeypatch.setattr("secpo.loss._LOGP_SEQUENCE_CHUNK", 2)
+    logits = torch.randn(2, 9, 13, dtype=torch.float64, requires_grad=True)
+    labels = torch.tensor([
+        [-100, -100, -100, 2, 1, -100, 2, 0, 5],
+        [-100, -100, 4, 5, -100, -100, 4, -100, -100],
+    ])
+    targets = labels[:, 1:]
+    mask = targets.ne(IGNORE_INDEX)
+    full = F.log_softmax(logits[:, :-1], dim=-1)
+    expected = full.gather(-1, targets.masked_fill(~mask, 0).unsqueeze(-1)).squeeze(-1)
+    expected = expected.masked_fill(~mask, 0).sum(dim=-1)
+    positions = mask.any(dim=0).nonzero(as_tuple=True)[0]
+    for actual in (sequence_logps(logits, labels),
+                   selected_sequence_logps(logits.index_select(1, positions), labels, positions)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), logits)[0],
+                                   torch.autograd.grad(expected.sum(), logits, retain_graph=True)[0],
+                                   rtol=0, atol=0)
+
+
+def test_frozen_scores_bound_vocabulary_buffers_and_preserve_causal_layout(monkeypatch):
+    from secpo.loss import _token_logps
+
+    normalize = F.log_softmax
+    vocab, budget = 37, 37 * 4 * 3
+    monkeypatch.setattr("secpo.loss._NO_GRAD_SOFTMAX_BYTES", budget)
+    for dtype in (torch.float32, torch.bfloat16):
+        raw = torch.randn(3, 10, vocab, dtype=dtype, requires_grad=True)
+        for logits in (raw, raw[:, :-1]):
+            ids = torch.arange(logits.shape[0] * logits.shape[1]).reshape(logits.shape[:2]) % vocab
+            with torch.no_grad():
+                expected = normalize(logits, dim=-1).gather(-1, ids.unsqueeze(-1)).squeeze(-1)
+                sizes = []
+
+                def observed(piece, dim):
+                    sizes.append(piece.numel() * max(4, piece.element_size()))
+                    return normalize(piece, dim)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(F, "log_softmax", observed)
+                    actual = _token_logps(logits, ids)
+                assert len(sizes) > 1 and max(sizes) <= budget
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 import gzip
-from io import BytesIO
+from io import BufferedReader, BytesIO, RawIOBase
 import hashlib
 import json
 import os
@@ -12,6 +13,20 @@ from pathlib import Path
 import shutil
 import tempfile
 from typing import Any
+
+from ..data import iter_json_records
+
+
+@contextmanager
+def stage_file(destination: Path):
+    """Publish a fully written file atomically on the destination filesystem."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+        staged = Path(scratch) / destination.name
+        yield staged
+        with staged.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(staged, destination)
 
 
 def _canonical_json(value: Any) -> str:
@@ -29,17 +44,112 @@ def archived_jsonl_path(path):
                  if path.with_name(path.name + suffix).is_file()), None)
 
 
+def has_chunked_journal(path):
+    if Path(path).suffix != ".jsonl":
+        return False
+    from .journal_backup import has_chunk_backup
+    return has_chunk_backup(path)
+
+
+def _journal_read_lock(path):
+    from .journal_backup import STORE_NAME, is_active_journal, journal_lock
+
+    path = Path(path)
+    if path.suffix == ".jsonl" and (is_active_journal(Path("pairs", path.name))
+            or is_active_journal(Path("eval", "base", path.name)) or (path.parent / STORE_NAME).is_dir()):
+        return journal_lock(path)
+    return nullcontext()
+
+
+def has_stored_jsonl(path):
+    return Path(path).is_file() or has_chunked_journal(path) or archived_jsonl_path(path) is not None
+
+
+class _JournalChunkReader(RawIOBase):
+    def __init__(self, path):
+        from .journal_backup import iter_chunk_backup
+        self.chunks = iter_chunk_backup(path)
+        self.pending = memoryview(b"")
+
+    def readable(self):
+        return True
+
+    def readinto(self, target):
+        if not self.pending:
+            self.pending = memoryview(next(self.chunks, b""))
+        count = min(len(target), len(self.pending))
+        target[:count] = self.pending[:count]
+        self.pending = self.pending[count:]
+        return count
+
+    def close(self):
+        self.chunks.close()
+        super().close()
+
+
+def _verified_reader(restore):
+    # Iterators can stop at the first row. Verify all bytes first, spilling
+    # large reconstructed streams to temporary disk.
+    handle = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        restore(handle.write)
+        handle.seek(0)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
 def _open_archive(path):
     if path.name.endswith(".refs.gz"):
-        from .eval_archive import decode_reference_archive
-        return BytesIO(decode_reference_archive(path))
+        from .eval_archive import reference_archive_sha256
+        return _verified_reader(lambda write: reference_archive_sha256(path, write=write))
     return gzip.open(path, "rb")
+
+
+def _archive_bytes(path):
+    if path.name.endswith(".refs.gz"):
+        from .eval_archive import decode_reference_archive
+        return decode_reference_archive(path)
+    with gzip.open(path, "rb") as handle:
+        return handle.read()
+
+
+def _aggregate_result(path):
+    """Return a verified reconstruction function only for an aggregate results path."""
+    if path.name != "results.jsonl":
+        return None
+    directory = path.parent
+    if not ((directory / "aggregate_manifest.json").is_file() or (directory / "results.refs.json").is_file()
+            or (directory / "results.jsonl.crsecpo-versions/current/results.refs.json").is_file()):
+        return None
+    from .aggregate_results import read_reference, verify_reference
+    from .artifact_versions import committed_version
+
+    if directory.parent.name == "results.jsonl.crsecpo-versions":
+        # A caller may have pinned an earlier private generation. Never
+        # substitute the public current pointer for that requested snapshot.
+        version = directory.resolve()
+        directory = directory.parent.parent.resolve()
+        if version.parent != directory / "results.jsonl.crsecpo-versions":
+            raise ValueError(f"invalid aggregate result version: {version}")
+    else:
+        directory = directory.resolve()
+        version = committed_version(directory / "results.jsonl")
+    reference = read_reference(directory, version)
+    if reference is None:
+        return None
+    return lambda write=None: verify_reference(reference, directory, write=write)
 
 
 def _open_jsonl(path):
     path = Path(path)
+    if (restore := _aggregate_result(path)) is not None:
+        return _verified_reader(restore)
     if path.suffix == ".gz":
         return _open_archive(path)
+    if has_chunked_journal(path):
+        return BufferedReader(_JournalChunkReader(path))
     try:
         return path.open("rb")
     except FileNotFoundError:
@@ -51,44 +161,66 @@ def _open_jsonl(path):
 def read_jsonl_bytes(path: str | Path) -> bytes:
     """Return the original JSONL bytes from a live or archived file."""
     path = Path(path)
-    if path.suffix == ".gz":
-        with _open_archive(path) as handle:
-            return handle.read()
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        if (archived := archived_jsonl_path(path)) is None:
-            raise
-        with _open_archive(archived) as handle:
-            return handle.read()
+    with _journal_read_lock(path):
+        if (restore := _aggregate_result(path)) is not None:
+            with BytesIO() as output:
+                restore(output.write)
+                return output.getvalue()
+        if has_chunked_journal(path):
+            from .journal_backup import copy_chunk_backup
+            with BytesIO() as output:
+                copy_chunk_backup(path, output)
+                return output.getvalue()
+        if path.suffix == ".gz":
+            return _archive_bytes(path)
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            if (archived := archived_jsonl_path(path)) is None:
+                raise
+            return _archive_bytes(archived)
 
 
 def copy_jsonl_bytes(path, destination):
     """Restore a journal directly into a binary sink, verifying reference archives as they stream."""
     path = Path(path)
-    if not path.is_file():
-        path = archived_jsonl_path(path) or path
-    if path.name.endswith(".refs.gz"):
-        from .eval_archive import reference_archive_sha256
-        reference_archive_sha256(path, write=destination.write)
-    else:
-        with _open_jsonl(path) as source:
-            shutil.copyfileobj(source, destination, length=65536)
+    with _journal_read_lock(path):
+        if (restore := _aggregate_result(path)) is not None:
+            restore(destination.write)
+            return
+        if has_chunked_journal(path):
+            from .journal_backup import copy_chunk_backup
+            copy_chunk_backup(path, destination)
+            return
+        if not path.is_file():
+            path = archived_jsonl_path(path) or path
+        if path.name.endswith(".refs.gz"):
+            from .eval_archive import reference_archive_sha256
+            reference_archive_sha256(path, write=destination.write)
+        else:
+            with _open_jsonl(path) as source:
+                shutil.copyfileobj(source, destination, length=65536)
 
 
 def logical_jsonl_sha256(path: str | Path) -> str:
     """Hash the original JSONL bytes without loading them all into memory."""
     path = Path(path)
-    if path.name.endswith(".refs.gz"):
-        from .eval_archive import reference_archive_sha256
-        return reference_archive_sha256(path).hex()
-    try:
-        with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as handle:
-            return hashlib.file_digest(handle, "sha256").hexdigest()
-    except FileNotFoundError:
-        if path.suffix == ".gz" or (archived := archived_jsonl_path(path)) is None:
-            raise
-        return logical_jsonl_sha256(archived)
+    with _journal_read_lock(path):
+        if (restore := _aggregate_result(path)) is not None:
+            return restore()
+        if has_chunked_journal(path):
+            from .journal_backup import copy_chunk_backup
+            return copy_chunk_backup(path).hex()
+        if path.name.endswith(".refs.gz"):
+            from .eval_archive import reference_archive_sha256
+            return reference_archive_sha256(path).hex()
+        try:
+            with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as handle:
+                return hashlib.file_digest(handle, "sha256").hexdigest()
+        except FileNotFoundError:
+            if path.suffix == ".gz" or (archived := archived_jsonl_path(path)) is None:
+                raise
+            return logical_jsonl_sha256(archived)
 
 
 def jsonl_objects(lines: Iterable[bytes], source: Path) -> Iterator[dict[str, Any]]:
@@ -117,8 +249,9 @@ def iter_jsonl(path: str | Path, *, payload: bytes | None = None) -> Iterator[di
     """Stream strict UTF-8 JSON objects, including from archived journals."""
     source = Path(path)
     try:
-        with (_open_jsonl(source) if payload is None else BytesIO(payload)) as handle:
-            yield from jsonl_objects(handle, source)
+        with _journal_read_lock(source) if payload is None else nullcontext():
+            with (_open_jsonl(source) if payload is None else BytesIO(payload)) as handle:
+                yield from jsonl_objects(handle, source)
     except (OSError, EOFError) as error:
         raise ValueError(f"could not read input JSONL {source}: {error}") from error
 
@@ -189,37 +322,12 @@ def load_json_records(path: str | Path) -> list[dict[str, Any]]:
     """Load a JSON object/array or JSONL file, optionally gzip-compressed."""
 
     source = Path(path)
-    try:
-        if source.name.casefold().endswith((".json.gz", ".jsonl.gz")):
-            with gzip.open(source, "rt", encoding="utf-8") as handle:
-                text = handle.read()
-        else:
-            text = source.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise ValueError(f"could not read {source}: {error}") from error
-    if not text.strip():
-        raise ValueError(f"input is empty: {source}")
-
-    try:
-        decoded = json.loads(text)
-    except json.JSONDecodeError:
-        decoded = []
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            if not line.strip():
-                continue
-            try:
-                decoded.append(json.loads(line))
-            except json.JSONDecodeError as error:
-                raise ValueError(
-                    f"{source}:{line_number}: invalid JSONL: {error.msg}"
-                ) from error
-    if isinstance(decoded, Mapping):
-        decoded = [decoded]
-    if not isinstance(decoded, list):
-        raise ValueError(f"{source}: top-level JSON must be an object or array")
-    if any(not isinstance(record, Mapping) for record in decoded):
-        raise ValueError(f"{source}: every record must be a JSON object")
-    return [dict(record) for record in decoded]
+    records = []
+    for row in iter_json_records(source):
+        if not isinstance(row, dict):
+            raise ValueError(f"{source}: every record must be a JSON object")
+        records.append(row)
+    return records
 
 
 def sha256(path):

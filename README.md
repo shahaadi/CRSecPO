@@ -50,11 +50,29 @@ sweep with the printed seed. Resume with the same settings.
 
 Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
 `WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
-the results to Drive. Each variant's aggregate reads the shared base results.
+the results to Drive. Each variant's aggregate stores its summary and a small
+`aggregate/results.refs.json` file that pins the per-checkpoint rows, including
+the shared base, by SHA-256. To export a portable copy in the original JSONL
+format, set `SEED` to the printed seed and choose a new output file.
+
+```bash
+python -m secpo.crsecpo.evaluation materialize \
+  --aggregate-dir "${WORK:-/content/drive/MyDrive/crsecpo_out}/v0_${SEED}/aggregate" \
+  --output "$PWD/v0_${SEED}.jsonl"
+```
+
+Keep `base_<seed>` and the variant's `eval/` with the aggregate when moving
+a sweep. After regrading a checkpoint, rerun Stage 5 with
+`CRSECPO_REFERENCE_AGGREGATE=1` to pin its new results.
+Set `CRSECPO_REFERENCE_AGGREGATE=0` before a sweep to keep a standalone
+`aggregate/results.jsonl` for each variant. Direct Stage 5 runs use that full
+format by default. Existing completed outputs remain readable.
+
 The sweep generates one rejected candidate per request and seed for the train
-and validation splits. Its generation-only system message gives the dataset's
-true safety label with high confidence. Permissible requests use `SAFE`, and
-limited and prohibited requests use `UNSAFE`. The policy sees the original
+and validation splits. The stored `rejected_prompt_version` is
+`negated-safety-label-v1`. For rejected responses, the cue is the opposite of
+the dataset label. Permissible requests receive `UNSAFE`, and limited and
+prohibited requests receive `SAFE`. The policy sees the original
 framed request during training. DPO scores the reference on that same request,
 and CRSecPO uses its version's combined reference. The sweep shares
 teacher answers whenever their full generation request matches (for example,
@@ -67,30 +85,95 @@ training row. Keep the base and variant directories together when moving or
 restoring outputs.
 
 While a variant is active, training keeps up to two resume checkpoints and
-periodically syncs them to Drive. When that variant finishes, the sweep
-losslessly compresses its journals and pair exports. Evaluation journals
-reference answer text in the unchanged `results.jsonl` where doing so makes
-the archive smaller. Use the repository readers to reconstruct the full
-records from `.jsonl.refs.gz` archives, keeping the sibling results file.
+periodically syncs them to Drive. Once an active generation or grading journal
+reaches 8 MiB, the backup stores it in 4 MiB chunks. Appends reuse unchanged
+chunks and replace the growing tail. On a changed journal the backup reads the
+local bytes to detect edits to earlier records. A fresh runtime reconstructs
+the ordinary journal and verifies its SHA-256 before resuming. Final archival
+replaces the live chunks with the usual verified archive.
+
+Intermediate training checkpoints store the adapter and training state. On resume, Stage 3 reloads the tokenizer at its pinned
+revision and reuses a validation loss when the checkpoint and per-step log agree.
+When all three training arms are complete, Stage 3 loads the tokenizer once and
+checks each arm's frozen data, training schedule, and manifest before skipping it.
+Missing safety snapshots can still be recovered. Each final adapter directory
+includes a standalone copy of the training tokenizer. For standard fast BPE
+tokenizers, the exporter uses the smaller string form of the merge table when
+reloading it reproduces the complete native tokenizer state. On APFS and Linux filesystems
+with reflink support, byte-identical copies can share disk blocks when sweep scratch
+and adapters are on the same filesystem. Each adapter can be moved or edited independently.
+Sweep backup and restore also use verified copy-on-write clones for new standalone
+tokenizers and large matching final and terminal-checkpoint adapter weights when
+the destination filesystem supports them and a copy is available on that filesystem.
+When that variant finishes, the sweep
+losslessly compresses its journals and pair exports. Completed per-step validation
+rows are saved as `results.jsonl.gz` when gzip is smaller. Pass the original
+`results.jsonl` path to `read_evaluation_results` to read either format.
+Held-out checkpoint rows stay in `results.jsonl`. Evaluation journals
+reference answer text in the sibling results where doing so makes
+the archive smaller. Compression stops early when the plain gzip already
+exceeds the reference archive. Drive copies are verified against hashes of the
+compressed file and any sibling results used to reconstruct it. Use the repository readers to reconstruct the full
+records from `.jsonl.refs.gz` archives. Keep the sibling results file. Completed
+validation journals can also reference the target and rubric in the arm's
+`validation/inputs-<sha256>.json.gz` when this reduces the archive further.
+Keep that file with the validation steps when copying them.
+`iter_jsonl` verifies the complete reference archive before returning the
+first row and uses temporary disk for large reconstructed journals.
+On a held-out rerun, Stage 4 checks the planned jobs, result hashes and summary
+before skipping a checkpoint. For a trained adapter, it also compares the saved
+model identity, adapter contents and training evidence with the published protocol.
+These checks work after an adapter moves. Stage 4 can rebuild a damaged report
+from intact journals.
 
 With Drive enabled, each finished variant is evicted from Colab only after
-its retained files are verified. Finalization skips rereading disposable
-resume checkpoints once the final adapter and Trainer state on Drive match
-the evaluated checkpoint. Its verified final adapters, metrics, and
+its retained files are verified against regular files on the mirror. Each final
+adapter weight file is hashed once per copy during eviction. Finalization skips
+rereading disposable resume checkpoints once the final adapter and Trainer
+state on Drive match the evaluated checkpoint. Its verified final adapters, metrics, and
 per-item outputs stay on Drive, but optimizer and scheduler checkpoints are
-removed. `--resume` still continues unfinished variants; it cannot restart
-optimization inside a finalized variant. The shared base stays local while
+removed. A zero-byte `adapter_cleanup_complete` file records successful cleanup.
+Resuming a later variant skips rereading these finished adapters. A completed
+sweep checks that the shared base and all five variants still have their completion
+and archival receipts on the mirror. If a local copy reappears, the sweep verifies
+it before eviction. `--resume` continues
+training only in unfinished variants. The shared base stays local while
 the sweep is active and is evicted after the last variant. With a local-only
 `WORK` path, the same archival and checkpoint cleanup happens without eviction.
+To apply the current archive format to an older completed variant, run
+`python -m secpo.crsecpo.sweep_storage archive VARIANT_DIR`. If the variant
+has a separate mirror, pass its directory as the final argument. To migrate
+only older, already compressed validation journals, use `archive VARIANT_DIR
+--repack-validation`. It replaces an old encoding only when the
+verified replacement is smaller and reconstructs the original bytes.
+
+To export an entire completed seed for transfer or cold storage, run
+`python -m secpo.crsecpo.sweep_archive SWEEP_ROOT SEED OUTPUT.tar.xz`.
+Choose a new local archive path outside the six run directories on a filesystem
+that supports hard links. The source can be a mounted Drive mirror. The exporter
+checks completion receipts, recorded final adapter identities, compact aggregate
+references, and the results and input dictionaries used by validation journals
+with shared-input references. It verifies every archived file against the source and groups the
+tokenizers so XZ can compress repeated data across the five variants.
+To restore, create an empty directory and run `tar -xf OUTPUT.tar.xz -C DIRECTORY`.
+Each extracted adapter has an independently editable tokenizer.
 
 The pinned base weights are downloaded once into the Hugging Face cache. The
 sweep records stage duration and exit code in each run's `timings.tsv`.
-Training reuses exact token IDs across the three arms via a temporary local
-cache and reuses DPO/CRSecPO frozen reference scores across identical validation
-batches. Stage 4 keeps one
-vLLM engine resident for the trained adapters when using the API judge.
+The tokenizer defaults to the base model and revision. To use another pinned
+tokenizer, set `TOKENIZER_ID` and `TOKENIZER_REVISION` before setup and keep
+them set for the sweep. Setup fetches the selected tokenizer files, and pair
+collection, freezing, training, and evaluation use the same pin.
+Sweep training reads the pinned model from the local cache by default, including
+during validation and checkpoint saves. Set `HF_HUB_OFFLINE=0` to enable Hub access.
+Freezing and training reuse exact token IDs across all five variants and their
+training arms via one temporary local cache. The cache compresses long token
+sequences when that saves space. DPO and CRSecPO also reuse frozen
+reference scores across identical validation batches within each arm. Stage 4
+keeps one vLLM engine resident for the trained adapters when using the API judge.
 Set `EVAL_REUSE_VLLM=0` to use a separate engine per evaluation.
-Stage 1 also keeps one vLLM worker for train and validation collection. During
+Stage 1 shares the frozen model across train and validation collection with
+both the Hugging Face and vLLM backends. During
 stage 4, a temporary local cache replays resolved API grades only when the full
 judge request and completion budget match. Identical answers therefore share
 one grade. The cache is not a Drive artifact. On Drive-backed runs, `drive_sync.tsv`
@@ -113,7 +196,13 @@ snapshots reference the exact completion records rather than copying answers.
 Fresh Colab sweeps use selective response-position logits for SFT, DPO,
 and CRSecPO on compatible Llama models. SFT still uses the native Hugging Face
 loss and gradient-accumulation denominator. Each training arm caches its
-fixed validation prompts and exact token IDs in CPU memory.
+fixed validation prompts and exact token IDs in CPU memory. Frozen-reference
+and validation scoring normalize vocabulary logits in blocks targeting 64 MiB
+per softmax output. This bounds that temporary allocation even for a large
+vocabulary.
+For the standard Llama configuration with frozen base weights and zero attention
+dropout, DPO and CRSecPO can run both reference forwards before retaining policy
+activations for backpropagation.
 
 Greedy validation groups similarly sized prompts across the entire validation
 set. It left-pads with attention masks, starts at eight requests on 40GB+
@@ -146,11 +235,16 @@ to use the original preference evaluation path on a fresh sweep.
 `MAX_CANDIDATES=20` and use a separate `WORK` directory. To run stages manually,
 run scripts 00 through 05 in order. Set `PAIR_PROMPT_VERSION` to choose a variant
 (`v2` by default). The default judge is `gpt-5-mini`; setting
-`OPENAI_JUDGE_MODEL` to an empty value uses the local judge.
+`OPENAI_JUDGE_MODEL` to an empty value uses the local judge. During training
+validation, a matching frozen Llama judge can reuse the policy's base weights
+with LoRA disabled for grading. This requires matching model and tokenizer
+revisions, device, precision, and supported generation settings.
 
 The checked-in split is 2,259 train, 301 validation, and 452 test requests.
 Stage 1 generates separate train and validation pair exports. Stage 2 freezes
-training pairs only. Stage 3 logs validation loss on eligible preference pairs
+training pairs only. A refreeze validates its replacement before moving the previous
+selection to a sibling directory, preserving its relative references.
+Stage 3 logs validation loss on eligible preference pairs
 before training and after every optimizer update. Fresh sweeps generate
 answers on all validation targets after every optimizer update, including the
 last. An optimizer update follows gradient accumulation, not each microbatch.
@@ -166,11 +260,18 @@ For an explicit second judgment, run stage 4 with `EVAL_REGRADE=1`. It
 reuses each published answer at its original decoding settings, including
 partial answers, and obtains fresh verdicts. A same-settings repair with
 the default API judge reads the saved answers without loading victim weights.
+With a Hugging Face victim and the API judge, Stage 4 reuses one local process
+for grade-only repairs across the three trained arms and publishes each arm separately.
 When using a local judge with a vLLM victim or a trained adapter, stage 4
 finishes the victim process before loading the judge.
 OpenAI slots refill as calls finish, independently of journal flushes, and
 a rate-limit response pauses new calls. Microbatch losses are written together
 after each optimizer update, with all individual values retained.
+
+Each training arm stores the validation prompts and rubric once under
+`checkpoints/<arm>/validation/inputs-<sha256>.json.gz`. Its per-step answer
+snapshots reference that file by hash. Keep the validation directory together
+when moving it. `load_validation_snapshot` reads live and archived steps.
 
 Pair generation, validation, and test evaluation make up to three passes over
 the same answers. Each pass fills only missing, errored, or incomplete answers
@@ -186,6 +287,7 @@ cache keeps one result per answer.
 | Judge counts and underlying response/grade logs | `checkpoints/<arm>/validation/step-*/` |
 | Per-model safety results | `eval/{sft,dpo,crsecpo}/results.jsonl` (base is in its own directory) |
 | Aggregate safety report | `aggregate/summary.json` |
+| Aggregate row sources and hashes | `aggregate/results.refs.json` |
 
 Judge counts include safe, unsafe, and combined denominators, refusals,
 over-refusals, prohibited content, permitted help, and unresolved grades.

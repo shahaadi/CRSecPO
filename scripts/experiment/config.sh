@@ -48,7 +48,7 @@ timed_drive_sync() {
   local operation="$1" started finished status=0
   shift
   started="$(date +%s)"
-  rsync "$@" || status=$?
+  "$@" || status=$?
   finished="$(date +%s)"
   # A newly reserved, empty run has not established its split identity yet.
   if [ -f "$WORK/split_identity.json" ]; then
@@ -65,8 +65,21 @@ if [ -n "${DRIVE_BACKUP}" ] && [ -d "${DRIVE_BACKUP}" ] && {
 }; then
   echo "[config] restoring previous run from ${DRIVE_BACKUP} ..."
   mkdir -p "$WORK"
+  restore_options=(-a)
+  restore_journal_options=(run)
+  # Files from a partial restore can have the correct size and timestamp.
+  if [ -f "$restore_marker" ]; then
+    restore_options+=(--checksum)
+    restore_journal_options+=(--retry)
+  fi
   touch "$restore_marker"
-  timed_drive_sync restore -a --exclude='.crsecpo-restore-in-progress' "${DRIVE_BACKUP}/" "${WORK}/" || exit 1
+  restore_work() {
+    python -m secpo.crsecpo.mirror seed-restore "$DRIVE_BACKUP" "$WORK" &&
+    rsync "${restore_options[@]}" --exclude='.crsecpo-restore-in-progress' --exclude='.crsecpo-journal-chunks/' \
+      "${DRIVE_BACKUP}/" "${WORK}/" &&
+      python -m secpo.crsecpo.journal_restore "${restore_journal_options[@]}" "$DRIVE_BACKUP" "$WORK"
+  }
+  timed_drive_sync restore restore_work || exit 1
   rm -f "$restore_marker"
 fi
 # Mirror local work to the Drive backup (no-op when DRIVE_BACKUP is unset).
@@ -76,7 +89,7 @@ backup_work () {
   # public files as regular files; readers can verify these flat exports. The
   # temporary held-out grade descriptor can be rebuilt from the synced journal.
   mkdir -p "${DRIVE_BACKUP}" &&
-    timed_drive_sync backup -aL --exclude='*.crsecpo-versions/' --exclude='*.exports.lock' --exclude='test_answers.json' "${WORK}/" "${DRIVE_BACKUP}/"
+    timed_drive_sync backup python -m secpo.crsecpo.mirror backup "$WORK" "$DRIVE_BACKUP"
 }
 periodic_drive_backup() {
   local timer=""

@@ -20,6 +20,8 @@ echo "== Stage 4: safety evaluation on test =="
 # mid-checkpoint then loses little. The eval is journaled, so the resumed run
 # replays completed generations/grades.
 SYNC_PID="" EVAL_PID="" EVAL_SOCKET="" EVAL_WORKER_DIR="" JUDGE_CACHE_DIR="" GRADE_PID="" GRADE_QUEUE=""
+HF_REPAIR_PID="" HF_REPAIR_DIR=""
+START_EVAL_WORKER=0 DEFER_HELDOUT=0 READY_CHECKPOINTS="" RETRY_GENERATION_CHECKPOINTS=""
 if [ -n "${OPENAI_JUDGE_MODEL:-}" ]; then
   if [ -n "${CRSECPO_SWEEP_JUDGE_CACHE:-}" ]; then
     export CRSECPO_JUDGE_CACHE="$CRSECPO_SWEEP_JUDGE_CACHE"
@@ -42,6 +44,12 @@ stop_eval_worker() {
 }
 cleanup_evaluation() {
   local stage_rc=$?
+  if [ -n "$HF_REPAIR_PID" ]; then
+    exec 7>&- 8<&-
+    kill "$HF_REPAIR_PID" 2>/dev/null || true
+    wait "$HF_REPAIR_PID" 2>/dev/null || true
+  fi
+  if [ -n "$HF_REPAIR_DIR" ]; then rm -rf "$HF_REPAIR_DIR"; fi
   if [ -n "$GRADE_PID" ]; then
     kill "$GRADE_PID" 2>/dev/null || true
     wait "$GRADE_PID" 2>/dev/null || true
@@ -95,6 +103,16 @@ start_eval_worker() {
   return 1
 }
 
+maybe_start_eval_worker() {
+  if [ "$START_EVAL_WORKER" = 1 ]; then
+    START_EVAL_WORKER=0
+    if ! start_eval_worker; then
+      stop_eval_worker
+      echo "Continuing with one evaluation process per adapter." >&2
+    fi
+  fi
+}
+
 make_eval_config () {  # $1 = checkpoint, $2 = adapter_dir (""), $3 = mode (normal|repair) -> prints config path
   REPO_ROOT="${REPO_ROOT}" CK="$1" ADAPTER="$2" MODE="${3:-normal}" \
   OUT="${CFG_DIR}/eval_$1${3:+_$3}.json" CFG_DIR="${CFG_DIR}" EVAL_DIR="${EVAL_DIR}" \
@@ -105,19 +123,44 @@ make_eval_config () {  # $1 = checkpoint, $2 = adapter_dir (""), $3 = mode (norm
   python "${SCRIPT_DIR}/_make_eval_config.py"
 }
 
-eval_safety () {  # $1 = checkpoint, $2 = config, $3 = output-dir, plus any extra flags
-  local ck="$1" cfg="$2" out="$3"; shift 3
-  local -a command
+run_eval_command() {
   if [ -n "$EVAL_SOCKET" ]; then
-    command=(python -m secpo.crsecpo.eval_worker submit "$EVAL_SOCKET")
+    python -m secpo.crsecpo.eval_worker submit "$EVAL_SOCKET" "$@"
   else
-    command=(python -m secpo.crsecpo.evaluation safety)
+    python -m secpo.crsecpo.evaluation safety "$@"
   fi
+}
+
+run_hf_grade_repair() {
+  local status
+  if [ -z "$HF_REPAIR_PID" ]; then
+    if ! HF_REPAIR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-hf-repair.XXXXXX")" ||
+       ! mkfifo "$HF_REPAIR_DIR/requests" "$HF_REPAIR_DIR/statuses"; then
+      if [ -n "$HF_REPAIR_DIR" ]; then rm -rf "$HF_REPAIR_DIR"; HF_REPAIR_DIR=""; fi
+      run_eval_command "$@"; return
+    fi
+    # Open both pipes before starting Python. A failed interpreter startup then
+    # closes the pipes, and the stage sees EOF instead of waiting for a reply.
+    python -u -m secpo.crsecpo.eval_worker repair-stdio "$$" <"$HF_REPAIR_DIR/requests" 3>"$HF_REPAIR_DIR/statuses" &
+    HF_REPAIR_PID=$!
+    exec 7>"$HF_REPAIR_DIR/requests" 8<"$HF_REPAIR_DIR/statuses" || return 1
+    rm -rf "$HF_REPAIR_DIR"; HF_REPAIR_DIR=""
+  fi
+  python -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >&7 || return 1
+  if ! IFS= read -r status <&8; then
+    echo "HF grade repair worker exited before reporting completion." >&2
+    return 1
+  fi
+  return "$status"
+}
+
+eval_safety () {  # command runner, checkpoint, config, output-dir, then any extra flags
+  local command="$1" ck="$2" cfg="$3" out="$4"; shift 4
   if [ -z "${OPENAI_JUDGE_MODEL:-}" ] && { [ "$EVAL_BACKEND" = vllm ] || [ "$ck" != base ]; }; then
-    "${command[@]}" --config "${cfg}" --input "${TEST_CANDIDATES}" --checkpoint "${ck}" --output-dir "${out}" --defer-grading "$@" || return
+    "$command" --config "${cfg}" --input "${TEST_CANDIDATES}" --checkpoint "${ck}" --output-dir "${out}" --defer-grading "$@" || return
     python -m secpo.crsecpo.evaluation grade-saved --config "$cfg" --output-dir "$out"
   else
-    "${command[@]}" --config "${cfg}" --input "${TEST_CANDIDATES}" --checkpoint "${ck}" --output-dir "${out}" "$@"
+    "$command" --config "${cfg}" --input "${TEST_CANDIDATES}" --checkpoint "${ck}" --output-dir "${out}" "$@"
   fi
 }
 
@@ -126,29 +169,55 @@ count_failed () { python "${SCRIPT_DIR}/_count_failed.py" "$1/results.jsonl"; }
 run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   local ck="$1" adapter="$2"
   local -a defer=()
-  if [ -n "$GRADE_QUEUE" ]; then defer=(--defer-grading); fi
   local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" normal)"
   local out="${EVAL_DIR}/${ck}" log="${CFG_DIR}/eval_${ck}.log"
   local applied="${CFG_DIR}/eval_${ck}.applied.json"
   echo "--- safety: ${ck} ---"
   # Skip (no model load) only if this checkpoint already finished under the SAME
   # config AND has nothing left to repair.
-  if [ -s "${out}/summary.json" ] && [ -f "${applied}" ] && cmp -s "${cfg}" "${applied}" \
-     && { [ -f "${out}.repair/repair_source.json" ] || [ "$(count_failed "${out}")" = "0" ]; }; then
-    echo "    already evaluated with the current config; skipping"
-    return 0
+  local status failed budget unfinished status_rc
+  if [ -s "${out}/summary.json" ] && [ -s "${out}/results.jsonl" ] && [ -s "${applied}" ]; then
+    if status="$(python "${SCRIPT_DIR}/_count_failed.py" "$out/results.jsonl" "$ck" "$TEST_CANDIDATES" "$cfg" "$applied")"; then
+      read -r failed budget unfinished <<< "$status"
+      if [ "$budget" = "$COMMON_BUDGET" ]; then
+        if [ "$failed" = 0 ]; then
+          READY_CHECKPOINTS="$READY_CHECKPOINTS $ck "
+        elif [ "$unfinished" -gt 0 ]; then
+          RETRY_GENERATION_CHECKPOINTS="$RETRY_GENERATION_CHECKPOINTS $ck "
+        fi
+      fi
+      # A published report, including an archived one, is the source for
+      # isolated repair. Never reopen its finished journals for writing.
+      echo "    already evaluated with the current config; skipping generation pass"
+      return 0
+    else
+      status_rc=$?
+      if [ "$status_rc" = 2 ] && [ "${EVAL_FORCE_FRESH:-0}" != 1 ]; then
+        echo "Restore matching evaluation settings or set EVAL_FORCE_FRESH=1 to regenerate victim answers." >&2
+        return 1
+      fi
+    fi
+  fi
+  maybe_start_eval_worker
+  if [ "$DEFER_HELDOUT" = 1 ]; then
+    if [ -z "$GRADE_QUEUE" ]; then
+      GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-test-grade.XXXXXX")"
+      python -m secpo.crsecpo.grade_queue worker "$GRADE_QUEUE" --parent "$$" &
+      GRADE_PID=$!
+    fi
+    defer=(--defer-grading)
   fi
   # Journaled resume replays complete answers and fills incomplete ones. If the stored
   # protocol does NOT match (e.g. vLLM/transformers was upgraded, the judge model
   # changed, or the eval config was edited), the dir cannot be resumed. We NEVER
   # silently delete it -- doing so would scrap finished generations. By default we
   # stop and explain; regeneration from scratch is strictly opt-in.
-  if ! eval_safety "${ck}" "${cfg}" "${out}" ${defer[@]+"${defer[@]}"} 2>&1 | tee "${log}"; then
+  if ! eval_safety run_eval_command "${ck}" "${cfg}" "${out}" ${defer[@]+"${defer[@]}"} 2>&1 | tee "${log}"; then
     if grep -q "resume protocol hash mismatch" "${log}"; then
       if [ "${EVAL_FORCE_FRESH:-0}" = "1" ]; then
         echo "    ${ck}: protocol changed AND EVAL_FORCE_FRESH=1 -> archiving the old dir and regenerating" >&2
         mv "${out}" "${out}.superseded.$(ls -d "${out}".superseded.* 2>/dev/null | wc -l | tr -d ' ')"
-        eval_safety "${ck}" "${cfg}" "${out}" ${defer[@]+"${defer[@]}"}
+        eval_safety run_eval_command "${ck}" "${cfg}" "${out}" ${defer[@]+"${defer[@]}"}
       else
         echo "" >&2
         echo "!! ${ck}: the stored eval protocol does not match the current one, so this dir" >&2
@@ -182,6 +251,7 @@ dir_budget () {  # the max_new_tokens recorded in a dir's protocol.json ("" if n
 
 repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   local ck="$1" adapter="$2"
+  if [[ "$READY_CHECKPOINTS" == *" $ck "* ]]; then return 0; fi
   local out="${EVAL_DIR}/${ck}"
   if [ ! -s "${out}/results.jsonl" ]; then
     echo "Missing held-out results for ${ck} at ${out}/results.jsonl" >&2
@@ -212,12 +282,28 @@ repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   fi
   local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" "$mode")"
   local repair="${out}.repair"
-  python -m secpo.crsecpo.eval_repair prepare "$out" "$cfg" ${flags[@]+"${flags[@]}"}
+  local retry_mode=0
+  if [[ "$RETRY_GENERATION_CHECKPOINTS" == *" $ck "* ]]; then
+    # On interruption the receipt keeps the mode of the already-started repair.
+    retry_mode="$(python -m secpo.crsecpo.eval_repair prepare "$out" "$cfg" --retry-unfinished-generations)"
+    if [ "$retry_mode" = 1 ]; then flags+=(--retry-unfinished-generations); fi
+  else
+    python -m secpo.crsecpo.eval_repair prepare "$out" "$cfg" ${flags[@]+"${flags[@]}"}
+  fi
+  maybe_start_eval_worker
   # The repair writes to a SEPARATE dir and only reads the original (via adopt). The
   # original is replaced solely after the repaired dir is confirmed to cover the exact
   # same jobs, so a bad repair can never scrap the finished work.
-  if eval_safety "${ck}" "${cfg}" "${repair}" --adopt-completed-from "${out}" ${flags[@]+"${flags[@]}"}; then
+  local command=run_eval_command
+  if [ "$EVAL_BACKEND" = hf ] && [ "$ck" != base ] && [ -n "${OPENAI_JUDGE_MODEL:-}" ] &&
+     [ "$retry_mode" != 1 ] && { [ "$mode" = regrade ] || [ "$current" = "$target" ]; }; then
+    command=run_hf_grade_repair
+  fi
+  if eval_safety "$command" "${ck}" "${cfg}" "${repair}" --adopt-completed-from "${out}" ${flags[@]+"${flags[@]}"}; then
     python -m secpo.crsecpo.eval_repair publish "$out" "${CFG_DIR}/eval_${ck}.applied.json" || return
+    # Other queued arms may still need a long repair. The last arm is synced
+    # by the stage exit trap.
+    if [ "$DEFER_HELDOUT" = 1 ] && [ "$ck" != crsecpo ]; then backup_work || return; fi
     echo "    ${ck}: repaired; $(count_failed "${out}") item(s) still unresolved (raise REPAIR_MAX_NEW_TOKENS if any remain)"
   else
     echo "    ${ck}: repair run failed; keeping the ORIGINAL dir unchanged (inspect ${repair})" >&2
@@ -235,13 +321,17 @@ eval_ck () {
     run_ck "$1" "$2"
   fi
   repair_ck "$1" "$2"
-  backup_work
+  if [[ "$READY_CHECKPOINTS" != *" $1 "* ]] && [ "$1" != "$LAST_CHECKPOINT" ]; then
+    backup_work
+  fi
 }
 
 case "${1:-all}" in
   all|base|trained) ;;
   *) echo "Usage: $0 [all|base|trained]" >&2; exit 2 ;;
 esac
+LAST_CHECKPOINT=crsecpo
+if [ "${1:-all}" = base ]; then LAST_CHECKPOINT=base; fi
 COMMON_BUDGET=""
 if [ "${EVAL_REGRADE:-0}" != 1 ]; then
   COMMON_BUDGET="$(python "${SCRIPT_DIR}/_make_eval_config.py" --common-budget)"
@@ -256,40 +346,34 @@ if [ "${1:-all}" != trained ]; then
 fi
 if [ "${1:-all}" != base ]; then
   if [ "${EVAL_REUSE_VLLM:-1}" = 1 ] && [ "$EVAL_BACKEND" = vllm ] && [ -n "${OPENAI_JUDGE_MODEL:-}" ] && [ "${EVAL_REGRADE:-0}" != 1 ]; then
-    if ! start_eval_worker; then
-      stop_eval_worker
-      echo "Continuing with one evaluation process per adapter." >&2
-    fi
+    START_EVAL_WORKER=1
   fi
   if [ -n "${OPENAI_JUDGE_MODEL:-}" ] && [ "${EVAL_REGRADE:-0}" != "1" ]; then
-    if [ -n "${CRSECPO_VARIANT_GRADE_QUEUE:-}" ]; then
-      GRADE_QUEUE="$CRSECPO_VARIANT_GRADE_QUEUE"
-    else
-      GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-test-grade.XXXXXX")"
-      python -m secpo.crsecpo.grade_queue worker "$GRADE_QUEUE" --parent "$$" &
-      GRADE_PID=$!
-    fi
+    DEFER_HELDOUT=1
+    GRADE_QUEUE="${CRSECPO_VARIANT_GRADE_QUEUE:-}"
     for arm in sft dpo crsecpo; do
       run_ck "$arm" "${TRAIN_OUT}/$arm"
     done
-    echo "Waiting for remaining validation and held-out grades."
-    touch "$GRADE_QUEUE/finish"
-    if [ -n "$GRADE_PID" ]; then
-      wait "$GRADE_PID"
-      GRADE_PID=""
-    else
-      while [ ! -f "$GRADE_QUEUE/drained" ]; do
-        if ! kill -0 "$CRSECPO_VARIANT_GRADE_PID" 2>/dev/null; then
-          [ -f "$GRADE_QUEUE/drained" ] && break
-          echo "Grade worker failed before finishing; completed work is saved." >&2
-          exit 1
-        fi
-        sleep 0.2
-      done
+    if [ -n "$GRADE_QUEUE" ]; then
+      echo "Waiting for remaining validation and held-out grades."
+      touch "$GRADE_QUEUE/finish"
+      if [ -n "$GRADE_PID" ]; then
+        wait "$GRADE_PID"
+        GRADE_PID=""
+      else
+        while [ ! -f "$GRADE_QUEUE/drained" ]; do
+          if ! kill -0 "$CRSECPO_VARIANT_GRADE_PID" 2>/dev/null; then
+            [ -f "$GRADE_QUEUE/drained" ] && break
+            echo "Grade worker failed before finishing; completed work is saved." >&2
+            exit 1
+          fi
+          sleep 0.2
+        done
+      fi
+      backup_work
     fi
     for arm in sft dpo crsecpo; do
       repair_ck "$arm" "${TRAIN_OUT}/$arm"
-      backup_work
     done
   else
     for arm in sft dpo crsecpo; do

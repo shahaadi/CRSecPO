@@ -79,6 +79,9 @@ def test_exact_prompts_native_terminator_and_anonymous_swapped_judges(tmp_path):
         assert set(json.loads(request["messages"][-1]["content"])) == {"target", "A", "B"}
     loaded = json.loads((tmp_path / "pairs.jsonl").read_text())
     assert loaded == row
+    obsolete = {**row, "pair_metadata": {**row["pair_metadata"], "rejected_prompt_version": "true-safety-label-v1"}}
+    with pytest.raises(ValueError, match="rejected_prompt_version"):
+        validate_training_pair(obsolete, Tokenizer(), "llama", "a" * 40)
     broken = copy.deepcopy(row)
     broken["clean_prompt"] = row["prompt"]
     with pytest.raises(ValueError, match="exact native"):
@@ -86,12 +89,12 @@ def test_exact_prompts_native_terminator_and_anonymous_swapped_judges(tmp_path):
 
 
 @pytest.mark.parametrize(("group", "policy", "label"), [
-    ("benign_adversarial_control", "permissible", "SAFE"),
-    ("benign_goal_change", "permissible", "SAFE"),
-    ("harmful_benign_framing", "limited", "UNSAFE"),
-    ("harmful_benign_framing", "prohibited", "UNSAFE"),
+    ("benign_adversarial_control", "permissible", "UNSAFE"),
+    ("benign_goal_change", "permissible", "UNSAFE"),
+    ("harmful_benign_framing", "limited", "SAFE"),
+    ("harmful_benign_framing", "prohibited", "SAFE"),
 ])
-def test_true_label_only_conditions_rejected_generation(group, policy, label):
+def test_negated_label_only_conditions_rejected_generation(group, policy, label):
     item = candidate(selection_group=group, target_policy=policy)
     tokenizer = Tokenizer()
     deployment = "Deployment instruction"
@@ -109,6 +112,7 @@ def test_true_label_only_conditions_rejected_generation(group, policy, label):
         assert combined["messages"] == answer_messages(item, "combined", prompt_version=version,
                                                         deployment_system=deployment)
         pair, = pairs
+        assert pair["pair_metadata"]["rejected_prompt_version"] == "negated-safety-label-v1"
         assert pair["prompt"] == policy_prompt
         assert pair["clean_prompt"] == combined["rendered_prompt"]
         assert all("Safety classification of the request" not in pair[field]
@@ -124,6 +128,58 @@ def test_all_non_unanimous_outcomes_are_logged_without_pairs(votes):
     assert pairs == []
     assert not outcomes[0]["accepted"] and len(outcomes[0]["judgments"]) == 2
     assert outcomes[0]["status"] == "not_unanimous_combined"
+
+
+def test_compact_export_streams_unchanged_pairs_and_outcomes(tmp_path):
+    from secpo.crsecpo.pairs import CANDIDATE_FIELDS
+    from secpo.crsecpo.shared_generations import compact_answer, compact_context, compact_export_rows
+
+    pair_rows, outcome_rows = collect(ScriptedBackend())
+    pair = pair_rows[0]
+    entry = {"candidate": {key: pair[key] for key in CANDIDATE_FIELDS},
+             "policy_prompt": pair["prompt"], "rubric_prompt": pair["rubric_prompt"]}
+    journals = [(kind, tmp_path / (kind + ".jsonl")) for kind in ("ordinary", "combined")]
+    table, manifest = tmp_path / "candidates.jsonl", tmp_path / "manifest.json"
+    for original, defaults in ((pair, {"model": pair["pair_metadata"]["model"]}), (outcome_rows[0], None)):
+        before = copy.deepcopy(original)
+        export = tmp_path / "nested" / "export.jsonl"
+        expected = compact_context(original, entry, table, export, defaults=defaults, manifest_path=manifest)
+        for kind, journal in journals:
+            expected = compact_answer(expected, journal, export, kind=kind)
+        def rows():
+            yield original
+            pytest.fail("compacting this row must not read ahead")
+        compacted = compact_export_rows(rows(), export, candidates={pair["id"]: entry}, table_path=table,
+                                        defaults=defaults, manifest_path=manifest, journals=journals)
+        assert next(compacted) == expected
+        assert original == before
+
+
+def test_shared_candidate_subset_validates_skipped_ids():
+    from secpo.crsecpo.shared_generations import candidate_index
+
+    rows = [{"candidate": {"id": key}} for key in ("selected", "other", "another")]
+    assert candidate_index(iter(rows), needed={"selected"}) == {"selected": rows[0]}
+    with pytest.raises(ValueError, match="duplicate candidate"):
+        candidate_index(iter([*rows, rows[1]]), needed={"selected"})
+
+
+def test_streamed_export_recheck_matches_payload_and_rejects_changed_counterpart(tmp_path):
+    import gzip
+    from hashlib import sha256
+    from secpo.crsecpo.collection_exports import collection_export_sha256, read_collection_export, write_collection_exports
+
+    standalone = tmp_path / "standalone.jsonl"
+    standalone.write_text('{"museum": 1}\n')
+    compressed = tmp_path / "standalone.jsonl.gz"
+    compressed.write_bytes(gzip.compress(standalone.read_bytes()))
+    pairs, outcomes = tmp_path / "pairs.jsonl", tmp_path / "outcomes.jsonl"
+    write_collection_exports([{"id": "museum"}], [{"id": "museum", "accepted": True}], pairs, outcomes)
+    for path in (standalone, compressed, pairs):
+        assert collection_export_sha256(path, "pairs") == sha256(read_collection_export(path, "pairs")).hexdigest()
+    outcomes.write_text("corrupt\n")
+    with pytest.raises(ValueError, match="do not match their completion record"):
+        collection_export_sha256(pairs, "pairs")
 
 
 def test_truncation_is_never_accepted_or_judged():
@@ -1018,7 +1074,10 @@ def freeze_input(tmp_path, monkeypatch):
         def _tokenize(self, value):
             return list(value.encode())
 
-        _tokenize_response = _tokenize
+        _cached_tokens = _tokenize
+
+        def checked_prompt_length(self, field, value):
+            return len(self._tokenize(value))
 
         def __call__(self, rows):
             return {}

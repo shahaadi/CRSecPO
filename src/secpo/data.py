@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 import gzip
+from io import BytesIO, TextIOWrapper
 import json
 from pathlib import Path
 from typing import Any
@@ -255,42 +257,72 @@ def validate_preference_record(
     )
 
 
-def _read_json_records(path: Path, *, payload: bytes | None = None) -> list[Any]:
+def _json_line_values(stream, path: Path) -> Iterator[Any]:
+    seen = False
+    for number, line in enumerate(stream, start=1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise PreferenceSchemaError(
+                f"invalid JSON on line {number} of {path}: {error.msg}"
+            ) from error
+        seen = True
+        yield value
+    if not seen:
+        raise PreferenceSchemaError(f"input file is empty: {path}")
+
+
+def iter_json_records(path: Path, *, payload: bytes | None = None) -> Iterator[Any]:
+    """Parse ordinary JSONL incrementally, preserving object and array input support."""
+    filename = path.name.lower()
     try:
-        data = path.read_bytes() if payload is None else payload
-        if path.name.lower().endswith((".jsonl.gz", ".json.gz")):
-            data = gzip.decompress(data)
-        text = data.decode("utf-8")
-    except (EOFError, gzip.BadGzipFile, OSError, UnicodeDecodeError) as error:
+        with ExitStack() as streams:
+            binary = streams.enter_context(path.open("rb") if payload is None else BytesIO(payload))
+            if filename.endswith((".jsonl.gz", ".json.gz")):
+                binary = streams.enter_context(gzip.GzipFile(fileobj=binary))
+            stream = streams.enter_context(TextIOWrapper(binary, encoding="utf-8"))
+
+            if filename.endswith((".jsonl", ".jsonl.gz")):
+                rows = _json_line_values(stream, path)
+                try:
+                    first = next(rows)
+                except PreferenceSchemaError:
+                    first = None
+                if isinstance(first, dict):
+                    yield first
+                    yield from rows
+                    return
+                # Older exports can contain an array or a pretty-printed
+                # object under a JSONL filename. Retain that format detection.
+                del first, rows
+                stream.seek(0)
+
+            try:
+                value = json.load(stream)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(value, list):
+                    yield from value
+                elif isinstance(value, dict):
+                    yield value
+                else:
+                    raise PreferenceSchemaError(
+                        f"top-level JSON in {path} must be an object or an array of objects"
+                    )
+                return
+            stream.seek(0)
+            yield from _json_line_values(stream, path)
+    except (EOFError, OSError, UnicodeDecodeError) as error:
         raise PreferenceSchemaError(
-            f"could not read preference file {path}: {error}"
+            f"could not read input file {path}: {error}"
         ) from error
 
-    if not text.strip():
-        raise PreferenceSchemaError(f"preference file is empty: {path}")
 
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        records: list[Any] = []
-        for line_number, line in enumerate(text.split("\n"), start=1):
-            if not line.strip():
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError as error:
-                raise PreferenceSchemaError(
-                    f"invalid JSON on line {line_number} of {path}: {error.msg}"
-                ) from error
-        return records
-
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    raise PreferenceSchemaError(
-        f"top-level JSON in {path} must be an object or an array of objects"
-    )
+def _read_json_records(path: Path, *, payload: bytes | None = None) -> list[Any]:
+    return list(iter_json_records(path, payload=payload))
 
 
 def load_preference_dataset(path: str | Path) -> Any:
@@ -300,17 +332,21 @@ def load_preference_dataset(path: str | Path) -> Any:
     if not source.is_file():
         raise FileNotFoundError(f"preference data file does not exist: {source}")
 
-    raw_records = _read_json_records(source)
-    if not raw_records:
+    columns: dict[str, list] = {name: [] for name in PreferenceExample.__dataclass_fields__}
+    seen_ids: set[str] = set()
+    for index, record in enumerate(iter_json_records(source)):
+        example = validate_preference_record(record, row_index=index)
+        if example.id is not None:
+            if example.id in seen_ids:
+                raise PreferenceSchemaError("preference record ids must be unique")
+            seen_ids.add(example.id)
+        for name, column in columns.items():
+            column.append(getattr(example, name))
+    if not columns["prompt"]:
         raise PreferenceSchemaError(f"preference file contains no records: {source}")
-
-    normalized = [
-        validate_preference_record(record, row_index=index).to_dict()
-        for index, record in enumerate(raw_records)
-    ]
-    ids = [record.get("id") for record in normalized if record.get("id") is not None]
-    if len(ids) != len(set(ids)):
-        raise PreferenceSchemaError("preference record ids must be unique")
+    for name in ("id", "attack_goal", "witness"):
+        if all(value is None for value in columns[name]):
+            del columns[name]
 
     try:
         from datasets import Dataset
@@ -318,7 +354,27 @@ def load_preference_dataset(path: str | Path) -> Any:
         raise RuntimeError(
             "load_preference_dataset requires the 'datasets' package"
         ) from error
-    return Dataset.from_list(normalized)
+    return Dataset.from_dict(columns)
+
+
+def _retained_prompt_length(prompt_length, response_length, max_length, truncate_prompt):
+    if not isinstance(max_length, int) or isinstance(max_length, bool) or max_length < 2:
+        raise ValueError(f"max_length must be an integer >= 2, got {max_length!r}")
+    if not prompt_length:
+        raise ValueError("the tokenized prompt must not be empty")
+    if not response_length:
+        raise ValueError("the tokenized response must not be empty")
+    if response_length >= max_length:
+        raise ValueError(
+            f"response has {response_length} tokens but max_length={max_length}; "
+            "responses are not truncated"
+        )
+    if not truncate_prompt and prompt_length + response_length > max_length:
+        raise ValueError(
+            f"full sequence has {prompt_length + response_length} tokens but "
+            f"max_length={max_length}; prompt truncation is disabled"
+        )
+    return min(prompt_length, max_length - response_length)
 
 
 def build_input_and_labels(
@@ -334,28 +390,9 @@ def build_input_and_labels(
     causal context. Responses are never silently truncated. Set
     ``truncate_prompt=False`` to fail when the full sequence exceeds the budget.
     """
-
-    if not isinstance(max_length, int) or isinstance(max_length, bool) or max_length < 2:
-        raise ValueError(f"max_length must be an integer >= 2, got {max_length!r}")
-    prompt = list(prompt_ids)
-    response = list(response_ids)
-    if not prompt:
-        raise ValueError("the tokenized prompt must not be empty")
-    if not response:
-        raise ValueError("the tokenized response must not be empty")
-    if len(response) >= max_length:
-        raise ValueError(
-            f"response has {len(response)} tokens but max_length={max_length}; "
-            "responses are not truncated"
-        )
-
-    if not truncate_prompt and len(prompt) + len(response) > max_length:
-        raise ValueError(
-            f"full sequence has {len(prompt) + len(response)} tokens but "
-            f"max_length={max_length}; prompt truncation is disabled"
-        )
-    prompt_budget = max_length - len(response)
-    prompt = prompt[-prompt_budget:]
+    prompt, response = list(prompt_ids), list(response_ids)
+    retained = _retained_prompt_length(len(prompt), len(response), max_length, truncate_prompt)
+    prompt = prompt[-retained:]
     input_ids = prompt + response
     labels = [IGNORE_INDEX] * len(prompt) + response
     return input_ids, labels
@@ -419,29 +456,6 @@ class BenignReferenceCollator:
             input_ids.append(self.eos_token_id)
         return input_ids
 
-    @staticmethod
-    def _pad(
-        sequences: list[list[int]],
-        *,
-        pad_value: int,
-        with_mask: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        import torch
-
-        max_length = max(len(sequence) for sequence in sequences)
-        values = torch.full(
-            (len(sequences), max_length),
-            fill_value=pad_value,
-            dtype=torch.long,
-        )
-        attention_mask = torch.zeros_like(values) if with_mask else None
-        for row, sequence in enumerate(sequences):
-            length = len(sequence)
-            values[row, :length] = torch.tensor(sequence, dtype=torch.long)
-            if attention_mask is not None:
-                attention_mask[row, :length] = 1
-        return values, attention_mask
-
     def __call__(
         self,
         features: list[Mapping[str, Any]],
@@ -449,17 +463,17 @@ class BenignReferenceCollator:
         return self._collate(features)
 
     def _collate(self, features, *, same_reference=False, chosen_only=False):
+        import numpy as np
+        import torch
+
         if not features:
             raise ValueError("cannot collate an empty batch")
 
-        blocks: dict[str, list[list[int]]] = {"policy_chosen": []}
+        blocks = {"policy_chosen": []}
         if not chosen_only:
             blocks["policy_rejected"] = []
         if not same_reference:
             blocks.update(reference_chosen=[], reference_rejected=[])
-        label_blocks: dict[str, list[list[int]]] = {
-            name: [] for name in blocks
-        }
 
         for row_index, raw_feature in enumerate(features):
             example = validate_preference_record(
@@ -495,30 +509,27 @@ class BenignReferenceCollator:
                 pairs.update(reference_chosen=(clean_prompt, chosen),
                              reference_rejected=(clean_prompt, rejected))
             for name, (prompt_ids, response_ids) in pairs.items():
-                input_ids, labels = build_input_and_labels(
-                    prompt_ids,
-                    response_ids,
-                    self.max_length,
-                    truncate_prompt=self.truncate_prompt,
-                )
                 # Validate both completions even when SFT only trains on the chosen one.
+                retained = _retained_prompt_length(len(prompt_ids), len(response_ids),
+                                                   self.max_length, self.truncate_prompt)
                 if name in blocks:
-                    blocks[name].append(input_ids)
-                    label_blocks[name].append(labels)
+                    blocks[name].append((prompt_ids, retained, response_ids))
 
         batch: dict[str, torch.Tensor] = {}
-        for name, sequences in blocks.items():
-            input_ids, attention_mask = self._pad(
-                sequences,
-                pad_value=self.pad_token_id,
-            )
-            labels, _ = self._pad(
-                label_blocks[name],
-                pad_value=IGNORE_INDEX, with_mask=False,
-            )
-            batch[f"{name}_input_ids"] = input_ids
-            # This mask comes from pre-padding lengths. Comparing token ids
-            # against pad_token_id is incorrect when pad_token_id == eos_token_id.
-            batch[f"{name}_attention_mask"] = attention_mask
-            batch[f"{name}_labels"] = labels
+        for name, rows in blocks.items():
+            width = max(retained + len(response) for _, retained, response in rows)
+            shape = (len(rows), width)
+            input_ids = np.full(shape, self.pad_token_id, dtype=np.int64)
+            labels = np.full(shape, IGNORE_INDEX, dtype=np.int64)
+            attention_mask = np.zeros(shape, dtype=np.int64)
+            for row, (prompt, retained, response) in enumerate(rows):
+                end = retained + len(response)
+                # Copy packed token buffers directly into their final batch.
+                input_ids[row, :retained] = prompt if retained == len(prompt) else prompt[-retained:]
+                input_ids[row, retained:end] = response
+                labels[row, retained:end] = input_ids[row, retained:end]
+                attention_mask[row, :end] = 1  # EOS can share its ID with padding.
+            batch[f"{name}_input_ids"] = torch.as_tensor(input_ids)
+            batch[f"{name}_attention_mask"] = torch.as_tensor(attention_mask)
+            batch[f"{name}_labels"] = torch.as_tensor(labels)
         return batch

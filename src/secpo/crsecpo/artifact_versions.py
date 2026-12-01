@@ -78,22 +78,30 @@ def _replace_link(path, target):
     _sync_directory(path.parent)
 
 
-def _fingerprint(directory, members, *, sync=False, payloads=None):
+def version_fingerprint(digests):
+    """Combine raw member SHA-256 digests into the committed directory name."""
     fingerprint = hashlib.sha256()
-    for name in sorted(members):
+    for name in sorted(digests):
         fingerprint.update(name.encode() + b"\0")
+        fingerprint.update(digests[name])
+    return fingerprint.hexdigest()
+
+
+def _fingerprint(directory, members, *, sync=False, payloads=None):
+    digests = {}
+    for name in members:
         if payloads is not None and name in payloads:
-            fingerprint.update(hashlib.sha256(payloads[name]).digest())
+            digests[name] = hashlib.sha256(payloads[name]).digest()
             continue
         path = directory / name
         if path.suffix == ".jsonl" and not path.exists():
-            fingerprint.update(bytes.fromhex(logical_jsonl_sha256(path)))
+            digests[name] = bytes.fromhex(logical_jsonl_sha256(path))
         else:
             with path.open("rb") as handle:
-                fingerprint.update(hashlib.file_digest(handle, "sha256").digest())
+                digests[name] = hashlib.file_digest(handle, "sha256").digest()
                 if sync:
                     os.fsync(handle.fileno())
-    return fingerprint.hexdigest()
+    return version_fingerprint(digests)
 
 
 def _store_version(stage, root, members):
@@ -102,6 +110,13 @@ def _store_version(stage, root, members):
     if version.exists():
         try:
             if _fingerprint(version, members) == fingerprint:
+                # A writer can republish a previously compressed generation.
+                # Restore its ordinary public views from the identical staged bytes.
+                for name in members:
+                    member = version / name
+                    if member.suffix == ".jsonl" and not member.is_file():
+                        os.replace(stage / name, member)
+                        _sync_directory(version)
                 return version
         except FileNotFoundError:
             pass
@@ -118,6 +133,11 @@ def read_version_file(anchor, name, members):
     version = committed_version(anchor)
     if version is None:
         return None
+    return read_version_member(version, name, members)
+
+
+def read_version_member(version, name, members):
+    """Verify a member of the exact generation selected by the caller."""
     path = version / name
     try:
         payload = read_jsonl_bytes(path) if path.suffix == ".jsonl" else path.read_bytes()
@@ -129,13 +149,15 @@ def read_version_file(anchor, name, members):
     return payload
 
 
-def publish_version(anchor, views, write_files, *, legacy=None, verify_source=None):
+def publish_version(anchor, views, write_files, *, legacy=None, legacy_views=None, verify_source=None):
     """Stage a complete generation and atomically switch all public views.
 
     The caller holds the writer lock. Old generations remain available to
     readers that already resolved the pointer.
     """
-    for path, name in views.items():
+    legacy_views = views if legacy_views is None else legacy_views
+    all_views = {**legacy_views, **views}
+    for path, name in all_views.items():
         if is_version_view(path) and os.readlink(path) != version_view_target(anchor, path, name):
             raise ValueError(f"artifact view belongs to another publication: {path}")
     root = version_root(anchor)
@@ -150,17 +172,17 @@ def publish_version(anchor, views, write_files, *, legacy=None, verify_source=No
     if verify_source is not None:
         verify_source()
 
-    # Convert a valid pre-versioned export without changing its visible bytes.
-    if committed_version(anchor) is None and legacy is not None and all(path.is_file() for path in views):
+    # Preserve the original flat files before replacing their public paths.
+    if committed_version(anchor) is None and legacy is not None and all(path.is_file() for path in legacy_views):
         with tempfile.TemporaryDirectory(dir=root) as temporary:
             stage = Path(temporary)
-            for path, name in views.items():
+            for path, name in legacy_views.items():
                 shutil.copyfile(path, stage / name)
             legacy(stage)
-            previous = _store_version(stage, root, views.values())
+            previous = _store_version(stage, root, legacy_views.values())
         _replace_link(root / "current", previous.name)
 
-    for path, name in views.items():
+    for path, name in all_views.items():
         target = version_view_target(anchor, path, name)
         if not path.is_symlink() or os.readlink(path) != target:
             _replace_link(path, target)

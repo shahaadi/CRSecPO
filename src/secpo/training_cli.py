@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, fields
 import json
 import math
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Keep the release self-contained and local-only with respect to experiment
 # reporting. Model files may still be downloaded from the model hub.
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["DISABLE_TELEMETRY"] = "1"
 
-import torch
-from peft import LoraConfig, TaskType, get_peft_model
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments
+from .crsecpo.inference import ModelSpec
 
+if TYPE_CHECKING:
+    import torch
+    from transformers import TrainingArguments
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,8 @@ class SecPOTrainingConfig:
     online_timeout_seconds: float = 1800.0
     online_poll_seconds: float = 1.0
     online_retain_files: bool = False
+    tokenizer_id: str | None = None
+    tokenizer_revision: str | None = None
 
 
 _REQUIRED_CONFIG_FIELDS = frozenset(
@@ -141,28 +145,27 @@ def _finite_number(
         raise ValueError(f"{name} must be in {interval}, got {value!r}")
 
 
-def _public_model_id(value: Any) -> str:
+def _public_model_id(value: Any, name: str = "model_name_or_path") -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("model_name_or_path must be a non-empty public model id")
+        raise ValueError(f"{name} must be a non-empty public model id")
     value = value.strip()
     path = Path(value)
     if path.is_absolute() or value.startswith((".", "~")) or path.exists():
         raise ValueError(
-            "model_name_or_path must be a public model id, not a local path; "
-            "PEFT stores this value in adapter metadata"
+            f"{name} must be a public model id, not a local path"
         )
     pieces = value.split("/")
     if len(pieces) != 2 or any(not piece for piece in pieces):
         raise ValueError(
-            "model_name_or_path must use the public 'organization/model' form"
+            f"{name} must use the public 'organization/model' form"
         )
     return value
 
 
-def _immutable_model_revision(value: Any) -> str:
+def _immutable_model_revision(value: Any, name: str = "model_revision") -> str:
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
         raise ValueError(
-            "model_revision must be a lowercase 40-character commit digest"
+            f"{name} must be a lowercase 40-character commit digest"
         )
     return value
 
@@ -198,6 +201,10 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
     values = dict(raw)
     values["model_name_or_path"] = _public_model_id(values["model_name_or_path"])
     values["model_revision"] = _immutable_model_revision(values["model_revision"])
+    if values.get("tokenizer_id") is not None:
+        values["tokenizer_id"] = _public_model_id(values["tokenizer_id"], "tokenizer_id")
+    if values.get("tokenizer_revision") is not None:
+        values["tokenizer_revision"] = _immutable_model_revision(values["tokenizer_revision"], "tokenizer_revision")
     for name in ("data_file", "output_dir"):
         if not isinstance(values[name], str) or not values[name].strip():
             raise ValueError(f"{name} must be a non-empty string")
@@ -410,6 +417,8 @@ def load_training_config(path: str | Path) -> SecPOTrainingConfig:
 
 
 def _torch_dtype(name: str) -> torch.dtype:
+    import torch
+
     return {
         "bfloat16": torch.bfloat16,
         "float16": torch.float16,
@@ -418,9 +427,12 @@ def _torch_dtype(name: str) -> torch.dtype:
 
 
 def _load_tokenizer(config: SecPOTrainingConfig) -> Any:
+    from transformers import AutoTokenizer
+
+    spec = ModelSpec.from_training_config(config)
     tokenizer = AutoTokenizer.from_pretrained(
-        config.model_name_or_path,
-        revision=config.model_revision,
+        spec.tokenizer_id,
+        revision=spec.tokenizer_revision,
         use_fast=True,
         trust_remote_code=config.trust_remote_code,
     )
@@ -432,7 +444,19 @@ def _load_tokenizer(config: SecPOTrainingConfig) -> Any:
     return tokenizer
 
 
+@dataclass(frozen=True)
+class LoadedBaseDefaults:
+    model_id: str
+    revision: str
+    attention: str
+    generation: Any
+    config_fields: dict[str, Any]
+
+
 def _load_policy(config: SecPOTrainingConfig) -> torch.nn.Module:
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import AutoModelForCausalLM
+
     model_kwargs: dict[str, Any] = {
         "dtype": _torch_dtype(config.torch_dtype),
         "trust_remote_code": config.trust_remote_code,
@@ -440,11 +464,31 @@ def _load_policy(config: SecPOTrainingConfig) -> torch.nn.Module:
     if config.attn_implementation is not None:
         model_kwargs["attn_implementation"] = config.attn_implementation
 
-    base_model = AutoModelForCausalLM.from_pretrained(
+    validation = getattr(config, "validation_judge_config", None) or {}
+    judge = validation.get("judge_model")
+    check_judge = (isinstance(judge, dict) and judge == ModelSpec.from_training_config(config).to_dict()
+        and not config.trust_remote_code and config.attn_implementation is None
+        and not validation.get("judge_adapter_path") and not validation.get("judge_adapter_sha256")
+        and validation.get("dtype") == config.torch_dtype
+        and getattr(config, "validation_judge_steps", 0))
+    if check_judge:
+        model_kwargs["output_loading_info"] = True
+    loaded = AutoModelForCausalLM.from_pretrained(
         config.model_name_or_path,
         revision=config.model_revision,
         **model_kwargs,
     )
+    base_model, loading_info = loaded if check_judge else (loaded, None)
+    defaults = None
+    if (loading_info is not None and getattr(base_model.config, "model_type", None) == "llama"
+            and not getattr(base_model, "peft_config", None)
+            and not any(loading_info.get(key) for key in ("missing_keys", "mismatched_keys", "error_msgs"))):
+        # Trainer can align special tokens with its training tokenizer and
+        # training disables the base KV cache. Preserve the standalone judge's defaults.
+        defaults = LoadedBaseDefaults(config.model_name_or_path, config.model_revision,
+            base_model.config._attn_implementation, deepcopy(base_model.generation_config),
+            {key: deepcopy(getattr(base_model.config, key, None))
+             for key in ("use_cache", "pad_token_id", "bos_token_id", "eos_token_id")})
     base_model.config.use_cache = False
     lora_config = LoraConfig(
         r=config.lora_r,
@@ -455,6 +499,8 @@ def _load_policy(config: SecPOTrainingConfig) -> torch.nn.Module:
         target_modules=list(config.lora_target_modules),
     )
     policy = get_peft_model(base_model, lora_config)
+    if defaults is not None:
+        policy._crsecpo_loaded_base_defaults = defaults
     if config.gradient_checkpointing:
         # The frozen embedding output must require gradients for checkpointed
         # LoRA layers downstream. This hook does not unfreeze the embeddings.
@@ -469,6 +515,7 @@ def _build_training_arguments(config: SecPOTrainingConfig) -> TrainingArguments:
     (``eval_strategy != "no"``). With the released single-split configs the
     returned arguments are therefore identical to the original SecPO setup.
     """
+    from transformers import TrainingArguments
 
     arguments: dict[str, Any] = dict(
         output_dir=config.output_dir,

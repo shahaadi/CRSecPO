@@ -4,6 +4,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+export CRSECPO_REFERENCE_AGGREGATE="${CRSECPO_REFERENCE_AGGREGATE:-1}"
 export MAX_CANDIDATES="${MAX_CANDIDATES:-all}"
 export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL-gpt-5-mini}"
 
@@ -12,10 +13,13 @@ if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--resume" ] || [ -z "$2" ]; 
   usage
   exit 2
 fi
-if [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
-  echo "Set OPENAI_API_KEY for ${OPENAI_JUDGE_MODEL}, or set OPENAI_JUDGE_MODEL='' for the local judge." >&2
-  exit 1
-fi
+require_judge_key() {
+  if [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+    echo "Set OPENAI_API_KEY for ${OPENAI_JUDGE_MODEL}, or set OPENAI_JUDGE_MODEL='' for the local judge." >&2
+    exit 1
+  fi
+}
+if [ "$#" = 0 ]; then require_judge_key; fi
 
 ROOT="${WORK:-/content/drive/MyDrive/crsecpo_out}"
 case "$ROOT" in
@@ -62,12 +66,6 @@ print(seed)
 PY
 )"
 export SEED
-JUDGE_CACHE_DIR=""
-if [ -n "${OPENAI_JUDGE_MODEL:-}" ]; then
-  JUDGE_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-judge.XXXXXX")"
-  export CRSECPO_SWEEP_JUDGE_CACHE="$JUDGE_CACHE_DIR/grades.sqlite"
-  trap 'rm -rf "$JUDGE_CACHE_DIR"' EXIT
-fi
 echo "Experiment seed: ${SEED}"
 echo "Experiment output root: ${ROOT}"
 echo "Resume after an interruption with: bash ${SCRIPT_DIR}/run_prompt_sweep.sh --resume ${SEED}"
@@ -87,13 +85,22 @@ in_run() (
 run_timed() {
   local stage="$1" started finished status=0
   shift
+  if [ "$stage" = 03_train ]; then
+    # Setup already cached the pinned model. PEFT otherwise probes the Hub
+    # while fingerprinting each validation snapshot and saving checkpoints.
+    local -x HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+  fi
+  # These stages are immediately followed by mark_complete, whose mandatory
+  # mirror includes the outputs and the new timing record before its receipt.
+  local -x CRSECPO_BACKUP_ON_MARK=0
+  case "$stage" in 02_freeze_pairs|05_aggregate) CRSECPO_BACKUP_ON_MARK=1 ;; esac
   started="$(date +%s)"
   bash "${SCRIPT_DIR}/${stage}.sh" "$@" || status=$?
   finished="$(date +%s)"
   if [ -d "$LOCAL_WORK" ]; then
     printf '%s%s\t%s\t%s\t%s\n' "$stage" "${1:+ $1}" "$started" "$((finished - started))" "$status" \
       >> "$LOCAL_WORK/timings.tsv"
-    if [ "$WORK" != "$LOCAL_WORK" ]; then
+    if [ "$WORK" != "$LOCAL_WORK" ] && { [ "$CRSECPO_BACKUP_ON_MARK" = 0 ] || [ "$status" != 0 ]; }; then
       # The stage's EXIT trap already mirrored its artifacts. Sync just the
       # timing record now, including time spent in a failed invocation.
       if ! { mkdir -p "$WORK" && rsync -a "$LOCAL_WORK/timings.tsv" "$WORK/timings.tsv"; }; then
@@ -164,12 +171,45 @@ finalize_storage() {
   fi
 }
 
-if has_marker "$BASE_NAME" sweep_complete; then
-  if has_marker "$BASE_NAME" storage_finalized; then
-    evict_run "$BASE_NAME"
+cleanup_variant() {
+  local name="$1" receipt="${ROOT}/$1/adapter_cleanup_complete"
+  if [ ! -f "$receipt" ] || { [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$name" ]; }; then
+    evict_run "$name" --adapter-only || return
+    if [ ! -f "$receipt" ]; then touch "$receipt"; fi
   fi
+}
+
+rejected_version="$(PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python -c 'from secpo.crsecpo.prompts import REJECTED_PROMPT_VERSION; print(REJECTED_PROMPT_VERSION)')"
+rejected_marker="rejections_ready_${rejected_version}"
+if has_marker "$BASE_NAME" sweep_complete; then
+  if ! has_marker "$BASE_NAME" "$rejected_marker"; then
+    echo "Completed sweep uses a different rejected-prompt version. Start a fresh seed." >&2
+    exit 1
+  fi
+  # Check the durable receipts before releasing any local copies. A terminal
+  # base marker can survive an incomplete move or a partial restore.
+  for label in base v0 v1 v2 v3 v4; do
+    name="${label}_${SEED}"
+    if [ ! -f "${ROOT}/$name/run_complete" ] || [ ! -f "${ROOT}/$name/storage_finalized" ]; then
+      echo "Incomplete saved sweep: missing completion or archival receipt in ${ROOT}/$name." >&2
+      exit 1
+    fi
+  done
+  for variant in v0 v1 v2 v3 v4; do cleanup_variant "${variant}_${SEED}"; done
+  if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
   echo "Sweep ${SEED} is already complete."
   exit 0
+fi
+if [ "$#" != 0 ]; then require_judge_key; fi
+
+# Keep exact tokenizer results across freezing and training all five variants.
+# The local caches live for this sweep invocation and can be rebuilt on resume.
+CRSECPO_SWEEP_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-sweep.XXXXXX")"
+export CRSECPO_SWEEP_SCRATCH
+trap 'rm -rf "$CRSECPO_SWEEP_SCRATCH"' EXIT
+export CRSECPO_TOKEN_CACHE="$CRSECPO_SWEEP_SCRATCH/tokens.sqlite"
+if [ -n "$OPENAI_JUDGE_MODEL" ]; then
+  export CRSECPO_SWEEP_JUDGE_CACHE="$CRSECPO_SWEEP_SCRATCH/grades.sqlite"
 fi
 
 # Restore the shared baseline after a disconnect even if its eval is finished.
@@ -181,7 +221,7 @@ if ! has_marker "$BASE_NAME" run_complete; then
 fi
 
 # All five variants use the same label-conditioned rejected answers for this seed.
-if ! has_marker "$BASE_NAME" true_label_rejections_ready; then
+if ! has_marker "$BASE_NAME" "$rejected_marker"; then
   for variant in v0 v1 v2 v3 v4; do
     name="${variant}_${SEED}"
     if has_marker "$name" pairs_ready || has_marker "$name" pairs/train_pairs.jsonl.collection.json ||
@@ -191,7 +231,7 @@ if ! has_marker "$BASE_NAME" true_label_rejections_ready; then
     fi
   done
   in_run "$BASE_NAME" v2 run_timed 01_generate_pairs --ordinary-only
-  in_run "$BASE_NAME" v2 mark_complete true_label_rejections_ready
+  in_run "$BASE_NAME" v2 mark_complete "$rejected_marker"
 fi
 export SHARED_ORDINARY_DIR="${LOCAL_ROOT}/${BASE_NAME}/pairs"
 export SHARED_TEACHER_DIR="$SHARED_ORDINARY_DIR" SHARED_TEACHER_BACKUP=""
@@ -214,7 +254,7 @@ for variant in v0 v1 v2 v3 v4; do
     echo "${name} is already complete."
   fi
   finalize_storage "$name" "$variant"
-  evict_run "$name" --adapter-only
+  cleanup_variant "$name"
 done
 finalize_storage "$BASE_NAME" v2
 in_run "$BASE_NAME" v2 mark_complete sweep_complete

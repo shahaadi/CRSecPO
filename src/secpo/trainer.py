@@ -98,6 +98,27 @@ def _adapter_disabled_context(model: torch.nn.Module) -> AbstractContextManager[
     )
 
 
+def _stateless_llama_reference(model):
+    """Recognize frozen Llama references with no training randomness or rotary state updates."""
+    from peft import LoraConfig, PeftModelForCausalLM
+    from transformers import LlamaForCausalLM
+
+    if type(model) is not PeftModelForCausalLM:
+        return False
+    base = model.get_base_model()
+    if (type(base) is not LlamaForCausalLM or getattr(base, "is_quantized", False)
+            or getattr(base.config, "_attn_implementation", None) not in {"eager", "sdpa"}
+            or any(type(config) is not LoraConfig or config.bias != "none" or config.modules_to_save
+                   for config in model.peft_config.values())):
+        return False
+    # Dynamic rotary embeddings can depend on earlier sequence lengths. The
+    # built-in Llama attention is the base model's only source of dropout.
+    rotary = getattr(base.model, "rotary_emb", None)
+    return (getattr(rotary, "rope_type", None) in {"default", "llama3"}
+            and all(getattr(layer.self_attn, "attention_dropout", None) == 0 for layer in base.model.layers)
+            and all(not weight.requires_grad or "lora_" in name for name, weight in model.named_parameters()))
+
+
 class SecPOTrainer(Trainer):
     """Train a PEFT policy against its clean-prompt, adapter-free reference.
 
@@ -110,7 +131,8 @@ class SecPOTrainer(Trainer):
     def __init__(self, *args: Any, beta: float = 0.1,
                  cache_reference_eval: bool = False, policy_pair_batching=False,
                  benchmark_policy_pairs=False, policy_pair_max_tokens=4096, selective_logits=False,
-                 eval_baseline_batch_size=None, eval_policy_pair_batching=False, **kwargs: Any) -> None:
+                 eval_baseline_batch_size=None, eval_policy_pair_batching=False,
+                 reference_first=False, **kwargs: Any) -> None:
         if not isinstance(beta, (int, float)) or isinstance(beta, bool) or beta <= 0:
             raise ValueError(f"beta must be positive, got {beta!r}")
         self.beta = float(beta)
@@ -126,6 +148,7 @@ class SecPOTrainer(Trainer):
         self._eval_fast_verified = None
         self._eval_fused_verified = False
         super().__init__(*args, **kwargs)
+        self._reference_first = reference_first and _stateless_llama_reference(self.model)
 
     @staticmethod
     def _validate_inputs(inputs: dict[str, Any]) -> None:
@@ -231,6 +254,21 @@ class SecPOTrainer(Trainer):
                 return self._batched_policy_scores(model, inputs)
         return self._separate_policy_scores(model, inputs)
 
+    def _reference_scores(self, model, inputs, reference_key):
+        cache = self._eval_reference_scores if reference_key is not None else None
+        if cache is not None and reference_key in cache:
+            cache.move_to_end(reference_key)
+            return cache[reference_key]
+
+        with torch.no_grad(), _adapter_disabled_context(model):
+            chosen = self._forward_block(model, inputs, "reference_chosen")
+            rejected = self._forward_block(model, inputs, "reference_rejected")
+        if cache is not None:
+            cache[reference_key] = tuple(score.detach().cpu().clone() for score in (chosen, rejected))
+            if len(cache) > 2048:
+                cache.popitem(last=False)
+        return chosen, rejected
+
     def compute_secpo_output(
         self,
         model: torch.nn.Module,
@@ -243,6 +281,11 @@ class SecPOTrainer(Trainer):
 
         self._validate_inputs(inputs)
 
+        # Longer reference prompts can require substantial temporary activations.
+        # Finish them before either policy autograd graph enters memory.
+        reference = None
+        if model.training and getattr(self, "_reference_first", False):
+            reference = self._reference_scores(model, inputs, reference_key)
         if eval_fuse is None:
             scores = self._policy_scores(model, inputs)
         elif eval_fuse and self._policy_batch_is_eligible(inputs, max_tokens=max(8192, self.policy_pair_max_tokens)):
@@ -250,28 +293,12 @@ class SecPOTrainer(Trainer):
         else:
             scores = self._separate_policy_scores(model, inputs)
         policy_chosen_logps, policy_rejected_logps = scores
-
-        cache = self._eval_reference_scores if reference_key is not None else None
-        if cache is not None and reference_key in cache:
-            cache.move_to_end(reference_key)
-            reference_chosen_logps, reference_rejected_logps = (
-                score.to(policy_chosen_logps.device) for score in cache[reference_key])
-        else:
-            # The reference shares the frozen base but never the trainable adapter.
-            with torch.no_grad(), _adapter_disabled_context(model):
-                reference_chosen_logps = self._forward_block(model, inputs, "reference_chosen")
-                reference_rejected_logps = self._forward_block(model, inputs, "reference_rejected")
-            if cache is not None:
-                cache[reference_key] = tuple(score.detach().cpu().clone() for score in
-                                             (reference_chosen_logps, reference_rejected_logps))
-                if len(cache) > 2048:
-                    cache.popitem(last=False)
-
+        if reference is None:
+            reference = self._reference_scores(model, inputs, reference_key)
         return secpo_loss(
             policy_chosen_logps,
             policy_rejected_logps,
-            reference_chosen_logps,
-            reference_rejected_logps,
+            *reference,
             beta=self.beta,
         )
 
@@ -306,7 +333,7 @@ class SecPOTrainer(Trainer):
             for field in ("input_ids", "attention_mask", "labels"):
                 tensor = inputs[f"{kind}_{field}"].detach().cpu().contiguous()
                 fingerprint.update(f"{tensor.dtype}:{tuple(tensor.shape)}:".encode())
-                fingerprint.update(tensor.numpy().tobytes())
+                fingerprint.update(tensor.numpy())
         device = next(model.parameters()).device
         return (id(model), device, torch.is_autocast_enabled(device.type),
                 torch.get_autocast_dtype(device.type), fingerprint.digest())
