@@ -22,7 +22,7 @@ fi
 python "${SCRIPT_DIR}/_make_train_config.py"
 
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  ( while true; do sleep 120; backup_work; done ) & SYNC_PID=$!
+  ( while true; do sleep 120; backup_work || true; done ) & SYNC_PID=$!
   trap 'kill ${SYNC_PID} 2>/dev/null || true; backup_work' EXIT
 fi
 

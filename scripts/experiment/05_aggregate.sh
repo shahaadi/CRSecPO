@@ -22,7 +22,7 @@ ATTEST="${ATTEST:-}"   # set to "--independent-families-attested --grading-audit
 UTILITY="${UTILITY:-}" # set UTILITY="--utility-scores /path/to/utility.json" when available
 
 python -m secpo.crsecpo.evaluation aggregate \
-  --run-dir "${EVAL_DIR}/base" \
+  --run-dir "${BASE_EVAL_DIR:-${EVAL_DIR}/base}" \
   --run-dir "${EVAL_DIR}/sft" \
   --run-dir "${EVAL_DIR}/dpo" \
   --run-dir "${EVAL_DIR}/crsecpo" \

@@ -23,7 +23,7 @@ echo "== Stage 1: generate pairs (backend=${PAIRS_BACKEND}, max_candidates=${MAX
 # Pair generation is the long stage. If a Drive backup is configured, mirror the
 # journal to it every 2 min (and once more on exit) so a disconnect loses little.
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  ( while true; do sleep 120; backup_work; done ) & SYNC_PID=$!
+  ( while true; do sleep 120; backup_work || true; done ) & SYNC_PID=$!
   trap 'kill ${SYNC_PID} 2>/dev/null || true; backup_work' EXIT
 fi
 
@@ -46,7 +46,7 @@ gen () {  # $1 = split name, $2 = candidates file
     --max-candidates "${MAX_CANDIDATES}" \
     --model-id "${MODEL_ID}" --model-revision "${MODEL_REVISION}" \
     --tokenizer-id "${TOKENIZER_ID}" --tokenizer-revision "${TOKENIZER_REVISION}" \
-    --seed "${SEED}" --device "${DEVICE}" --backend "${PAIRS_BACKEND}" \
+    --seed "${SEED}" --prompt-version "${PAIR_PROMPT_VERSION}" --device "${DEVICE}" --backend "${PAIRS_BACKEND}" \
     --vllm-gpu-memory-utilization "${PAIRS_GPU_MEM}" --vllm-max-model-len "${PAIRS_MAX_LEN}" \
     --batch-size "${BATCH_SIZE}" \
     ${JUDGE_ARG}

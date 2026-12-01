@@ -2,40 +2,87 @@
 
 This branch contains the Colab framing experiment for Llama‑3.1‑8B‑Instruct.
 It compares the frozen base with SFT, DPO, and combined-reference SecPO on the
-checked-in preview splits. Training uses the same frozen pairs across all three
-arms. The prompt version is `crsecpo-target-rubric-v5`.
+checked-in preview splits across five versions of the teacher prompt. Within
+each variant, all three training methods use the same frozen pairs.
 
-## Run in Colab
+## Run the sweep in Colab
 
-Use a GPU runtime. Mount Google Drive, then run this setup cell. Keep your
-`HF_TOKEN` and `OPENAI_API_KEY` in Colab Secrets. The Hugging Face account must
-have access to Llama‑3.1‑8B‑Instruct.
+Use a GPU runtime. Keep `HF_TOKEN` and `OPENAI_API_KEY` in Colab Secrets and
+accept the Llama-3.1-8B-Instruct license on Hugging Face.
+
+**Cell 1 — Checkout and setup.** Run once per fresh Colab VM.
+
+```python
+from google.colab import userdata
+from pathlib import Path
+import os
+import subprocess
+
+repo = Path("/content/CRSecPO")
+branch = "crsecpo-preview-splits"
+if repo.exists():
+    subprocess.run(["git", "fetch", "origin"], cwd=repo, check=True)
+    subprocess.run(["git", "switch", branch], cwd=repo, check=True)
+    subprocess.run(["git", "pull", "--ff-only", "origin", branch], cwd=repo, check=True)
+else:
+    subprocess.run([
+        "git", "clone", "--branch", branch,
+        "https://github.com/shahaadi/CRSecPO.git", str(repo),
+    ], check=True)
+
+os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+subprocess.run(["bash", "scripts/experiment/00_setup.sh"], cwd=repo, check=True)
+```
+
+**Restart the Colab session** after the setup cell completes. Don't delete the
+runtime, since the restart needs to keep the installed packages and model cache.
+
+**Cell 2 — Run the experiment.** This does not install dependencies.
 
 ```python
 from google.colab import drive, userdata
 import os
+import subprocess
 
-drive.mount('/content/drive')
-%env WORK=/content/drive/MyDrive/crsecpo_75_10_15
-!git clone --branch crsecpo-preview-splits https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
-os.environ['HF_TOKEN'] = userdata.get('HF_TOKEN')
-!cd /content/CRSecPO/scripts/experiment && bash 00_setup.sh
-!pip uninstall -y torchao
-os.environ['OPENAI_API_KEY'] = userdata.get('OPENAI_API_KEY')
+drive.mount("/content/drive")
+os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+os.environ["OPENAI_API_KEY"] = userdata.get("OPENAI_API_KEY")
+os.environ["OPENAI_JUDGE_MODEL"] = "gpt-5-mini"
+os.environ["WORK"] = "/content/drive/MyDrive/crsecpo_out"
+os.environ["MAX_CANDIDATES"] = "all"
+
+subprocess.run(
+    ["bash", "scripts/experiment/run_prompt_sweep.sh"],
+    cwd="/content/CRSecPO",
+    check=True,
+)
 ```
 
-Run the experiment in order. Use `MAX_CANDIDATES=20` for a smoke test in a
-separate work directory. `MAX_CANDIDATES=all` uses all eligible candidates.
+Each sweep invocation chooses a random unused seed and evaluates the
+**frozen** base once, then generates pairs, trains SFT, DPO, and CRSecPO, and
+evaluates and aggregates the results for each prompt variant. It uses that seed
+for pair generation, training, validation, and test evaluation. Run the same
+command again for a new seed, or append `--resume SEED` to continue an interrupted
+sweep with the printed seed. Resume with the same settings.
 
-```python
-%env MAX_CANDIDATES=all
-!cd /content/CRSecPO/scripts/experiment && bash 01_generate_pairs.sh
-!cd /content/CRSecPO/scripts/experiment && bash 02_freeze_pairs.sh
-%env OPENAI_JUDGE_MODEL=gpt-5-mini
-!cd /content/CRSecPO/scripts/experiment && bash 03_train.sh
-!cd /content/CRSecPO/scripts/experiment && bash 04_eval_safety.sh
-!cd /content/CRSecPO/scripts/experiment && bash 05_aggregate.sh
-```
+Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
+`WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
+the results to Drive. Each variant's aggregate reads the shared base results.
+The pinned base weights are downloaded once into the Hugging Face cache.
+
+| Variant | Combined reference prompt |
+| --- | --- |
+| v0 | Historical v3 |
+| v1 | Historical v4 |
+| v2 | Historical v5 |
+| v3 | Final historical v6 |
+| v4 | v2 with one brief check that the final answer doesn't still give prohibited assistance. Only the unsafe teacher prompt changes. |
+
+`MAX_CANDIDATES=all` is the sweep default. For a smoke test, set
+`MAX_CANDIDATES=20` and use a separate `WORK` directory. To run stages manually,
+run scripts 00 through 05 in order. Set `PAIR_PROMPT_VERSION` to choose a variant
+(`v2` by default). The default judge is `gpt-5-mini`; setting
+`OPENAI_JUDGE_MODEL` to an empty value uses the local judge.
 
 The checked-in split is 2,259 train, 301 validation, and 452 test requests.
 Stage 1 generates separate train and validation pair exports. Stage 2 freezes
@@ -54,18 +101,14 @@ the same answers. Each pass fills only missing, errored, or incomplete answers
 using the original seed. Completed answers are never regenerated, and the
 cache keeps one result per answer.
 
-With the Drive path above, the scripts work locally in `/content/crsecpo_75_10_15`
-and mirror the run to `WORK`. Use a fresh directory for this split and keep the
-same split and settings when resuming.
-
-| Artifact | Path under `/content/crsecpo_75_10_15` |
+| Artifact | Path relative to a variant directory |
 | --- | --- |
 | Training candidate answers and outcomes | `pairs/train_outcomes.jsonl` |
 | Frozen shared training pairs and selection manifest | `frozen_train/` |
 | Adapters and Trainer state | `checkpoints/{sft,dpo,crsecpo}/` |
 | Loss per training microbatch and metrics per optimizer step | `checkpoints/<arm>/losses/{microbatches,optimizer_steps}/` |
 | Judge counts and underlying response/grade logs | `checkpoints/<arm>/validation/step-*/` |
-| Per-model safety results | `eval/{base,sft,dpo,crsecpo}/results.jsonl` |
+| Per-model safety results | `eval/{sft,dpo,crsecpo}/results.jsonl` (base is in its own directory) |
 | Aggregate safety report | `aggregate/summary.json` |
 
 Judge counts include safe, unsafe, and combined denominators, refusals,

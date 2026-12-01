@@ -24,6 +24,11 @@ mode = os.environ.get("MODE", "normal")
 
 config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 config.setdefault("generation", {})
+config["seed"] = int(os.environ["SEED"])
+config["model"].update(
+    model_id=os.environ["MODEL_ID"], model_revision=os.environ["MODEL_REVISION"],
+    tokenizer_id=os.environ["TOKENIZER_ID"], tokenizer_revision=os.environ["TOKENIZER_REVISION"],
+)
 
 if os.environ.get("ADAPTER"):
     config["adapter_path"] = os.environ["ADAPTER"]

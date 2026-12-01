@@ -16,11 +16,15 @@ from pathlib import Path
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
 judge_config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
+seed = int(os.environ["SEED"])
+judge_config["seed"] = seed
 judge_model = os.environ["OPENAI_JUDGE_MODEL"].strip()
 if judge_model:
     judge_config["judge_model"] = {"provider": "openai", "model": judge_model}
 
 template.update({
+    "seed": seed,
+    "data_seed": seed,
     "model_name_or_path": os.environ["MODEL_ID"],
     "model_revision": os.environ["MODEL_REVISION"],
     # Overridden on the CLI per stage, but must be present and valid here.

@@ -23,7 +23,7 @@ from .artifact_versions import logical_artifact_path
 from .collection_exports import read_collection_export
 
 METHODS = ("sft", "dpo", "crsecpo", "rubric_only")
-COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config")
+COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config", "prompt_version", "seed")
 
 
 class PairLengthError(PreferenceSchemaError):
@@ -326,6 +326,11 @@ def _validation_inputs(config, tokenizer, collator, training_rows):
     rows = _read_json_records(path, payload=payload)
     if not rows:
         raise PreferenceSchemaError("validation pair file is empty")
+    settings = {field: training_rows[0]["pair_metadata"].get(field) for field in COLLECTION_FIELDS} if training_rows else {}
+    if any(row["pair_metadata"].get(field) != value
+           for row in rows if isinstance(row, dict) and isinstance(row.get("pair_metadata"), dict)
+           for field, value in settings.items()):
+        raise PreferenceSchemaError("validation and training use different pair collection settings")
     seen, errors, usable, excluded = set(), [], [], {}
     for row in rows:
         if not isinstance(row, dict):

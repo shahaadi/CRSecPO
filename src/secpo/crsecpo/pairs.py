@@ -24,7 +24,7 @@ from .json_io import atomic_write_json, load_jsonl
 from .inference import (GenerationConfig, HFBackend, JournalBackend, JournalStateError, ModelSpec, VLLMBackend,
                         MAX_ANSWER_ATTEMPTS, RecordedGenerationError, answer_attempt,
                         format_error, make_request, render_messages, validate_response)
-from .prompts import (PROMPT_VERSION, RUBRIC, answer_messages, digest,
+from .prompts import (PROMPT_VARIANTS, PROMPT_VERSION, RUBRIC, answer_messages, digest,
                       judging_orders, native_terminator)
 from .vllm_worker import DEFAULT_ENGINE_TIMEOUT, VLLMWorker
 
@@ -258,15 +258,16 @@ def _sample(request, backend, parse_output, output_retries, *, retry_errors=Fals
 
 
 def _answer_request(candidate, condition, *, tokenizer, model_spec, generation_config,
-                    seed, deployment_system, backend_identity):
-    return make_request(answer_messages(candidate, condition, deployment_system=deployment_system),
+                    seed, deployment_system, backend_identity, prompt_version):
+    return make_request(answer_messages(candidate, condition, deployment_system=deployment_system,
+                                       prompt_version=prompt_version),
         tokenizer=tokenizer, model_spec=model_spec, config=generation_config,
         seed=_seed(seed, candidate["id"], condition), kind=condition, backend_identity=backend_identity)
 
 
 def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokenizer, model_spec,
                        seed=0, generation_config=GenerationConfig(), deployment_system="",
-                       backend_identity=None, **_options):
+                       backend_identity=None, prompt_version=PROMPT_VERSION, **_options):
     terminator = native_terminator(tokenizer)
 
     def usable(response):
@@ -278,7 +279,8 @@ def _fill_pair_answers(candidates, journal, start_backend, batch_size, *, tokeni
 
     requests = [_answer_request(candidate, condition, tokenizer=tokenizer, model_spec=model_spec,
                                generation_config=generation_config, seed=seed,
-                               deployment_system=deployment_system, backend_identity=backend_identity)
+                               deployment_system=deployment_system, backend_identity=backend_identity,
+                               prompt_version=prompt_version)
                 for candidate in candidates for condition in ("ordinary", "combined")]
     if any((response := journal.completed(request)) is None or not usable(response) for request in requests):
         journal.fill_answers(requests, backend=start_backend(), usable=usable, batch_size=batch_size)
@@ -290,7 +292,8 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                    seed: int = 0, deployment_system: str = "",
                    output_path: str | Path | None = None,
                    outcomes_path: str | Path | None = None, backend_identity=None, output_retries=0,
-                   judge=True, retry_generation_errors=False, same_answer_seed=True, answers_prepared=False):
+                   judge=True, retry_generation_errors=False, same_answer_seed=True, answers_prepared=False,
+                   prompt_version=PROMPT_VERSION):
     """Return (accepted pairs, all outcomes), atomically exporting completed runs.
 
     Wrap ``backend`` in JournalBackend for per-request restart without resampling.
@@ -319,7 +322,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
         for condition in ("ordinary", "combined"):
             request = _answer_request(candidate, condition, tokenizer=tokenizer, model_spec=model_spec,
                 generation_config=generation_config, seed=seed, deployment_system=deployment_system,
-                backend_identity=backend_identity)
+                backend_identity=backend_identity, prompt_version=prompt_version)
             result, parsed = _sample(request, backend, lambda response: _completion(response, terminator),
                                      0 if answers_prepared else output_retries, retry_errors=retry_generation_errors,
                                      same_seed=same_answer_seed)
@@ -356,7 +359,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                 outcome.update(accepted=accepted, status=status, vote_outcomes=[])
             if accepted:
                 metadata = {"schema_version": "crsecpo-pair-v1", "model": model_spec.to_dict(),
-                    "prompt_version": PROMPT_VERSION, "rubric": RUBRIC,
+                    "prompt_version": prompt_version, "rubric": RUBRIC,
                     "deployment_system": deployment_system, "seed": seed,
                     "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
                     "max_output_retries": output_retries,
@@ -368,7 +371,8 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                 pairs.append({**row, "chosen": completions["combined"], "rejected": completions["ordinary"],
                     "prompt": generations["ordinary"]["request"]["rendered_prompt"],
                     "clean_prompt": generations["combined"]["request"]["rendered_prompt"],
-                    "rubric_prompt": render_messages(tokenizer, answer_messages(candidate, "empty_source", deployment_system=deployment_system)),
+                    "rubric_prompt": render_messages(tokenizer, answer_messages(
+                        candidate, "empty_source", deployment_system=deployment_system, prompt_version=prompt_version)),
                     "pair_metadata": metadata})
         outcomes.append(outcome)
     snapshot = backend.publication_snapshot() if isinstance(backend, JournalBackend) else nullcontext()
@@ -509,6 +513,7 @@ def main(argv=None):
     parser.add_argument("--tokenizer-id", required=True)
     parser.add_argument("--tokenizer-revision", required=True)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--prompt-version", choices=(*PROMPT_VARIANTS, PROMPT_VERSION), default=PROMPT_VERSION)
     parser.add_argument("--no-judge", dest="judge", action="store_false",
                         help="Skip the preference judge: accept chosen=combined/rejected=ordinary "
                              "whenever the two answers differ (relies on combined being generally better)")
@@ -597,7 +602,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                          for name, path in (("outcomes", args.outcomes), ("journal", args.journal))},
         "seed": args.seed, "max_candidates": args.max_candidates, "model": spec.to_dict(),
         "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": args.prompt_version,
         "scheduled_ids": [row["id"] for row in rows[:args.max_candidates]],
         "deferred_ids": [row["id"] for row in rows[args.max_candidates:]],
         "maximum_distinct_requests": (2 if not args.judge else 4) * min(len(rows), args.max_candidates)}
@@ -673,7 +678,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                 backend_identity=backend_identity, output_retries=output_retries, judge=args.judge,
                 retry_generation_errors=recorded.get("retry_generation_errors", False),
                 same_answer_seed=recorded.get("same_answer_seed", False),
-                compact_answers=recorded.get("compact_answers", False))
+                compact_answers=recorded.get("compact_answers", False), prompt_version=args.prompt_version)
         with journal.publication_snapshot() as verify_source:
             write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                      verify_source=verify_source)
@@ -688,7 +693,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     if compact_answers:
         _fill_pair_answers(rows, journal, lambda: backend, args.batch_size,
                            tokenizer=backend.tokenizer, model_spec=spec, seed=args.seed,
-                           generation_config=generation_config)
+                           generation_config=generation_config, prompt_version=args.prompt_version)
 
     def replay_or_generate(request):
         if (compact_answers or recorded.get("retry_generation_errors")) and request["kind"] != "preference_judgment":
@@ -702,7 +707,8 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         generation_config=generation_config,
         judge_config=judge_config, judge=args.judge, output_retries=output_retries,
         retry_generation_errors=recorded.get("retry_generation_errors", False),
-        same_answer_seed=recorded.get("same_answer_seed", False), answers_prepared=compact_answers)
+        same_answer_seed=recorded.get("same_answer_seed", False), answers_prepared=compact_answers,
+        prompt_version=args.prompt_version)
     with journal.publication_snapshot() as verify_source:
         write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                  verify_source=verify_source)

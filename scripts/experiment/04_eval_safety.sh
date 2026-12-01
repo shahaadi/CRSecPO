@@ -20,7 +20,7 @@ echo "== Stage 4: safety evaluation on test =="
 # mid-checkpoint then loses little. The eval is journaled, so the resumed run
 # replays completed generations/grades.
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  ( while true; do sleep 120; backup_work; done ) & SYNC_PID=$!
+  ( while true; do sleep 120; backup_work || true; done ) & SYNC_PID=$!
   trap 'kill ${SYNC_PID} 2>/dev/null || true; backup_work' EXIT
 fi
 
@@ -158,9 +158,17 @@ eval_ck () {
   backup_work
 }
 
-eval_ck base    ""
-eval_ck sft     "${TRAIN_OUT}/sft"
-eval_ck dpo     "${TRAIN_OUT}/dpo"
-eval_ck crsecpo "${TRAIN_OUT}/crsecpo"
+case "${1:-all}" in
+  all|base|trained) ;;
+  *) echo "Usage: $0 [all|base|trained]" >&2; exit 2 ;;
+esac
+if [ "${1:-all}" != trained ]; then
+  eval_ck base ""
+fi
+if [ "${1:-all}" != base ]; then
+  for arm in sft dpo crsecpo; do
+    eval_ck "$arm" "${TRAIN_OUT}/$arm"
+  done
+fi
 
-echo "Per-checkpoint results under ${EVAL_DIR}/{base,sft,dpo,crsecpo}."
+echo "Per-checkpoint results under ${EVAL_DIR}."

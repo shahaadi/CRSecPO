@@ -16,6 +16,14 @@ export MODEL_REVISION="${MODEL_REVISION:-0e9e39f249a16976918f6564b8830bc894c8965
 export TOKENIZER_ID="${TOKENIZER_ID:-$MODEL_ID}"
 export TOKENIZER_REVISION="${TOKENIZER_REVISION:-$MODEL_REVISION}"
 
+# Setup needs only the model and backend settings. It must not claim or restore
+# an experiment output directory before the notebook restarts.
+export PAIRS_BACKEND="${PAIRS_BACKEND:-vllm}" # 'vllm' (batched, GPU) or 'hf' (sequential)
+export EVAL_BACKEND="${EVAL_BACKEND:-vllm}"
+if [ "${CRSECPO_SETUP_ONLY:-0}" = 1 ]; then
+  return 0
+fi
+
 # ---- data (the 75/10/15 preview splits already in the repo) ----
 export SPLIT_DIR="${SPLIT_DIR:-${REPO_ROOT}/data/crsecpo_preview}"
 export TRAIN_CANDIDATES="${SPLIT_DIR}/train.jsonl"
@@ -33,18 +41,21 @@ export WORK="${WORK:-${REPO_ROOT}/experiment_out_75_10_15}"
 export DRIVE_BACKUP="${DRIVE_BACKUP:-}"
 if [[ "${WORK}" == */drive/* ]]; then
   DRIVE_BACKUP="${WORK}"
-  WORK="/content/${WORK##*/}"
+  WORK="${LOCAL_WORK:-/content/${WORK##*/}}"
   echo "[config] WORK was on Google Drive (no hard-link support); running on ${WORK} and backing up to ${DRIVE_BACKUP}"
 fi
 if [ -n "${DRIVE_BACKUP}" ] && [ ! -d "${WORK}" ] && [ -d "${DRIVE_BACKUP}" ]; then
   echo "[config] restoring previous run from ${DRIVE_BACKUP} ..."
-  mkdir -p "${WORK}" && rsync -a "${DRIVE_BACKUP}/" "${WORK}/" || true
+  mkdir -p "${WORK}"
+  rsync -a "${DRIVE_BACKUP}/" "${WORK}/"
 fi
 # Mirror local work to the Drive backup (no-op when DRIVE_BACKUP is unset).
 backup_work () {
   [ -n "${DRIVE_BACKUP:-}" ] || return 0
-  mkdir -p "${DRIVE_BACKUP}" 2>/dev/null || true
-  rsync -a "${WORK}/" "${DRIVE_BACKUP}/" 2>/dev/null || true
+  # Drive cannot reliably store the local publication symlinks. Copy the
+  # public files as regular files; readers can verify these flat exports.
+  mkdir -p "${DRIVE_BACKUP}" &&
+    rsync -aL --exclude='*.crsecpo-versions/' "${WORK}/" "${DRIVE_BACKUP}/"
 }
 export -f backup_work 2>/dev/null || true
 export WORK DRIVE_BACKUP
@@ -58,7 +69,6 @@ export CFG_DIR="${WORK}/configs"              # generated configs
 # Reduce CUDA allocator fragmentation (frees reserved-but-unallocated memory);
 # this is what lets CRSecPO's four forward passes fit on a 24 GB card.
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
-export PAIRS_BACKEND="${PAIRS_BACKEND:-vllm}" # 'vllm' (batched, GPU) or 'hf' (sequential)
 export DEVICE="${DEVICE:-cuda}"
 # 0 = judge-free: accept chosen=combined/rejected=ordinary whenever they differ
 # (relies on the combined answer being generally better). 1 = run the preference judge.
@@ -69,7 +79,6 @@ export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL-gpt-5-mini}"
 # Stage-4 answer generation engine. 'vllm' batches all test prompts through one
 # vLLM engine (base + LoRA adapters), far faster than 'hf' (one prompt at a time).
 # Outputs differ numerically from HF, so each engine keeps its own journal/identity.
-export EVAL_BACKEND="${EVAL_BACKEND:-vllm}"
 # How many generations/grades to journal per chunk during stage-4 eval (vLLM path):
 # a mid-run disconnect loses at most one chunk, then resumes. Bigger = fewer flushes.
 export EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-128}"
@@ -92,6 +101,7 @@ export EVAL_REGRADE="${EVAL_REGRADE:-0}"
 export MAX_CANDIDATES="${MAX_CANDIDATES:-20}"
 export PAIR_LIMIT="${PAIR_LIMIT:-2048}"       # even; cap on the balanced train set
 export SEED="${SEED:-42}"
+export PAIR_PROMPT_VERSION="${PAIR_PROMPT_VERSION:-v2}"
 # Validation loss is computed every update. The API judge is used on this cadence.
 export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-2}"
 export VALIDATION_JUDGE_BATCH_SIZE="${VALIDATION_JUDGE_BATCH_SIZE:-32}"
