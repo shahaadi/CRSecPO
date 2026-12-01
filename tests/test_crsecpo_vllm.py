@@ -524,7 +524,7 @@ def test_sampling_params_match_hf_effective_settings_and_per_request_seed(fake_v
     sampled, greedy = backend.generate_many([request(seed=11), request(temperature=0.0, seed=12)])
     (_, params), = backend.llm.seen
     assert params[0].kwargs == {"n": 1, "max_tokens": 64, "seed": 11, "stop_token_ids": [7, 9],
-                                "ignore_eos": False, "repetition_penalty": 1.0, "temperature": 0.7,
+                                "ignore_eos": False, "detokenize": False, "repetition_penalty": 1.0, "temperature": 0.7,
                                 "top_p": 0.95, "top_k": 50, "min_p": 0.0}
     assert params[1].kwargs["temperature"] == 0.0 and "top_k" not in params[1].kwargs
     assert sampled["text"] == "t3t4<|eot_id|>" and sampled["answer_text"] == "t3t4"
@@ -794,3 +794,26 @@ def test_cli_rejects_bad_vllm_options_before_loading(tmp_path, monkeypatch, extr
     monkeypatch.setattr(module, "VLLMBackend", lambda *a, **kw: pytest.fail("must not load"))
     with pytest.raises(SystemExit):
         module.main(_cli_args(paths) + ["--backend", "vllm"] + extra)
+
+
+def test_wrong_output_prompt_stops_batch_before_journaling(fake_vllm, tmp_path):
+    backend = make_backend([])
+    backend.llm.generate = lambda *args, **kwargs: [
+        SimpleNamespace(prompt_token_ids=[999], outputs=[output([3, 7])])]
+    journal = JournalBackend(backend, tmp_path / "generations.jsonl")
+    req = request()
+    with pytest.raises(BatchEngineUnavailable, match="different prompt"):
+        journal.fill_answers([req], backend=backend, usable=lambda _: True)
+    assert journal.completed(req) is None
+    assert "different prompt" in journal.failure(req)
+
+
+def test_unavailable_health_check_stops_batch_and_preserves_original_failure(fake_vllm):
+    backend = make_backend([])
+
+    def fail(*args, **kwargs):
+        raise ValueError("submission failed")
+    backend.llm.generate = fail  # no readable queue state
+    with pytest.raises(BatchEngineUnavailable, match="submission failed") as exc:
+        backend.generate_many([request()])
+    assert isinstance(exc.value.__cause__, ValueError)

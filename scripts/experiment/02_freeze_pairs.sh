@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 2: freeze ONE balanced 50/50 (safe vs harmful) training set from the
+# Stage 2: freeze one training set with the configured safe/harmful mix from the
 # generated pairs. harmful = harmful_benign_framing; everything else is benign.
 # This is the frozen common selection every arm trains on.
 #
@@ -12,16 +12,45 @@ source "${SCRIPT_DIR}/config.sh"
 echo "== Stage 2: freeze balanced train selection =="
 python "${SCRIPT_DIR}/_make_train_config.py"
 
-# Idempotent: a frozen selection already here is the one every arm trains on; keep it.
-if [ -s "${FROZEN_DIR}/train_pairs.jsonl" ]; then
-  echo "frozen balanced set already present: ${FROZEN_DIR}/train_pairs.jsonl; skipping freeze"
+# A Drive disconnect can copy the pairs before their manifest or audit. Only
+# reuse a frozen selection when all three artifacts describe the same bytes.
+if [ -d "$FROZEN_DIR" ] && python - "$FROZEN_DIR" "$PAIRS_DIR/train_pairs.jsonl" "$CFG_DIR/train_experiment.json" "$PAIR_LIMIT" "$BENIGN_FRACTION" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+from secpo.crsecpo.json_io import logical_jsonl_sha256
+
+directory = Path(sys.argv[1])
+try:
+    manifest = json.loads((directory / "selection_manifest.json").read_text())
+    config = json.loads(Path(sys.argv[3]).read_text())
+    valid = (manifest.get("selection_seed", manifest["seed"]) == config["seed"]
+             and manifest["pair_limit"] == int(sys.argv[4])
+             and manifest.get("benign_fraction", 0.5) == float(sys.argv[5])
+             and manifest["max_length"] == config["max_length"]
+             and manifest["max_prompt_length"] == config.get("max_prompt_length")
+             and manifest["input_sha256"] == logical_jsonl_sha256(sys.argv[2])
+             and manifest["schema_version"] == "crsecpo-selection-v1"
+             and logical_jsonl_sha256(directory / "train_pairs.jsonl") == manifest["output_sha256"]
+             and logical_jsonl_sha256(directory / "selection_audit.jsonl") == manifest["audit_sha256"])
+except (ValueError, KeyError, TypeError, OSError, EOFError):
+    valid = False
+sys.exit(0 if valid else 1)
+PYTHON
+then
+  echo "Verified frozen selection; skipping freeze."
   exit 0
 fi
 
 FREEZE_INPUT="${PAIRS_DIR}/train_pairs.jsonl"
-if [ ! -s "${FREEZE_INPUT}" ]; then
+if [ ! -s "${FREEZE_INPUT}" ] && [ ! -s "${FREEZE_INPUT}.gz" ]; then
   echo "ERROR: ${FREEZE_INPUT} is missing. Run bash 01_generate_pairs.sh first." >&2
   exit 1
+fi
+if [ -d "$FROZEN_DIR" ]; then
+  archive="$(mktemp -d "${FROZEN_DIR}.interrupted.XXXXXX")"
+  mv "$FROZEN_DIR" "$archive/selection"
+  echo "Preserved previous frozen selection at $archive/selection."
 fi
 echo "freezing from: ${FREEZE_INPUT}"
 

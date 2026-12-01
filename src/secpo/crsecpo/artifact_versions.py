@@ -9,6 +9,9 @@ import shutil
 import tempfile
 
 
+from .json_io import logical_jsonl_sha256, read_jsonl_bytes
+
+
 VERSION_SUFFIX = ".crsecpo-versions"
 
 
@@ -82,10 +85,14 @@ def _fingerprint(directory, members, *, sync=False, payloads=None):
         if payloads is not None and name in payloads:
             fingerprint.update(hashlib.sha256(payloads[name]).digest())
             continue
-        with (directory / name).open("rb") as handle:
-            fingerprint.update(hashlib.file_digest(handle, "sha256").digest())
-            if sync:
-                os.fsync(handle.fileno())
+        path = directory / name
+        if path.suffix == ".jsonl" and not path.exists():
+            fingerprint.update(bytes.fromhex(logical_jsonl_sha256(path)))
+        else:
+            with path.open("rb") as handle:
+                fingerprint.update(hashlib.file_digest(handle, "sha256").digest())
+                if sync:
+                    os.fsync(handle.fileno())
     return fingerprint.hexdigest()
 
 
@@ -113,9 +120,9 @@ def read_version_file(anchor, name, members):
         return None
     path = version / name
     try:
-        payload = path.read_bytes()
+        payload = read_jsonl_bytes(path) if path.suffix == ".jsonl" else path.read_bytes()
         fingerprint = _fingerprint(version, members, payloads={name: payload})
-    except OSError as error:
+    except (OSError, EOFError) as error:
         raise ValueError(f"cannot verify committed artifact version: {version}") from error
     if fingerprint != version.name.split("-", 1)[0]:
         raise ValueError(f"corrupt committed artifact version: {version}")

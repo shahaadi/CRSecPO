@@ -13,14 +13,14 @@ echo "== Stage 0: setup =="
 # libraries loosely so they match the torch already on the machine.
 python -m pip install -q --upgrade pip
 python -m pip install -q -e "${REPO_ROOT}" --no-deps
-python -m pip install -q "transformers>=5.5" "peft>=0.19" "datasets>=4" "accelerate>=1.1" "safetensors>=0.7"
-python -m pip install -q "openai>=1.40"   # optional OpenAI grading judge for stage 4
-# PEFT eagerly version-checks torchao during LoRA injection and errors on the old
-# torchao Colab preinstalls. We never use torchao (plain bf16 LoRA), so remove it.
-python -m pip uninstall -q -y torchao 2>/dev/null || true
+runtime_deps=("transformers>=5.5" "peft>=0.19" "datasets>=4" "accelerate>=1.1" "safetensors>=0.7" "openai>=1.40")
 if [ "${PAIRS_BACKEND}" = "vllm" ] || [ "${EVAL_BACKEND:-hf}" = "vllm" ]; then
-  python -m pip install -q "vllm" || { echo "vLLM install failed; set PAIRS_BACKEND=hf and EVAL_BACKEND=hf before both setup and the sweep"; exit 1; }
+  runtime_deps+=(vllm)
 fi
+# Resolve vLLM and Transformers together so a later pip invocation cannot
+# silently replace the version chosen for training.
+python -m pip install -q "${runtime_deps[@]}"
+python -m pip uninstall -q -y torchao 2>/dev/null || true
 
 # The Hub client reads HF_TOKEN from the environment (or an existing login).
 python - <<'PYTHON'
@@ -32,7 +32,12 @@ for model_id, revision in dict.fromkeys((
     (os.environ["TOKENIZER_ID"], os.environ["TOKENIZER_REVISION"]),
 )):
     print(f"Downloading {model_id}@{revision} into the Hugging Face cache...")
-    print("cached at:", snapshot_download(model_id, revision=revision))
+    # The pinned Llama repository also distributes weights for Meta's original
+    # runtime. HF, PEFT and vLLM here all load the Transformers-format weights.
+    options = {"ignore_patterns": ["original/*"]} if (
+        model_id == "meta-llama/Llama-3.1-8B-Instruct" and
+        revision == "0e9e39f249a16976918f6564b8830bc894c89659") else {}
+    print("cached at:", snapshot_download(model_id, revision=revision, **options))
 PYTHON
 
 echo "Setup complete. Restart the Colab session before running the sweep."

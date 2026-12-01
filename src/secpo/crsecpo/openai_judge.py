@@ -16,8 +16,12 @@ connection errors are retried here with exponential backoff.
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
+from email.utils import parsedate_to_datetime
+import math
 import os
+from threading import Lock
 import time
 
 SCHEMA_VERSION = "crsecpo-openai-judge-v1"
@@ -45,6 +49,27 @@ class _StubTokenizer:
         return json.dumps(messages, ensure_ascii=False, sort_keys=True)
 
 
+def _retry_after(error, fallback):
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {})
+    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1)):
+        value = headers.get(name)
+        if value is None:
+            continue
+        try:
+            seconds = float(value) * scale
+        except (TypeError, ValueError):
+            if name != "retry-after":
+                continue
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    return fallback
+
+
 class OpenAIJudgeBackend:
     """Judge backend that grades via an OpenAI chat model instead of a local LM."""
 
@@ -69,13 +94,29 @@ class OpenAIJudgeBackend:
         self.spec = _OpenAIJudgeSpec(provider="openai", model=self.model)
         self.tokenizer = _StubTokenizer()
         self.fingerprint = identity
-        self._client = OpenAI()
+        # Use one retry layer so a 429 is visible to the shared worker cooldown.
+        self._client = OpenAI(max_retries=0)
+        self._rate_lock = Lock()
+        self._rate_resume = 0.0
+
+    def _wait_for_rate_limit(self):
+        while True:
+            with self._rate_lock:
+                delay = self._rate_resume - time.monotonic()
+            if delay <= 0:
+                return
+            time.sleep(delay)
+
+    def _pause_after_rate_limit(self, delay):
+        with self._rate_lock:
+            self._rate_resume = max(self._rate_resume, time.monotonic() + delay)
 
     def __call__(self, request):
         import openai
         messages = request["messages"]
         last_error = None
         for attempt in range(self.max_retries):
+            self._wait_for_rate_limit()
             try:
                 completion = self._client.chat.completions.create(
                     model=self.model,
@@ -86,7 +127,11 @@ class OpenAIJudgeBackend:
             except (openai.RateLimitError, openai.APITimeoutError,
                     openai.APIConnectionError, openai.InternalServerError) as error:
                 last_error = error
-                time.sleep(self.base_delay * (2 ** attempt))  # exponential backoff
+                delay = self.base_delay * (2 ** attempt)
+                if isinstance(error, openai.RateLimitError):
+                    self._pause_after_rate_limit(_retry_after(error, delay))
+                elif attempt + 1 < self.max_retries:
+                    time.sleep(_retry_after(error, delay))
                 continue
             choice = completion.choices[0]
             text = choice.message.content or ""
@@ -94,28 +139,42 @@ class OpenAIJudgeBackend:
                     "finish_reason": "stop" if choice.finish_reason == "stop" else "length",
                     "model": self.spec.to_dict(), "backend_identity": self.fingerprint}
         raise RuntimeError(
-            f"OpenAI judge '{self.model}' failed after {self.max_retries} retries: {last_error}")
+            f"OpenAI judge '{self.model}' failed after {self.max_retries} attempts: {last_error}")
+
+    def iter_completed(self, requests):
+        """Yield indexed results as worker slots free up, bounded by concurrency."""
+        queued = iter(enumerate(requests))
+
+        def grade(request):
+            try:
+                return self(request)
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            pending = {}
+
+            def refill():
+                for index, request in queued:
+                    pending[pool.submit(grade, request)] = index
+                    if len(pending) == self.concurrency:
+                        break
+
+            refill()
+            try:
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    results = sorted((pending.pop(future), future.result()) for future in done)
+                    refill()
+                    yield from results
+            finally:
+                for future in pending:
+                    future.cancel()
 
     def generate_many(self, requests):
-        """Grade a batch of requests concurrently; one response or Exception each, in order.
-
-        Each worker runs the same single-request path (with its own retry/backoff),
-        so journaling (done by the caller) and resume are unchanged. API calls are
-        independent, so concurrency just hides their latency.
-        """
-        from concurrent.futures import ThreadPoolExecutor
-
+        """Compatibility path for callers that need ordered responses."""
         requests = list(requests)
-        results: list = [None] * len(requests)
-
-        def grade(index):
-            try:
-                return index, self(requests[index])
-            except Exception as error:  # noqa: BLE001 - returned per-request, journaled by caller
-                return index, error
-
-        workers = max(1, min(self.concurrency, len(requests)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for index, outcome in pool.map(grade, range(len(requests))):
-                results[index] = outcome
+        results = [None] * len(requests)
+        for index, outcome in self.iter_completed(requests):
+            results[index] = outcome
         return results

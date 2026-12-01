@@ -1,35 +1,271 @@
 """Record training progress and judge the current policy on validation targets."""
 from __future__ import annotations
 
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
-import tempfile
 
 import numpy as np
 import torch
 from peft import get_peft_model_state_dict
 from transformers import TrainerCallback
 
-from .evaluation import _backend_from_config, grade_deferred_validation, run_evaluation
-from .inference import GenerationConfig, HFBackend, ModelSpec
+from .evaluation import (
+    _backend_from_config, grade_deferred_validation, run_evaluation, write_validation_counts,
+)
+from .inference import GenerationConfig, HFBackend, ModelSpec, render_messages
 from .json_io import atomic_write_json
 from .prompts import RUBRIC
+
+
+class ValidationPromptCache:
+    """A bounded, CPU-only cache tied to one tokenizer and training run."""
+
+    def __init__(self, tokenizer, max_prompts=2048):
+        self.tokenizer = tokenizer
+        self.max_prompts = max_prompts
+        self.renders = OrderedDict()
+        self.encodings = OrderedDict()
+
+    def _cached(self, store, key, build):
+        if key not in store:
+            store[key] = build()
+            if len(store) > self.max_prompts:
+                store.popitem(last=False)
+        else:
+            store.move_to_end(key)
+        return store[key]
+
+    def render(self, messages):
+        key = json.dumps(messages, sort_keys=True, ensure_ascii=False)
+        return self._cached(self.renders, key, lambda: render_messages(self.tokenizer, messages))
+
+    def encode(self, rendered):
+        def build():
+            encoded = self.tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
+            return {key: value.detach().cpu().clone() for key, value in encoded.items()}
+
+        tensors = self._cached(self.encodings, rendered, build)
+        return {key: value.clone() for key, value in tensors.items()}
+
+
+class ValidationBatchCapacity:
+    """Grow a GPU validation batch conservatively, then stop growing on OOM."""
+
+    def __init__(self, initial, device, *, adaptive):
+        self.size = initial
+        self.device = device
+        self.adaptive = adaptive and device.type == "cuda"
+        self.successes = 0
+
+    def succeeded(self, count):
+        if not self.adaptive or count != self.size:
+            return
+        self.successes += 1
+        if self.successes < 2:
+            return
+        self.successes = 0
+        free, total = torch.cuda.mem_get_info(self.device)
+        # Torch can reuse its own reserved-but-unallocated blocks.
+        reusable = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+        gib = 1024 ** 3
+        ceiling = 32 if total >= 70 * gib else (16 if total >= 35 * gib else 8)
+        if self.size < ceiling and free + reusable >= max(2 * gib, total // 10):
+            self.size = min(ceiling, self.size * 2)
+
+    def oom(self, count):
+        self.size = min(self.size, max(1, count // 2))
+        self.adaptive = False
 
 
 class ValidationPolicy(HFBackend):
     """Score the already-loaded trainable policy without loading a second model."""
 
-    def __init__(self, model, tokenizer, spec):
+    def __init__(self, model, tokenizer, spec, generation_batch_size=1, *,
+                 prompt_cache=None, verify_batching=False, length_bucketing=False, adaptive_batching=False,
+                 previous_lengths=None):
         self.model, self.tokenizer, self.spec = model, tokenizer, spec
+        self.generation_batch_size = generation_batch_size
+        if prompt_cache is not None and prompt_cache.tokenizer is not tokenizer:
+            raise ValueError("validation prompt cache belongs to a different tokenizer")
+        self.prompt_cache = prompt_cache
+        self.length_bucketing = length_bucketing
+        self.adaptive_batching = adaptive_batching and length_bucketing
+        self.previous_lengths = previous_lengths or {}
+        self.observed_lengths = {}
+        self._verify_batching = verify_batching
+        self._verified_size = 0
+        self.capacity = ValidationBatchCapacity(generation_batch_size, model.device, adaptive=self.adaptive_batching)
+        self._batch_verified = None if verify_batching else True
+        self._mixed_verified = self._batch_verified
         digest = hashlib.sha256()
         for name, tensor in sorted(get_peft_model_state_dict(model).items()):
             digest.update(name.encode() + b"\0")
             digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
         self.fingerprint = {"validation_adapter_sha256": digest.hexdigest()}
+        if generation_batch_size > 1:
+            self.fingerprint["validation_generation_batch_size"] = generation_batch_size
+            if length_bucketing:
+                self.fingerprint["validation_length_bucketing"] = "left-padding-v1"
+            if self.adaptive_batching:
+                self.fingerprint["validation_adaptive_batching"] = "gpu-headroom-and-decode-length-v1"
+            if verify_batching:
+                self.fingerprint["validation_batch_check"] = (
+                    "first-batch-and-mixed-length-v1" if length_bucketing else "first-compatible-group-v1")
+
+    def _render_prompt(self, messages):
+        return (super()._render_prompt(messages) if self.prompt_cache is None
+                else self.prompt_cache.render(messages))
+
+    def _encode_prompt(self, rendered):
+        return (super()._encode_prompt(rendered) if self.prompt_cache is None
+                else self.prompt_cache.encode(rendered))
+
+    @property
+    def generate_many(self):
+        if self.generation_batch_size <= 1:
+            raise AttributeError("serial validation policy")
+        return self._generate_batch
+
+    def _generate_batch(self, requests):
+        """Batch only matching greedy requests; retain per-request seeds for sampling."""
+        from transformers import set_seed
+
+        results = [None] * len(requests)
+        groups = defaultdict(list)
+
+        def serial(index):
+            try:
+                results[index] = self(requests[index])
+            except Exception as error:
+                results[index] = error
+
+        for index, request in enumerate(requests):
+            if self._batch_verified is False or request["temperature"] != 0:
+                serial(index)
+                continue
+            try:
+                encoded, width = self._prepare_request(request)
+            except Exception as error:
+                results[index] = error
+            else:
+                keys = tuple(sorted(encoded))
+                # Only pad the standard decoder-only encoding.
+                pad = (self.length_bucketing and keys == ("attention_mask", "input_ids")
+                       and encoded["attention_mask"].shape == encoded["input_ids"].shape
+                       and bool((encoded["attention_mask"] == 1).all()))
+                groups[None if pad else width, request["max_new_tokens"], request["seed"], keys].append(
+                    (index, encoded, width))
+
+        def generate_chunk(chunk, keys, seed):
+            if len(chunk) == 1 or self._batch_verified is False:
+                for index, _, _ in chunk:
+                    serial(index)
+                return
+            width = max(length for _, _, length in chunk)
+            mixed = any(length != width for _, _, length in chunk)
+            inputs = None
+            try:
+                options, stops = self._generation_options(requests[chunk[0][0]])
+                inputs = {
+                    key: torch.cat([
+                        torch.nn.functional.pad(encoded[key], (width - length, 0),
+                            value=options["pad_token_id"] if key == "input_ids" else 0)
+                        if length != width else encoded[key] for _, encoded, length in chunk
+                    ]).to(self.model.device) for key in keys
+                }
+                set_seed(seed)
+                with torch.inference_mode():
+                    output = self.model.generate(**inputs, **options)
+                tokens_by_row = output[:, width:].tolist()
+                del output
+                if len(tokens_by_row) != len(chunk):
+                    raise ValueError("validation generation returned the wrong number of responses")
+            except Exception as error:
+                oom = isinstance(error, torch.OutOfMemoryError)
+            else:
+                del inputs
+                for (index, _, length), tokens in zip(chunk, tokens_by_row, strict=True):
+                    count = next((i + 1 for i, token in enumerate(tokens) if token in stops), len(tokens))
+                    try:
+                        results[index] = self._decode_response(requests[index], length, tokens[:count], stops)
+                    except Exception as error:
+                        results[index] = error
+                new_size = (self.adaptive_batching and self._verify_batching and
+                            len(chunk) > self._verified_size)
+                if self._batch_verified is None or (mixed and self._mixed_verified is None) or new_size:
+                    probe = (chunk[0], chunk[-1]) if self.adaptive_batching else chunk
+                    batched = [results[index] for index, _, _ in probe]
+                    for index, _, _ in probe:
+                        serial(index)
+                    matches = (not any(isinstance(item, Exception) for item in batched)
+                               and batched == [results[index] for index, _, _ in probe])
+                    self._batch_verified = matches
+                    if matches:
+                        self._verified_size = max(self._verified_size, len(chunk))
+                    else:
+                        probed = {row[0] for row in probe}
+                        for index, _, _ in chunk:
+                            if index not in probed:
+                                serial(index)
+                    if mixed:
+                        self._mixed_verified = matches
+                if self._batch_verified is not False and not any(
+                        isinstance(results[index], Exception) for index, _, _ in chunk):
+                    self.capacity.succeeded(len(chunk))
+                return
+            del inputs
+            if oom:
+                torch.cuda.empty_cache()
+                middle = len(chunk) // 2
+                self.capacity.oom(len(chunk))
+                generate_chunk(chunk[:middle], keys, seed)
+                generate_chunk(chunk[middle:], keys, seed)
+            else:
+                for index, _, _ in chunk:
+                    serial(index)
+
+        for (exact_width, max_tokens, seed, keys), group in groups.items():
+            if exact_width is None:
+                group.sort(key=lambda row: row[2])
+            sort_by_decode = self.adaptive_batching and bool(self.previous_lengths)
+            if sort_by_decode:
+                # Build length-bounded prompt windows first, so sorting by predicted
+                # decode length cannot substantially increase prompt padding.
+                windows = []
+                for row in group:
+                    if not windows or (exact_width is None and
+                            row[2] - windows[-1][0][2] > max(32, windows[-1][0][2] // 4)):
+                        windows.append([])
+                    windows[-1].append(row)
+                for window in windows:
+                    def predicted(row):
+                        return self.previous_lengths.get(requests[row[0]].get("sample_id"))
+                    known = sorted(value for row in window if (value := predicted(row)) is not None)
+                    fallback = known[len(known) // 2] if known else max_tokens
+                    window.sort(key=lambda row: predicted(row) or fallback)
+            else:
+                windows = [group]
+            for window in windows:
+                offset = 0
+                while offset < len(window):
+                    end = min(offset + self.capacity.size, len(window))
+                    if exact_width is None and not sort_by_decode:
+                        width = window[offset][2]
+                        while end > offset + 1 and window[end - 1][2] - width > max(32, width // 4):
+                            end -= 1
+                    generate_chunk(window[offset:end], keys, seed)
+                    offset = end
+        if self.adaptive_batching:
+            for request, response in zip(requests, results, strict=True):
+                if isinstance(response, dict) and request.get("sample_id") and response.get("output_tokens", 0) > 0:
+                    self.observed_lengths[request["sample_id"]] = response["output_tokens"]
+        return results
 
     def _validate_backend_identity(self, request):
         if request.get("backend_identity") != self.fingerprint:
@@ -43,7 +279,9 @@ class ProgressRecorder(TrainerCallback):
         self.directory = Path(config.output_dir)
         self.judge = None
         self.executor = None
+        self.background_judge = None
         self.pending = {}
+        self.validation_prompt_cache = None
         judge_config = config.validation_judge_config or {}
         self.async_grading = judge_config.get("judge_model", {}).get("provider") == "openai"
         self.batch_step = None
@@ -66,22 +304,22 @@ class ProgressRecorder(TrainerCallback):
                 result = super().compute_loss(model, inputs, *args, **kwargs)
                 if self.is_in_train and model.training:
                     loss = result[0] if isinstance(result, tuple) else result
-                    recorder.record_batch(self.state.global_step + 1, loss.detach().item())
+                    recorder.record_batch(self.state.global_step + 1, loss)
                 return result
 
         return ObservedTrainer
 
     def on_train_begin(self, args, state, control, **kwargs):
-        archive = None
-        for category in ("losses/microbatches", "losses/optimizer_steps", "validation"):
-            for path in (self.directory / category).glob("step-*"):
-                if int(path.stem.removeprefix("step-")) <= state.global_step:
-                    continue
-                if archive is None:
-                    archive = Path(tempfile.mkdtemp(prefix="superseded-progress-", dir=self.directory))
-                destination = archive / category / path.name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                path.rename(destination)
+        self.recover_progress(state.global_step)
+
+    def recover_progress(self, global_step):
+        self.batch_step, self.batches = None, []
+        from .sweep_storage import archive_superseded_steps
+        work, backup = os.environ.get("WORK"), os.environ.get("DRIVE_BACKUP")
+        backup_arm = None
+        if work and backup and self.directory.resolve().parent == (Path(work) / "checkpoints").resolve():
+            backup_arm = Path(backup) / "checkpoints" / self.directory.name
+        archive_superseded_steps(self.directory, global_step, backup_arm)
         if self.async_grading and self.config.validation_judge_steps:
             for path in sorted((self.directory / "validation").glob("step-*/*/validation_answers.json")):
                 destination = path.parent
@@ -94,24 +332,30 @@ class ProgressRecorder(TrainerCallback):
         metrics = step_dir / "metrics.json"
         if metrics.exists() and json.loads(metrics.read_text()).get("adapter_sha256") == destination.name:
             return
+        if queue := os.environ.get("CRSECPO_VALIDATION_GRADE_QUEUE"):
+            from .grade_queue import submit
+            submit(queue, destination, self.config.validation_judge_config, validation=True)
+            return
         for path, future in list(self.pending.items()):
             if future.done():
                 del self.pending[path]
                 future.result()
-        if self.judge is None:
-            self.judge = _backend_from_config(self.config.validation_judge_config, judge=True)
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="validation-judge")
-        self.pending[destination] = self.executor.submit(self.grade_snapshot, destination, self.judge)
+        self.pending[destination] = self.executor.submit(self.grade_snapshot, destination)
 
-    def grade_snapshot(self, destination, judge):
-        report = grade_deferred_validation(destination, judge)
-        self.write_counts(destination, report)
+    def grade_snapshot(self, destination):
+        # A cached judge owns a SQLite connection tied to its creating thread.
+        if self.background_judge is None:
+            self.background_judge = _backend_from_config(self.config.validation_judge_config, judge=True)
+        report = grade_deferred_validation(destination, self.background_judge)
+        write_validation_counts(destination, report)
 
     def close(self, *, cancel=False):
         if self.executor is not None:
             self.executor.shutdown(wait=True, cancel_futures=cancel)
             self.executor = None
+            self.background_judge = None
         try:
             if not cancel:
                 for future in self.pending.values():
@@ -119,19 +363,26 @@ class ProgressRecorder(TrainerCallback):
         finally:
             self.pending.clear()
 
-    def write_counts(self, destination, report):
-        step_dir = destination.parent
-        atomic_write_json(step_dir / "metrics.json", {
-            "step": int(step_dir.name.removeprefix("step-")), "adapter_sha256": destination.name,
-            **report["validation_counts"],
-        })
-
     def record_batch(self, step, loss):
+        if self.batch_step is not None and self.batch_step != step:
+            raise RuntimeError("previous optimizer step's microbatch losses were not flushed")
+        self.batch_step = step
+        # Only retain the scalar, not its graph or mutable Trainer storage.
+        value = loss.detach().clone() if torch.is_tensor(loss) else torch.tensor(loss, dtype=torch.float64)
+        self.batches.append(value.reshape(()))
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self.batches:
+            return
+        step = state.global_step
         if self.batch_step != step:
-            self.batch_step, self.batches = step, []
-        self.batches.append(loss if math.isfinite(loss) else None)
+            raise RuntimeError("microbatch losses do not match the completed optimizer step")
+        # One device-to-host transfer and one atomic write per optimizer update.
+        values = torch.stack(self.batches).cpu().tolist()
         atomic_write_json(self.directory / "losses" / "microbatches" / f"step-{step:06}.json",
-                          {"step": step, "training_batch_losses": self.batches})
+                          {"step": step, "training_batch_losses": [
+                              value if math.isfinite(value) else None for value in values]})
+        self.batch_step, self.batches = None, []
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if not logs:
@@ -150,7 +401,27 @@ class ProgressRecorder(TrainerCallback):
         config = self.config.validation_judge_config
         spec = ModelSpec(self.config.model_name_or_path, self.config.model_revision,
                          self.config.model_name_or_path, self.config.model_revision)
-        policy = ValidationPolicy(model, processing_class, spec)
+        if self.validation_prompt_cache is None or self.validation_prompt_cache.tokenizer is not processing_class:
+            self.validation_prompt_cache = ValidationPromptCache(processing_class)
+        adaptive = getattr(self.config, "validation_adaptive_batching", False)
+        previous_lengths = {}
+        if adaptive:
+            previous = sorted(path for path in self.directory.glob("validation/step-*/*/length_hints.json")
+                              if int(path.parent.parent.name.removeprefix("step-")) < step)
+            if previous:
+                try:
+                    stored = json.loads(previous[-1].read_text())
+                    if isinstance(stored, dict):
+                        previous_lengths = {key: length for key, length in stored.items()
+                                            if type(length) is int and length > 0}
+                except (OSError, ValueError):
+                    pass  # A scheduling hint is optional, unlike the answer journal.
+        policy = ValidationPolicy(model, processing_class, spec,
+                                  getattr(self.config, "validation_generation_batch_size", 1),
+                                  prompt_cache=self.validation_prompt_cache,
+                                  verify_batching=getattr(self.config, "validation_verify_batching", False),
+                                  length_bucketing=getattr(self.config, "validation_length_bucketing", False),
+                                  adaptive_batching=adaptive, previous_lengths=previous_lengths)
         step_dir = self.directory / "validation" / f"step-{step:06}"
         snapshot = policy.fingerprint["validation_adapter_sha256"]
         destination = step_dir / snapshot
@@ -171,13 +442,17 @@ class ProgressRecorder(TrainerCallback):
                     generation_config=GenerationConfig(**config.get("generation", {})),
                     judge_config=GenerationConfig(**config.get("judge_generation", {"temperature": 0})),
                     batch_size=self.config.validation_judge_batch_size, validation=True,
+                    generation_batch_size=len(self.candidates) if (
+                        policy.length_bucketing and policy.generation_batch_size > 1) else None,
                     defer_grading=self.async_grading,
                 )
         finally:
             random.setstate(python_state)
             np.random.set_state(numpy_state)
             model.train(was_training)
+        if policy.observed_lengths:
+            atomic_write_json(destination / "length_hints.json", policy.observed_lengths)
         if self.async_grading:
             self.submit_grading(destination)
         else:
-            self.write_counts(destination, report)
+            write_validation_counts(destination, report)

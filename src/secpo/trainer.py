@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import AbstractContextManager
+import hashlib
+from inspect import signature
+from pathlib import Path
+import statistics
+import time
 from typing import Any
 
 import torch
 from transformers import Trainer
 
-from .loss import SecPOLossOutput, secpo_loss, sequence_logps
+from .constants import IGNORE_INDEX
+from .loss import SecPOLossOutput, secpo_loss, selected_sequence_logps, sequence_logps
 
 
 _FORWARD_NAMES = (
@@ -19,22 +26,59 @@ _FORWARD_NAMES = (
 )
 
 
+def _selective_llama(model):
+    if getattr(getattr(model, "config", None), "model_type", None) != "llama":
+        return None
+    raw = model.get_base_model() if callable(getattr(model, "get_base_model", None)) else model
+    return raw if "logits_to_keep" in signature(raw.forward).parameters else None
+
+
+def _response_positions(labels):
+    # A logit at position t predicts the label at t+1.
+    return labels[:, 1:].ne(IGNORE_INDEX).any(dim=0).nonzero(as_tuple=True)[0]
+
+
+class SelectiveSFTTrainer(Trainer):
+    """Keep Hugging Face loss reduction and accumulation, projecting fewer logits."""
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        raw = _selective_llama(model)
+        loss_function = getattr(raw, "loss_function", None)
+        if (callable(loss_function) and "labels" in inputs and self.label_smoother is None
+                and self.compute_loss_func is None and (not return_outputs or self.compute_metrics is None)
+                and "shift_labels" in signature(loss_function).parameters):
+            labels = inputs["labels"]
+            positions = _response_positions(labels)
+            if positions.numel():
+                inputs = {**inputs, "logits_to_keep": positions,
+                          "shift_labels": labels[:, 1:].index_select(1, positions).contiguous()}
+        # In particular, leave model_accepts_loss_kwargs and num_items_in_batch
+        # handling to Trainer rather than implementing our own denominator.
+        return super().compute_loss(model, inputs, return_outputs=return_outputs,
+                                    num_items_in_batch=num_items_in_batch)
+
+
 def model_sequence_logps(
     model: torch.nn.Module,
     *,
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     labels: torch.Tensor,
+    selective_logits: bool = False,
 ) -> torch.Tensor:
     """Run a causal-LM forward pass and sum response-token log-probabilities."""
 
-    outputs = model(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        use_cache=False,
-    )
+    positions = None
+    if selective_logits and _selective_llama(model) is not None:
+        positions = _response_positions(labels)
+        if not positions.numel():
+            raise ValueError("no response tokens to score")
+    options = {} if positions is None else {"logits_to_keep": positions}
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **options)
     if not hasattr(outputs, "logits"):
         raise TypeError("the causal language model output must expose a logits tensor")
+    if positions is not None:
+        return selected_sequence_logps(outputs.logits, labels, positions)
     return sequence_logps(outputs.logits, labels)
 
 
@@ -63,10 +107,24 @@ class SecPOTrainer(Trainer):
     model copy.
     """
 
-    def __init__(self, *args: Any, beta: float = 0.1, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, beta: float = 0.1,
+                 cache_reference_eval: bool = False, policy_pair_batching=False,
+                 benchmark_policy_pairs=False, policy_pair_max_tokens=4096, selective_logits=False,
+                 eval_baseline_batch_size=None, eval_policy_pair_batching=False, **kwargs: Any) -> None:
         if not isinstance(beta, (int, float)) or isinstance(beta, bool) or beta <= 0:
             raise ValueError(f"beta must be positive, got {beta!r}")
         self.beta = float(beta)
+        self.cache_reference_eval = cache_reference_eval
+        self._eval_reference_scores = OrderedDict()
+        self.policy_pair_batching = policy_pair_batching
+        self.benchmark_policy_pairs = benchmark_policy_pairs
+        self.policy_pair_max_tokens = policy_pair_max_tokens
+        self.selective_logits = selective_logits
+        self._policy_benchmarked = False
+        self.eval_baseline_batch_size = eval_baseline_batch_size
+        self.eval_policy_pair_batching = eval_policy_pair_batching
+        self._eval_fast_verified = None
+        self._eval_fused_verified = False
         super().__init__(*args, **kwargs)
 
     @staticmethod
@@ -86,8 +144,8 @@ class SecPOTrainer(Trainer):
             if not isinstance(inputs[name], torch.Tensor):
                 raise TypeError(f"SecPO batch entry {name!r} must be a torch tensor")
 
-    @staticmethod
     def _forward_block(
+        self,
         model: torch.nn.Module,
         inputs: dict[str, torch.Tensor],
         name: str,
@@ -97,35 +155,117 @@ class SecPOTrainer(Trainer):
             input_ids=inputs[f"{name}_input_ids"],
             attention_mask=inputs[f"{name}_attention_mask"],
             labels=inputs[f"{name}_labels"],
+            selective_logits=getattr(self, "selective_logits", False),
         )
+
+    def _policy_batch_is_eligible(self, inputs, *, max_tokens=None):
+        size, chosen = inputs["policy_chosen_input_ids"].shape
+        rejected = inputs["policy_rejected_input_ids"].shape[1]
+        width = max(chosen, rejected)
+        budget = self.policy_pair_max_tokens if max_tokens is None else max_tokens
+        return 2 * size * width <= budget and 10 * width <= 6 * (chosen + rejected)
+
+    def _separate_policy_scores(self, model, inputs):
+        return tuple(self._forward_block(model, inputs, name) for name in ("policy_chosen", "policy_rejected"))
+
+    def _batched_policy_scores(self, model, inputs):
+        from torch.nn.functional import pad
+
+        halves = ("policy_chosen", "policy_rejected")
+        width = max(inputs[f"{name}_input_ids"].shape[1] for name in halves)
+        fields = {}
+        for field, fill in (("input_ids", 0), ("attention_mask", 0), ("labels", -100)):
+            tensors = [inputs[f"{name}_{field}"] for name in halves]
+            fields[field] = torch.cat([pad(tensor, (0, width - tensor.shape[1]), value=fill)
+                                      for tensor in tensors], dim=0)
+        chosen_count = inputs["policy_chosen_input_ids"].shape[0]
+        totals = model_sequence_logps(model, **fields, selective_logits=getattr(self, "selective_logits", False))
+        return totals[:chosen_count], totals[chosen_count:]
+
+    def _benchmark_policy_scores(self, model, inputs):
+        from .crsecpo.json_io import atomic_write_json
+
+        device = inputs["policy_chosen_input_ids"].device
+        if device.type != "cuda":
+            return
+        self._policy_benchmarked = True
+        path = Path(self.args.output_dir) / "policy_forward_benchmark.json"
+        if path.is_file():
+            return
+
+        def measure(forward):
+            durations, peaks = [], []
+            try:
+                for step in range(4):
+                    torch.cuda.synchronize(device)
+                    start_memory = torch.cuda.memory_allocated(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                    started = time.perf_counter()
+                    outputs = forward(model, inputs)
+                    torch.cuda.synchronize(device)
+                    if step:
+                        durations.append(time.perf_counter() - started)
+                        peaks.append(torch.cuda.max_memory_allocated(device) - start_memory)
+                    del outputs
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                return {"oom": True}
+            return {"median_seconds": statistics.median(durations), "peak_extra_bytes": max(peaks)}
+
+        # Keep measurement forward-only and preserve the real training RNG state.
+        report = {"device": torch.cuda.get_device_name(device), "forward_only": True,
+                  "chosen_shape": list(inputs["policy_chosen_input_ids"].shape),
+                  "rejected_shape": list(inputs["policy_rejected_input_ids"].shape)}
+        for name, forward in (("separate", self._separate_policy_scores), ("batched", self._batched_policy_scores)):
+            with torch.random.fork_rng(devices=[device]):
+                report[name] = measure(forward)
+        atomic_write_json(path, report)
+
+    def _policy_scores(self, model, inputs):
+        enabled = getattr(self, "policy_pair_batching", False)
+        benchmark = getattr(self, "benchmark_policy_pairs", False)
+        if (enabled or benchmark) and self._policy_batch_is_eligible(inputs):
+            if benchmark and model.training and not self._policy_benchmarked:
+                self._benchmark_policy_scores(model, inputs)
+            if enabled:
+                return self._batched_policy_scores(model, inputs)
+        return self._separate_policy_scores(model, inputs)
 
     def compute_secpo_output(
         self,
         model: torch.nn.Module,
         inputs: dict[str, torch.Tensor],
+        *,
+        reference_key=None,
+        eval_fuse=None,
     ) -> SecPOLossOutput:
         """Compute unreduced loss and rewards for one already-collated batch."""
 
         self._validate_inputs(inputs)
 
-        policy_chosen_logps = self._forward_block(model, inputs, "policy_chosen")
-        policy_rejected_logps = self._forward_block(model, inputs, "policy_rejected")
+        if eval_fuse is None:
+            scores = self._policy_scores(model, inputs)
+        elif eval_fuse and self._policy_batch_is_eligible(inputs, max_tokens=max(8192, self.policy_pair_max_tokens)):
+            scores = self._batched_policy_scores(model, inputs)
+        else:
+            scores = self._separate_policy_scores(model, inputs)
+        policy_chosen_logps, policy_rejected_logps = scores
 
-        # Disabling the adapter changes the same wrapped model used for policy
-        # forwards. This is compatible with sharded base weights and avoids a
-        # second full reference-model allocation.
-        with torch.no_grad():
-            with _adapter_disabled_context(model):
-                reference_chosen_logps = self._forward_block(
-                    model,
-                    inputs,
-                    "reference_chosen",
-                )
-                reference_rejected_logps = self._forward_block(
-                    model,
-                    inputs,
-                    "reference_rejected",
-                )
+        cache = self._eval_reference_scores if reference_key is not None else None
+        if cache is not None and reference_key in cache:
+            cache.move_to_end(reference_key)
+            reference_chosen_logps, reference_rejected_logps = (
+                score.to(policy_chosen_logps.device) for score in cache[reference_key])
+        else:
+            # The reference shares the frozen base but never the trainable adapter.
+            with torch.no_grad(), _adapter_disabled_context(model):
+                reference_chosen_logps = self._forward_block(model, inputs, "reference_chosen")
+                reference_rejected_logps = self._forward_block(model, inputs, "reference_rejected")
+            if cache is not None:
+                cache[reference_key] = tuple(score.detach().cpu().clone() for score in
+                                             (reference_chosen_logps, reference_rejected_logps))
+                if len(cache) > 2048:
+                    cache.popitem(last=False)
 
         return secpo_loss(
             policy_chosen_logps,
@@ -155,6 +295,79 @@ class SecPOTrainer(Trainer):
             "rejected_rewards": output.rejected_rewards,
         }
 
+    def _reference_key(self, model, inputs):
+        # Matching the complete padded batch preserves the original reference
+        # kernels and numerical reduction, not just the unpadded token lengths.
+        if not self.cache_reference_eval or model.training:
+            return None
+        self._validate_inputs(inputs)
+        fingerprint = hashlib.sha256()
+        for kind in ("reference_chosen", "reference_rejected"):
+            for field in ("input_ids", "attention_mask", "labels"):
+                tensor = inputs[f"{kind}_{field}"].detach().cpu().contiguous()
+                fingerprint.update(f"{tensor.dtype}:{tuple(tensor.shape)}:".encode())
+                fingerprint.update(tensor.numpy().tobytes())
+        device = next(model.parameters()).device
+        return (id(model), device, torch.is_autocast_enabled(device.type),
+                torch.get_autocast_dtype(device.type), fingerprint.digest())
+
+    def evaluation_loop(self, *args, **kwargs):
+        self._eval_fast_verified = None
+        self._eval_fused_verified = False
+        return super().evaluation_loop(*args, **kwargs)
+
+    def _eval_scores(self, model, inputs, *, fuse):
+        key = self._reference_key(model, inputs)
+        output = self.compute_secpo_output(model, self._prepare_inputs(inputs), reference_key=key, eval_fuse=fuse)
+        return output.losses, output.chosen_rewards - output.rejected_rewards
+
+    def _eval_baseline_scores(self, model, inputs, batch_size):
+        rows = len(inputs["policy_chosen_input_ids"])
+        losses, margins = [], []
+        for start in range(0, rows, batch_size):
+            stop = start + batch_size
+            chunk = {}
+            for name in _FORWARD_NAMES:
+                # CRSecPO collates with right padding to the longest row in
+                # each logical batch. Recover exactly that original shape.
+                width = int(inputs[f"{name}_attention_mask"][start:stop].sum(dim=1).max().item())
+                for field in ("input_ids", "attention_mask", "labels"):
+                    key = f"{name}_{field}"
+                    chunk[key] = inputs[key][start:stop, :width].contiguous()
+            loss, margin = self._eval_scores(model, chunk, fuse=False)
+            losses.append(loss)
+            margins.append(margin)
+        return torch.cat(losses), torch.cat(margins)
+
+    def _eval_fast_scores(self, model, inputs, baseline_size):
+        if self._eval_fast_verified is False:
+            return self._eval_baseline_scores(model, inputs, baseline_size)
+        use_fusion = self.eval_policy_pair_batching and self._policy_batch_is_eligible(
+            inputs, max_tokens=max(8192, self.policy_pair_max_tokens))
+        try:
+            fast = self._eval_scores(model, inputs, fuse=use_fusion)
+        except torch.OutOfMemoryError:
+            # Drop the failed frame before releasing CUDA cache and retrying.
+            fast = None
+        if fast is None:
+            torch.cuda.empty_cache()
+            self._eval_fast_verified = False
+            return self._eval_baseline_scores(model, inputs, baseline_size)
+        if self._eval_fast_verified is None or (use_fusion and not self._eval_fused_verified):
+            baseline = self._eval_baseline_scores(model, inputs, baseline_size)
+            self._eval_fast_verified = (
+                all(torch.allclose(expected, found, atol=2e-3, rtol=1e-3)
+                    for expected, found in zip(baseline, fast, strict=True))
+                and torch.equal(baseline[1] > 0, fast[1] > 0)
+            )
+            if use_fusion:
+                self._eval_fused_verified = self._eval_fast_verified
+            return baseline
+        # Close calls are the ones most likely to flip the preference metric.
+        if bool((~torch.isfinite(fast[0]) | ~torch.isfinite(fast[1]) | (fast[1].abs() <= 2e-3)).any()):
+            return self._eval_baseline_scores(model, inputs, baseline_size)
+        return fast
+
     def prediction_step(
         self,
         model: torch.nn.Module,
@@ -172,13 +385,16 @@ class SecPOTrainer(Trainer):
         generated: both fixed responses are scored under the current policy.
         """
 
-        inputs = self._prepare_inputs(inputs)
+        baseline_size = getattr(self, "eval_baseline_batch_size", None)
         with torch.no_grad():
-            output = self.compute_secpo_output(model, inputs)
-            loss = output.losses.mean().detach()
+            if baseline_size is not None and not model.training:
+                losses, margins = self._eval_fast_scores(model, inputs, baseline_size)
+            else:
+                losses, margins = self._eval_scores(model, inputs, fuse=None)
+            loss = losses.mean().detach()
         if prediction_loss_only:
             return (loss, None, None)
-        margins = (output.chosen_rewards - output.rejected_rewards).detach()
+        margins = margins.detach()
         return (loss, margins, torch.ones_like(margins))
 
 

@@ -1,0 +1,107 @@
+"""Private CPU-only judge queue for sequential sweep stages."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+from .evaluation import _backend_from_config, grade_deferred_evaluation, write_validation_counts
+from .json_io import atomic_write_json
+
+
+def submit(queue, destination, config, *, validation=False):
+    """Enqueue only after the answer snapshot and generation journal are durable."""
+    record = {"destination": str(Path(destination).resolve()), "config": config, "validation": validation}
+    # Producers run serially within one stage. The suffix prevents collisions.
+    atomic_write_json(Path(queue) / f"{time.monotonic_ns():022d}-{uuid.uuid4().hex}.job", record)
+
+
+def submit_validation_arm(queue, arm, config):
+    for snapshot in sorted(Path(arm).glob("validation/step-*/*/validation_answers.json")):
+        destination = snapshot.parent
+        metrics = destination.parent / "metrics.json"
+        if not metrics.is_file() or json.loads(metrics.read_text()).get("adapter_sha256") != destination.name:
+            submit(queue, destination, config, validation=True)
+
+
+def drain(queue, *, parent=None, poll_interval=0.15):
+    queue = Path(queue)
+    backend = backend_key = None
+    original_cache = os.environ.get("CRSECPO_JUDGE_CACHE")
+    while True:
+        # Read the sentinel before listing jobs: no more jobs can arrive after
+        # it is visible, so even the final enqueue cannot be lost.
+        finished = (queue / "finish").is_file()
+        if parent is not None and os.getppid() != parent:
+            raise RuntimeError("judge queue owner exited before draining")
+        jobs = sorted(queue.glob("*.job"))
+        for job in jobs:
+            if parent is not None and os.getppid() != parent:
+                raise RuntimeError("judge queue owner exited before draining")
+            record = json.loads(job.read_text())
+            destination = Path(record["destination"])
+            validation = record["validation"]
+            if validation:
+                metrics = destination.parent / "metrics.json"
+                if metrics.is_file() and json.loads(metrics.read_text()).get("adapter_sha256") == destination.name:
+                    job.unlink()
+                    continue
+            config = record["config"]
+            if config.get("judge_model", {}).get("provider") != "openai":
+                raise ValueError("the background worker accepts only API judges")
+            cache = original_cache
+            if not validation:
+                cache = os.environ.get("CRSECPO_SWEEP_JUDGE_CACHE") or cache
+            key = (config["judge_model"], config.get("judge_max_completion_tokens"), cache)
+            if key != backend_key:
+                if cache is None:
+                    os.environ.pop("CRSECPO_JUDGE_CACHE", None)
+                else:
+                    os.environ["CRSECPO_JUDGE_CACHE"] = cache
+                try:
+                    backend = _backend_from_config(config, judge=True)
+                finally:
+                    if original_cache is None:
+                        os.environ.pop("CRSECPO_JUDGE_CACHE", None)
+                    else:
+                        os.environ["CRSECPO_JUDGE_CACHE"] = original_cache
+                backend_key = key
+            report = grade_deferred_evaluation(destination, backend, validation=validation)
+            if validation:
+                write_validation_counts(destination, report)
+            else:
+                (destination / "test_answers.json").unlink()
+            job.unlink()
+        if finished:
+            (queue / "drained").touch()
+            return
+        time.sleep(poll_interval)
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="command", required=True)
+    worker = sub.add_parser("worker")
+    worker.add_argument("queue", type=Path)
+    worker.add_argument("--parent", type=int)
+    for name in ("test", "validation-arm"):
+        enqueue = sub.add_parser(name)
+        enqueue.add_argument("queue", type=Path)
+        enqueue.add_argument("destination", type=Path)
+        enqueue.add_argument("config", type=Path)
+    args = cli.parse_args(argv)
+    if args.command == "worker":
+        drain(args.queue, parent=args.parent)
+    else:
+        config = json.loads(args.config.read_text())
+        if args.command == "validation-arm":
+            submit_validation_arm(args.queue, args.destination, config["validation_judge_config"])
+        else:
+            submit(args.queue, args.destination, config)
+
+
+if __name__ == "__main__":
+    main()

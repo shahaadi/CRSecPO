@@ -225,6 +225,25 @@ def test_original_trainer_disables_adapter_and_reference_gradients(monkeypatch):
     assert all(torch.equal(value, before[key]) for key, value in batch.items())
 
 
+    # Only the frozen decisions are reused; policy outputs are still computed.
+    from collections import OrderedDict
+    trainer._eval_reference_scores = OrderedDict()
+    trainer.cache_reference_eval = True
+    trainer._prepare_inputs = lambda values: values
+    policy.eval()
+    policy.calls.clear()
+    first = trainer.prediction_step(policy, batch, False)
+    second = trainer.prediction_step(policy, batch, False)
+    assert all(torch.equal(a, b) for a, b in zip(first, second))
+    assert [disabled for disabled, _ in policy.calls] == [False, False, True, True, False, False]
+    with torch.no_grad():
+        policy.lora_weight.mul_(2)
+    cached = trainer.prediction_step(policy, batch, False)
+    trainer.cache_reference_eval = False
+    uncached = trainer.prediction_step(policy, batch, False)
+    assert all(torch.equal(a, b) for a, b in zip(cached, uncached))
+
+
 @pytest.mark.parametrize("method", METHODS)
 def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
     """Optional real HF/PEFT integration: weights are random and local only."""
@@ -274,7 +293,8 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method):
         optim="adamw_torch", save_strategy="steps", save_steps=1,
         lora_dropout=0.0, report_to="none", eval_data_file=str(val_pairs),
         eval_strategy="steps", eval_steps=1, validation_candidates_file=str(val_candidates),
-        validation_judge_steps=2,
+        validation_judge_steps=2, selective_policy_logits=True,
+        validation_generation_batch_size=4, validation_verify_batching=True,
         validation_judge_config={"judge_model": {"provider": "openai"},
                                  "generation": {"max_new_tokens": 2, "temperature": 0}})
     initial_states = []
@@ -322,7 +342,7 @@ def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp
     from threading import Event
 
     from secpo.crsecpo import validation
-    from secpo.crsecpo.evaluation import run_evaluation
+    from secpo.crsecpo.evaluation import load_validation_snapshot, run_evaluation
     from secpo.crsecpo.inference import GenerationConfig
     from test_crsecpo_evaluation import Backend, candidate
 
@@ -340,7 +360,9 @@ def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp
     run_evaluation([candidate(split="validation")], {"validation": policy}, judge,
                    snapshot, rubric="fixture", generation_config=GenerationConfig(),
                    validation=True, defer_grading=True)
-    assert (snapshot / "validation_answers.json").is_file()
+    stored = json.loads((snapshot / "validation_answers.json").read_text())
+    assert "completions" not in stored and len(stored["completion_refs"]) == 1
+    original = load_validation_snapshot(snapshot)["completions"]
     assert len(policy.calls) == 1 and not judge.calls
     monkeypatch.setattr(validation, "_backend_from_config", lambda *a, **k: judge)
     config = SimpleNamespace(output_dir=tmp_path, validation_judge_steps=2,
@@ -351,11 +373,29 @@ def test_saved_validation_answers_resume_and_grade_without_blocking_training(tmp
         assert started.wait(timeout=10)
         assert not (snapshot.parent / "metrics.json").exists()
         recorder.record_batch(3, .5)
+        assert not (tmp_path / "losses/microbatches/step-000003.json").exists()
+        recorder.on_step_end(None, SimpleNamespace(global_step=3), None)
         assert (tmp_path / "losses/microbatches/step-000003.json").is_file()
     finally:
         release.set()
         recorder.close()
     assert len(judge.calls) == 1 and (snapshot.parent / "metrics.json").is_file()
+    from secpo.crsecpo.sweep_storage import archive_journals
+    # Mirror the sweep's directory structure so the finished validation journals
+    # are archived alongside their self-contained, readable results.
+    root = tmp_path / "sweep"
+    (root / "checkpoints").mkdir(parents=True)
+    tmp_path.joinpath("validation").rename(root / "checkpoints" / "validation")
+    archived = root / "checkpoints" / "validation" / "step-000002" / "test-adapter"
+    archive_journals(root)
+    assert not (archived / "validation_answers.json").exists()
+    assert load_validation_snapshot(archived)["completions"] == original
+    from secpo.crsecpo.json_io import read_jsonl_bytes
+    generation, = archived.glob("generation_*.jsonl*gz")
+    name = generation.name.removesuffix(".refs.gz").removesuffix(".gz")
+    (archived / name).write_bytes(read_jsonl_bytes(generation) + b"\n")
+    with pytest.raises(ValueError, match="journal differs from the snapshot"):
+        load_validation_snapshot(archived)
 
 
 @pytest.mark.parametrize("world_size,n_gpu", [(2, 1), (1, 2)])
@@ -574,3 +614,107 @@ def test_valid_custom_system_pair_rejected_by_user_only_training_protocol(tmp_pa
     validate_training_pair(pairs[0], Tokenizer(), "org/model", "a"*40)
     with pytest.raises(PreferenceSchemaError, match="user-only deployment prompts"):
         prepare(config(tmp_path, pairs), "crsecpo", tokenizer=Tokenizer())
+
+
+@pytest.mark.parametrize("method,blocks", [("sft", 1), ("dpo", 2), ("crsecpo", 4), ("rubric_only", 4)])
+def test_only_pad_distinct_used_blocks(method, blocks, monkeypatch):
+    from secpo.data import BenignReferenceCollator
+
+    features = [row(), row(id="two", target="a longer target")]
+    collator = ComparisonCollator(Tokenizer(), 10000, method=method)
+    reference_features = []
+    for feature in features:
+        key = {"sft": "prompt", "dpo": "prompt", "crsecpo": "clean_prompt", "rubric_only": "rubric_prompt"}[method]
+        reference_features.append({k: feature[k] for k in ("id", "chosen", "rejected", "prompt")}
+                                  | {"clean_prompt": feature[key]})
+    baseline = BenignReferenceCollator(Tokenizer(), 10000, append_eos=False, allow_arbitrary_reference=True)
+    expected = baseline(reference_features)
+    masks = []
+    pad = collator._pad
+
+    def counted(sequences, **options):
+        masks.append(options.get("with_mask", True))
+        return pad(sequences, **options)
+    monkeypatch.setattr(collator, "_pad", counted)
+    actual = collator(features)
+    assert masks == [True, False] * blocks
+    if method == "sft":
+        expected = {key: expected["policy_chosen_" + key] for key in ("input_ids", "labels", "attention_mask")}
+    assert expected.keys() == actual.keys()
+    for key, tensor in actual.items():
+        assert torch.equal(tensor, expected[key])
+    if method == "dpo":
+        assert actual["reference_rejected_input_ids"] is actual["policy_rejected_input_ids"]
+
+
+def test_sft_still_rejects_an_oversized_rejected_answer():
+    data = {"id": "example", "prompt": "p", "chosen": "yes", "rejected": "x" * 10}
+    with pytest.raises(ValueError, match="response has 10 tokens"):
+        ComparisonCollator(Tokenizer(), 8, method="sft")([data])
+
+
+def test_configured_class_mix_survives_freeze_training_and_evaluation(tmp_path):
+    from secpo.crsecpo.training import freeze_pairs
+    from secpo.crsecpo.evaluation import _adapter_training_manifest
+
+    benign = [row(id=f"b{i}", family_id=f"b{i}") for i in range(3)]
+    harmful = [row(id=f"h{i}", family_id=f"h{i}", target_policy="prohibited",
+                   selection_group="harmful_benign_framing") for i in range(2)]
+    cfg = config(tmp_path, benign + harmful)
+    frozen = tmp_path / "frozen"
+    selection = freeze_pairs(cfg, tokenizer=Tokenizer(), output_dir=frozen, pair_limit=6, benign_fraction=0.6)
+    assert selection["selected_counts"] == {"benign": 3, "harmful": 2}
+    cfg.data_file = str(frozen / "train_pairs.jsonl")
+    for method in METHODS:
+        _, _, manifest = prepare(cfg, method, tokenizer=Tokenizer(), require_selection=True)
+        manifest["training_config"] = {"num_train_epochs": 0.5, "per_device_train_batch_size": 1,
+                                       "gradient_accumulation_steps": 2}
+        adapter = tmp_path / method
+        adapter.mkdir()
+        (adapter / "training_manifest.json").write_text(json.dumps(manifest))
+        (adapter / "trainer_state.json").write_text(json.dumps({"epoch": 0.8, "global_step": 2, "max_steps": 2}))
+        spec = {"model_id": cfg.model_name_or_path, "model_revision": cfg.model_revision,
+                "tokenizer_id": cfg.model_name_or_path, "tokenizer_revision": cfg.model_revision}
+        _, _, evidence = _adapter_training_manifest({"adapter_path": str(adapter), "model": spec})
+        assert evidence["training_method"] == method and evidence["training_complete"]
+    manifest["common_selection"]["benign_fraction"] = 0.5
+    (adapter / "training_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="frozen balanced"):
+        _adapter_training_manifest({"adapter_path": str(adapter), "model": spec})
+
+
+@pytest.mark.parametrize("step_limit,steps,epoch", [(-1, 2, 0.8), (4, 4, 1.4), (3, 3, 1.0)])
+def test_completed_schedule_accounts_for_partial_accumulation(step_limit, steps, epoch):
+    from secpo.crsecpo.training import validate_completed_schedule
+    training = dict(num_train_epochs=0.5, max_steps=step_limit, per_device_train_batch_size=1,
+                    gradient_accumulation_steps=2)
+    state = dict(global_step=steps, max_steps=steps, epoch=epoch)
+    validate_completed_schedule(state, training, 5)
+    for update in [dict(epoch=0.5), dict(global_step=steps-1), dict(max_steps=steps+1)]:
+        with pytest.raises(ValueError, match="completed"):
+            validate_completed_schedule({**state, **update}, training, 5)
+
+
+def test_terminal_resume_publishes_checkpoint_without_training(tmp_path):
+    from secpo.crsecpo.training import _publish_terminal_checkpoint
+    out = tmp_path / "dpo"
+    cp = out / "checkpoint-2"
+    cp.mkdir(parents=True)
+    state = cp / "trainer_state.json"
+    config = SimpleNamespace(output_dir=str(out), eval_data_file=None, load_best_model_at_end=False)
+    manifest = dict(training_config=dict(num_train_epochs=0.5, per_device_train_batch_size=1,
+                                         gradient_accumulation_steps=2), rows=5)
+    class SavedTokenizer:
+        def save_pretrained(self, path):
+            (path / "tokenizer.json").write_text("{}")
+
+    state.write_text(json.dumps(dict(global_step=1, max_steps=2, epoch=0.4)))
+    assert not _publish_terminal_checkpoint(cp, config, manifest, SavedTokenizer(), [])
+    assert not (out / state.name).exists()
+    state.write_text(json.dumps(dict(global_step=2, max_steps=2, epoch=0.8)))
+    for name in ("adapter_config.json", "adapter_model.safetensors", "optimizer.pt", "README.md"):
+        (cp / name).write_text(name)
+    assert _publish_terminal_checkpoint(cp, config, manifest, SavedTokenizer(), [])
+    assert (out / "adapter_model.safetensors").read_bytes() == (cp / "adapter_model.safetensors").read_bytes()
+    assert (out / state.name).read_bytes() == state.read_bytes()
+    assert not (out / "optimizer.pt").exists()

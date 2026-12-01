@@ -11,7 +11,7 @@ from pathlib import Path
 from .artifact_versions import (VERSION_SUFFIX, committed_version, is_version_view,
                                 logical_artifact_path, publish_version, version_view_target)
 from .prompts import digest
-from .json_io import atomic_write_json, atomic_write_jsonl, sha256
+from .json_io import atomic_write_json, atomic_write_jsonl, logical_jsonl_sha256, read_jsonl_bytes, sha256
 
 EXPORT_SCHEMA = "crsecpo-collection-exports-v1"
 
@@ -221,6 +221,9 @@ def reserve_collection_exports(pairs_path, outcomes_path, *, prepare_manifest):
     """Check both destinations before letting the CLI publish its manifest."""
     pairs_path, outcomes_path = _canonical_export_paths(pairs_path, outcomes_path)
     with lock_data_paths(pairs_path, outcomes_path):
+        for path in (pairs_path, outcomes_path):
+            if path.with_name(path.name + ".gz").is_file():
+                raise ValueError(f"Collection is archived; use a new export destination: {path}")
         manifest, publish_manifest = prepare_manifest()
         _reserve_collection_exports(pairs_path, outcomes_path, manifest_hash=digest(manifest),
                                     publish_manifest=publish_manifest)
@@ -244,6 +247,9 @@ def write_collection_exports(pairs, outcomes, pairs_path, outcomes_path, *, mani
     pairs_path, outcomes_path = _canonical_export_paths(pairs_path, outcomes_path)
     record_path = export_record_path(pairs_path)
     with lock_data_paths(pairs_path, outcomes_path):
+        for path in (pairs_path, outcomes_path):
+            if path.with_name(path.name + ".gz").is_file():
+                raise ValueError(f"Collection is archived; use a new export destination: {path}")
         manifest_file = collection_manifest_path(pairs_path)
         if manifest is None and manifest_file.exists():
             raise ValueError(f"pair path belongs to a CLI collection: {pairs_path}")
@@ -277,17 +283,29 @@ def write_collection_exports(pairs, outcomes, pairs_path, outcomes_path, *, mani
         publish_version(pairs_path, views, write_files, legacy=verify_legacy, verify_source=check)
 
 
+def collection_input_path(path):
+    """Resolve an explicit managed gzip filename to its provenance-bound logical path."""
+    path = logical_artifact_path(path)
+    if path.name.endswith(".jsonl.gz"):
+        logical = path.with_suffix("")
+        if (export_record_path(logical).is_file() or export_reference_path(logical).is_file()
+                or collection_manifest_path(logical).is_file()
+                or (logical.name == "train_pairs.jsonl" and (logical.parent / "selection_manifest.json").is_file())):
+            return logical
+    return path
+
+
 def read_collection_export(path, role):
     """Return bytes verified against the shared record, or read a standalone input."""
-    path = logical_artifact_path(path)
+    path = collection_input_path(path)
     # Writers claim paths before replacing their data. Open the payload first:
     # bytes from a managed publish can never pass a prior standalone check.
     payload, missing = None, None
     version_view = is_version_view(path)
     if not version_view:
         try:
-            payload = path.read_bytes()
-        except OSError as error:
+            payload = path.read_bytes() if path.suffix == ".gz" else read_jsonl_bytes(path)
+        except (OSError, EOFError) as error:
             missing = error
     record_path = export_record_path(path)
     reference_path = export_reference_path(path)
@@ -335,7 +353,7 @@ def read_collection_export(path, role):
             raise ValueError("collection exports have not completed")
         other_role = "outcomes" if role == "pairs" else "pairs"
         if version is not None:
-            payload = (version / f"{role}.jsonl").read_bytes()
+            payload = read_jsonl_bytes(version / f"{role}.jsonl")
             other_path = version / f"{other_role}.jsonl"
         else:
             if missing is not None:
@@ -344,8 +362,8 @@ def read_collection_export(path, role):
                 raise ValueError("collection export has no committed generation")
             other_path = files[other_role]
         if (hashlib.sha256(payload).hexdigest() != hashes[role] or
-                sha256(other_path) != hashes[other_role]):
+                logical_jsonl_sha256(other_path) != hashes[other_role]):
             raise ValueError("collection exports do not match their completion record")
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Cannot use collection {role} at {path}: {error}. Resume collection.") from error
     return payload

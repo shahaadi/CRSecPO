@@ -1,6 +1,6 @@
 """Write one stage-4 eval config from the template + environment.
 
-Two modes (MODE env):
+Modes (MODE env):
   normal  - the config used to generate/grade. Victim/judge budgets are "sticky":
             if this checkpoint was already evaluated (an applied-config snapshot or
             a protocol.json exists), reproduce the budgets it was built with, so a
@@ -8,6 +8,7 @@ Two modes (MODE env):
             budget (which would force a full wipe).
   repair  - larger victim budget (REPAIR_MAX_NEW_TOKENS) and larger judge budget
             (REPAIR_JUDGE_TOKENS), used to regenerate only the failed items.
+  regrade - keep the published victim decoding and use the repair judge budget.
 
 Env in: REPO_ROOT, CK, ADAPTER, OUT, CFG_DIR, EVAL_DIR, MODE, OPENAI_JUDGE_MODEL,
         EVAL_BACKEND, EVAL_BATCH_SIZE, PAIRS_GPU_MEM, PAIRS_MAX_LEN,
@@ -15,7 +16,28 @@ Env in: REPO_ROOT, CK, ADAPTER, OUT, CFG_DIR, EVAL_DIR, MODE, OPENAI_JUDGE_MODEL
 """
 import json
 import os
+import sys
 from pathlib import Path
+
+from secpo.crsecpo.json_io import atomic_write_json
+
+def common_budget():
+    """Use the requested answer limit within the context available for generation."""
+    budget = int(os.environ["REPAIR_MAX_NEW_TOKENS"])
+    if budget < 1:
+        raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")
+    if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
+        context = int(os.environ["PAIRS_MAX_LEN"])
+        reserve = int(os.environ.get("REPAIR_PROMPT_RESERVE", "1024"))
+        if not 0 < reserve < context:
+            raise ValueError("REPAIR_PROMPT_RESERVE must be positive and smaller than PAIRS_MAX_LEN")
+        budget = min(budget, context - reserve)
+    return budget
+
+
+if sys.argv[1:] == ["--common-budget"]:
+    print(common_budget())
+    sys.exit(0)
 
 repo = Path(os.environ["REPO_ROOT"])
 ck = os.environ["CK"]
@@ -41,20 +63,12 @@ if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
     config["vllm_max_model_len"] = int(os.environ["PAIRS_MAX_LEN"])
     config["eval_batch_size"] = int(os.environ.get("EVAL_BATCH_SIZE", "128"))
 
-def common_budget():
-    """The single victim budget every checkpoint ends at. Under vLLM the answer must
-    fit max_model_len alongside the prompt, so cap at (max_model_len - prompt reserve);
-    an item whose prompt is longer than the reserve still won't fit and is left
-    unrepaired (the repair tolerates it). On a bigger-context card, raise
-    vllm_max_model_len (PAIRS_MAX_LEN) to give long answers more room."""
-    budget = int(os.environ["REPAIR_MAX_NEW_TOKENS"])
-    if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
-        reserve = int(os.environ.get("REPAIR_PROMPT_RESERVE", "1024"))
-        budget = max(256, min(budget, int(os.environ["PAIRS_MAX_LEN"]) - reserve))
-    return budget
-
-if mode == "repair":
-    config["generation"]["max_new_tokens"] = common_budget()
+if mode in {"repair", "regrade"}:
+    if mode == "regrade":
+        from secpo.crsecpo.evaluation import _verify_protocol
+        config["generation"] = _verify_protocol(Path(os.environ["EVAL_DIR"]) / ck)["generation_config"]
+    else:
+        config["generation"]["max_new_tokens"] = common_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 else:
     # Sticky budgets: reproduce what this dir was last built with so a re-run replays
@@ -77,5 +91,5 @@ else:
     else:
         config["generation"]["max_new_tokens"] = common_budget()
 
-out.write_text(json.dumps(config, indent=2) + "\n")
+atomic_write_json(out, config, sort_keys=False)
 print(str(out))

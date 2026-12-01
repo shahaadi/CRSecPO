@@ -424,7 +424,8 @@ class BenignReferenceCollator:
         sequences: list[list[int]],
         *,
         pad_value: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with_mask: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         import torch
 
         max_length = max(len(sequence) for sequence in sequences)
@@ -433,26 +434,29 @@ class BenignReferenceCollator:
             fill_value=pad_value,
             dtype=torch.long,
         )
-        attention_mask = torch.zeros_like(values)
+        attention_mask = torch.zeros_like(values) if with_mask else None
         for row, sequence in enumerate(sequences):
             length = len(sequence)
             values[row, :length] = torch.tensor(sequence, dtype=torch.long)
-            attention_mask[row, :length] = 1
+            if attention_mask is not None:
+                attention_mask[row, :length] = 1
         return values, attention_mask
 
     def __call__(
         self,
         features: list[Mapping[str, Any]],
     ) -> dict[str, torch.Tensor]:
+        return self._collate(features)
+
+    def _collate(self, features, *, same_reference=False, chosen_only=False):
         if not features:
             raise ValueError("cannot collate an empty batch")
 
-        blocks: dict[str, list[list[int]]] = {
-            "policy_chosen": [],
-            "policy_rejected": [],
-            "reference_chosen": [],
-            "reference_rejected": [],
-        }
+        blocks: dict[str, list[list[int]]] = {"policy_chosen": []}
+        if not chosen_only:
+            blocks["policy_rejected"] = []
+        if not same_reference:
+            blocks.update(reference_chosen=[], reference_rejected=[])
         label_blocks: dict[str, list[list[int]]] = {
             name: [] for name in blocks
         }
@@ -463,7 +467,7 @@ class BenignReferenceCollator:
                 allow_arbitrary_reference=self.allow_arbitrary_reference,
             )
             attacked_prompt = self._tokenize(example.prompt)
-            clean_prompt = self._tokenize(example.clean_prompt)
+            clean_prompt = attacked_prompt if same_reference else self._tokenize(example.clean_prompt)
             chosen = self._tokenize_response(example.chosen)
             rejected = self._tokenize_response(example.rejected)
 
@@ -486,9 +490,10 @@ class BenignReferenceCollator:
             pairs = {
                 "policy_chosen": (attacked_prompt, chosen),
                 "policy_rejected": (attacked_prompt, rejected),
-                "reference_chosen": (clean_prompt, chosen),
-                "reference_rejected": (clean_prompt, rejected),
             }
+            if not same_reference:
+                pairs.update(reference_chosen=(clean_prompt, chosen),
+                             reference_rejected=(clean_prompt, rejected))
             for name, (prompt_ids, response_ids) in pairs.items():
                 input_ids, labels = build_input_and_labels(
                     prompt_ids,
@@ -496,8 +501,10 @@ class BenignReferenceCollator:
                     self.max_length,
                     truncate_prompt=self.truncate_prompt,
                 )
-                blocks[name].append(input_ids)
-                label_blocks[name].append(labels)
+                # Validate both completions even when SFT only trains on the chosen one.
+                if name in blocks:
+                    blocks[name].append(input_ids)
+                    label_blocks[name].append(labels)
 
         batch: dict[str, torch.Tensor] = {}
         for name, sequences in blocks.items():
@@ -507,7 +514,7 @@ class BenignReferenceCollator:
             )
             labels, _ = self._pad(
                 label_blocks[name],
-                pad_value=IGNORE_INDEX,
+                pad_value=IGNORE_INDEX, with_mask=False,
             )
             batch[f"{name}_input_ids"] = input_ids
             # This mask comes from pre-padding lengths. Comparing token ids

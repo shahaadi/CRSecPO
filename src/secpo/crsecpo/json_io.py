@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import gzip
+from io import BytesIO
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any
 
@@ -21,31 +23,109 @@ def _canonical_json(value: Any) -> str:
         allow_nan=False,
     )
 
-def load_jsonl(path: str | Path, *, payload: bytes | None = None) -> list[dict[str, Any]]:
-    """Read strict UTF-8 JSONL containing one object per non-empty line."""
+def archived_jsonl_path(path):
+    path = Path(path)
+    return next((path.with_name(path.name + suffix) for suffix in (".gz", ".refs.gz")
+                 if path.with_name(path.name + suffix).is_file()), None)
 
-    source = Path(path)
+
+def _open_archive(path):
+    if path.name.endswith(".refs.gz"):
+        from .eval_archive import decode_reference_archive
+        return BytesIO(decode_reference_archive(path))
+    return gzip.open(path, "rb")
+
+
+def _open_jsonl(path):
+    path = Path(path)
+    if path.suffix == ".gz":
+        return _open_archive(path)
     try:
-        content = source.read_bytes() if payload is None else payload
-        lines = content.decode("utf-8").split("\n")
-    except (OSError, UnicodeError) as error:
-        raise ValueError(f"could not read input JSONL {source}: {error}") from error
-    rows: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+        return path.open("rb")
+    except FileNotFoundError:
+        if (archived := archived_jsonl_path(path)) is not None:
+            return _open_archive(archived)
+        raise
+
+
+def read_jsonl_bytes(path: str | Path) -> bytes:
+    """Return the original JSONL bytes from a live or archived file."""
+    path = Path(path)
+    if path.suffix == ".gz":
+        with _open_archive(path) as handle:
+            return handle.read()
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        if (archived := archived_jsonl_path(path)) is None:
+            raise
+        with _open_archive(archived) as handle:
+            return handle.read()
+
+
+def copy_jsonl_bytes(path, destination):
+    """Restore a journal directly into a binary sink, verifying reference archives as they stream."""
+    path = Path(path)
+    if not path.is_file():
+        path = archived_jsonl_path(path) or path
+    if path.name.endswith(".refs.gz"):
+        from .eval_archive import reference_archive_sha256
+        reference_archive_sha256(path, write=destination.write)
+    else:
+        with _open_jsonl(path) as source:
+            shutil.copyfileobj(source, destination, length=65536)
+
+
+def logical_jsonl_sha256(path: str | Path) -> str:
+    """Hash the original JSONL bytes without loading them all into memory."""
+    path = Path(path)
+    if path.name.endswith(".refs.gz"):
+        from .eval_archive import reference_archive_sha256
+        return reference_archive_sha256(path).hex()
+    try:
+        with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+    except FileNotFoundError:
+        if path.suffix == ".gz" or (archived := archived_jsonl_path(path)) is None:
+            raise
+        return logical_jsonl_sha256(archived)
+
+
+def jsonl_objects(lines: Iterable[bytes], source: Path) -> Iterator[dict[str, Any]]:
+    """Validate one UTF-8 JSON object at a time without splitting on Unicode separators."""
+    seen = False
+    for line_number, raw in enumerate(lines, start=1):
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeError as error:
+            raise ValueError(f"could not read input JSONL {source}: {error}") from error
         if not line.strip():
             continue
         try:
             value = json.loads(line)
         except json.JSONDecodeError as error:
-            raise ValueError(
-                f"{source}:{line_number}: invalid JSONL: {error.msg}"
-            ) from error
-        if not isinstance(value, Mapping):
+            raise ValueError(f"{source}:{line_number}: invalid JSONL: {error.msg}") from error
+        if not isinstance(value, dict):
             raise ValueError(f"{source}:{line_number}: row must be a JSON object")
-        rows.append(dict(value))
-    if not rows:
+        seen = True
+        yield value
+    if not seen:
         raise ValueError(f"input JSONL contains no rows: {source}")
-    return rows
+
+
+def iter_jsonl(path: str | Path, *, payload: bytes | None = None) -> Iterator[dict[str, Any]]:
+    """Stream strict UTF-8 JSON objects, including from archived journals."""
+    source = Path(path)
+    try:
+        with (_open_jsonl(source) if payload is None else BytesIO(payload)) as handle:
+            yield from jsonl_objects(handle, source)
+    except (OSError, EOFError) as error:
+        raise ValueError(f"could not read input JSONL {source}: {error}") from error
+
+
+def load_jsonl(path: str | Path, *, payload: bytes | None = None) -> list[dict[str, Any]]:
+    return list(iter_jsonl(path, payload=payload))
+
 
 def atomic_write_jsonl(rows: Iterable[Mapping[str, Any]], path: str | Path, *,
                        before_replace: Callable[[], None] | None = None) -> None:
@@ -78,7 +158,7 @@ def atomic_write_jsonl(rows: Iterable[Mapping[str, Any]], path: str | Path, *,
             Path(temporary_name).unlink(missing_ok=True)
 
 
-def atomic_write_json(path: str | Path, value: Mapping[str, Any]) -> None:
+def atomic_write_json(path: str | Path, value: Mapping[str, Any], *, sort_keys: bool = True) -> None:
     """Atomically replace ``path`` with formatted, standards-compliant JSON."""
 
     destination = Path(path)
@@ -94,7 +174,7 @@ def atomic_write_json(path: str | Path, value: Mapping[str, Any]) -> None:
             delete=False,
         ) as handle:
             temporary_name = handle.name
-            json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
+            json.dump(value, handle, indent=2, sort_keys=sort_keys, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())

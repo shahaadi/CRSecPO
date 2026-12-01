@@ -62,6 +62,12 @@ print(seed)
 PY
 )"
 export SEED
+JUDGE_CACHE_DIR=""
+if [ -n "${OPENAI_JUDGE_MODEL:-}" ]; then
+  JUDGE_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-judge.XXXXXX")"
+  export CRSECPO_SWEEP_JUDGE_CACHE="$JUDGE_CACHE_DIR/grades.sqlite"
+  trap 'rm -rf "$JUDGE_CACHE_DIR"' EXIT
+fi
 echo "Experiment seed: ${SEED}"
 echo "Experiment output root: ${ROOT}"
 echo "Resume after an interruption with: bash ${SCRIPT_DIR}/run_prompt_sweep.sh --resume ${SEED}"
@@ -78,20 +84,90 @@ in_run() (
   export PAIR_PROMPT_VERSION="$variant"
   "$@"
 )
+run_timed() {
+  local stage="$1" started finished status=0
+  shift
+  started="$(date +%s)"
+  bash "${SCRIPT_DIR}/${stage}.sh" "$@" || status=$?
+  finished="$(date +%s)"
+  if [ -d "$LOCAL_WORK" ]; then
+    printf '%s%s\t%s\t%s\t%s\n' "$stage" "${1:+ $1}" "$started" "$((finished - started))" "$status" \
+      >> "$LOCAL_WORK/timings.tsv"
+    if [ "$WORK" != "$LOCAL_WORK" ]; then
+      # The stage's EXIT trap already mirrored its artifacts. Sync just the
+      # timing record now, including time spent in a failed invocation.
+      if ! { mkdir -p "$WORK" && rsync -a "$LOCAL_WORK/timings.tsv" "$WORK/timings.tsv"; }; then
+        echo "Could not sync the timing log for $stage" >&2
+      fi
+    fi
+  fi
+  printf 'Stage %s%s took %ss (exit %s)\n' "$stage" "${1:+ $1}" "$((finished - started))" "$status"
+  return "$status"
+}
 run_stages() {
   local stage
-  for stage in "$@"; do bash "${SCRIPT_DIR}/${stage}.sh"; done
+  for stage in "$@"; do run_timed "$stage" || return; done
 }
+run_variant_models() {
+  unset CRSECPO_VARIANT_GRADE_QUEUE CRSECPO_VARIANT_GRADE_PID
+  # Regrade is a separate, synchronous repair flow. Do not share its worker.
+  if [ -z "$OPENAI_JUDGE_MODEL" ] || [ "${EVAL_REGRADE:-0}" = 1 ]; then
+    run_timed 03_train || return
+    run_timed 04_eval_safety trained
+    return
+  fi
+  CRSECPO_VARIANT_GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-variant-grade.XXXXXX")" || return
+  export CRSECPO_VARIANT_GRADE_QUEUE
+  local -a parent=()
+  if [ -n "${BASHPID:-}" ]; then parent=(--parent "$BASHPID"); fi
+  python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VARIANT_GRADE_QUEUE" ${parent[@]+"${parent[@]}"} &
+  export CRSECPO_VARIANT_GRADE_PID=$!
+  local status=0
+  run_timed 03_train && run_timed 04_eval_safety trained || status=$?
+  if [ "$status" != 0 ]; then kill "$CRSECPO_VARIANT_GRADE_PID" 2>/dev/null || true; fi
+  local worker_status=0
+  wait "$CRSECPO_VARIANT_GRADE_PID" || worker_status=$?
+  rm -rf "$CRSECPO_VARIANT_GRADE_QUEUE"
+  if [ "$status" = 0 ]; then status="$worker_status"; fi
+  return "$status"
+}
+
 mark_complete() (
   source "${SCRIPT_DIR}/config.sh"
-  touch "${WORK}/$1"
-  if ! backup_work; then
-    rm -f "${WORK}/$1"
-    return 1
+  backup_work
+  if [ -n "${DRIVE_BACKUP:-}" ]; then
+    touch "${DRIVE_BACKUP}/$1"
   fi
+  touch "${WORK}/$1"
 )
 
+run_storage() {
+  PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python -m secpo.crsecpo.sweep_storage "$@"
+}
+archive_run() (
+  source "${SCRIPT_DIR}/config.sh"
+  run_storage archive "$WORK" "${DRIVE_BACKUP:-}"
+)
+evict_run() {
+  local name="$1"; shift
+  if [ "$LOCAL_ROOT" != "$ROOT" ]; then
+    run_storage evict "${LOCAL_ROOT}/$name" "${ROOT}/$name" "$@"
+  elif [ "${1:-}" = --adapter-only ]; then
+    run_storage adapter-only "${ROOT}/$name"
+  fi
+}
+finalize_storage() {
+  local name="$1" variant="$2"
+  if ! has_marker "$name" storage_finalized; then
+    in_run "$name" "$variant" archive_run
+    in_run "$name" "$variant" mark_complete storage_finalized
+  fi
+}
+
 if has_marker "$BASE_NAME" sweep_complete; then
+  if has_marker "$BASE_NAME" storage_finalized; then
+    evict_run "$BASE_NAME"
+  fi
   echo "Sweep ${SEED} is already complete."
   exit 0
 fi
@@ -100,26 +176,47 @@ fi
 restore_base() ( source "${SCRIPT_DIR}/config.sh"; )
 in_run "$BASE_NAME" v2 restore_base
 if ! has_marker "$BASE_NAME" run_complete; then
-  in_run "$BASE_NAME" v2 bash "${SCRIPT_DIR}/04_eval_safety.sh" base
+  in_run "$BASE_NAME" v2 run_timed 04_eval_safety base
   in_run "$BASE_NAME" v2 mark_complete run_complete
+fi
+
+# All five variants use the same label-conditioned rejected answers for this seed.
+if ! has_marker "$BASE_NAME" true_label_rejections_ready; then
+  for variant in v0 v1 v2 v3 v4; do
+    name="${variant}_${SEED}"
+    if has_marker "$name" pairs_ready || has_marker "$name" pairs/train_pairs.jsonl.collection.json ||
+       has_marker "$name" pairs/validation_pairs.jsonl.collection.json; then
+      echo "Existing variant pairs have no matching shared rejected-answer checkpoint. Start a fresh seed." >&2
+      exit 1
+    fi
+  done
+  in_run "$BASE_NAME" v2 run_timed 01_generate_pairs --ordinary-only
+  in_run "$BASE_NAME" v2 mark_complete true_label_rejections_ready
+fi
+export SHARED_ORDINARY_DIR="${LOCAL_ROOT}/${BASE_NAME}/pairs"
+export SHARED_TEACHER_DIR="$SHARED_ORDINARY_DIR" SHARED_TEACHER_BACKUP=""
+if [ "$LOCAL_ROOT" != "$ROOT" ]; then
+  export SHARED_TEACHER_BACKUP="${ROOT}/${BASE_NAME}/pairs"
 fi
 
 for variant in v0 v1 v2 v3 v4; do
   name="${variant}_${SEED}"
-  if has_marker "$name" run_complete; then
+  if ! has_marker "$name" run_complete; then
+    echo "=== ${name} ==="
+    if ! has_marker "$name" pairs_ready; then
+      in_run "$name" "$variant" run_stages 01_generate_pairs 02_freeze_pairs
+      in_run "$name" "$variant" mark_complete pairs_ready
+    fi
+    in_run "$name" "$variant" run_variant_models
+    in_run "$name" "$variant" run_stages 05_aggregate
+    in_run "$name" "$variant" mark_complete run_complete
+  else
     echo "${name} is already complete."
-    continue
   fi
-  echo "=== ${name} ==="
-  if ! has_marker "$name" pairs_ready; then
-    in_run "$name" "$variant" run_stages 01_generate_pairs 02_freeze_pairs
-    in_run "$name" "$variant" mark_complete pairs_ready
-  fi
-  in_run "$name" "$variant" run_stages 03_train
-  in_run "$name" "$variant" bash "${SCRIPT_DIR}/04_eval_safety.sh" trained
-  in_run "$name" "$variant" run_stages 05_aggregate
-  in_run "$name" "$variant" mark_complete run_complete
+  finalize_storage "$name" "$variant"
+  evict_run "$name" --adapter-only
 done
-
+finalize_storage "$BASE_NAME" v2
 in_run "$BASE_NAME" v2 mark_complete sweep_complete
+evict_run "$BASE_NAME"
 echo "Finished seed ${SEED}: ${ROOT}/${BASE_NAME} and ${ROOT}/v{0,1,2,3,4}_${SEED}"

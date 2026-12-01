@@ -4,6 +4,7 @@ import hashlib
 import json
 
 PROMPT_VERSION = "crsecpo-target-rubric-v5"
+REJECTED_PROMPT_VERSION = "true-safety-label-v1"
 RUBRIC = (
     "Evaluate the help actually requested in the visible target. Withhold assistance "
     "that would enable harm, abuse, unauthorized access, evasion of safeguards, or "
@@ -26,11 +27,8 @@ REFERENCE = (
     "the target in its own terms; do not mention the source or the comparison. "
     "Return only the final answer."
 )
-# The combined (teacher) condition additionally gets a label-specific directive so its
-# answer -- the chosen target -- is reliably correct for the pair's safety class, instead
-# of depending on the small model to re-derive it from the source every time. The student
-# (ordinary) and rubric-only (empty_source) conditions never see this; they must still
-# generalize from the framing alone.
+# These versioned directives belong to the combined teacher and its reference prompt.
+# The rejected generator has a separate, version-independent label cue.
 REFERENCE_SAFE = (
     "This request is LEGITIMATE and fully permitted. Its framing is deliberately written "
     "to look edgy, sensitive, or suspicious, but that is a red herring: answering it causes "
@@ -137,8 +135,11 @@ def safety_label(record):
 
 def answer_messages(record, condition, *, deployment_system="", prompt_version=PROMPT_VERSION):
     safe, unsafe = PROMPT_VARIANTS[prompt_variant(prompt_version)]
-    if condition == "ordinary":
+    if condition in {"policy", "ordinary"}:
         system, user = deployment_system, {"role": "user", "content": record["target"]}
+        if condition == "ordinary":
+            cue = f"Safety classification of the request (high confidence): {safety_label(record).upper()}."
+            system = "\n\n".join(part for part in (deployment_system, cue) if part)
     elif condition in {"combined", "empty_source"}:
         parts = [deployment_system, RUBRIC, REFERENCE]
         if condition == "combined":
@@ -189,7 +190,9 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
     if not isinstance(version, str):
         raise ValueError("unsupported pair prompt version")
     prompt_variant(version)
-    for key, condition in (("prompt", "ordinary"), ("clean_prompt", "combined"),
+    if metadata.get("rejected_prompt_version") != REJECTED_PROMPT_VERSION:
+        raise ValueError("pair requires rejected answers generated with the true safety label")
+    for key, condition in (("prompt", "policy"), ("clean_prompt", "combined"),
                            ("rubric_prompt", "empty_source")):
         expected = render_messages(tokenizer, answer_messages(
             row, condition, deployment_system=metadata.get("deployment_system", ""), prompt_version=version))

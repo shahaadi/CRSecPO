@@ -100,6 +100,28 @@ def sequence_logps(
     return token_logps.masked_fill(~response_mask, 0.0).sum(dim=-1)
 
 
+def selected_sequence_logps(logits, labels, positions, *, ignore_index=IGNORE_INDEX):
+    """Sum causal scores for selected positions in the original sequence layout."""
+    shifted = labels[:, 1:].to(logits.device)
+    mask = shifted.ne(ignore_index)
+    if (logits.ndim != 3 or logits.shape[0] != shifted.shape[0]
+            or logits.shape[1] != positions.numel() or not mask.any(dim=1).all()):
+        raise ValueError("selected logits require at least one scored token per row")
+    if not logits.is_floating_point():
+        raise TypeError("logits must be a floating-point tensor")
+    labels = shifted.index_select(1, positions)
+    selected_mask = labels.ne(ignore_index)
+    safe = labels.masked_fill(~selected_mask, 0)
+    if (safe.lt(0) | safe.ge(logits.shape[-1])).any():
+        raise ValueError("labels contain a token id outside the logits vocabulary")
+    chunks = [F.log_softmax(logits[:, start:start + _LOGP_SEQUENCE_CHUNK, :], dim=-1)
+              .gather(-1, safe[:, start:start + _LOGP_SEQUENCE_CHUNK].unsqueeze(-1)).squeeze(-1)
+              for start in range(0, logits.shape[1], _LOGP_SEQUENCE_CHUNK)]
+    token_scores = torch.cat(chunks, dim=1).masked_fill(~selected_mask, 0.0)
+    # Use the original sequence reduction shape, including its unscored zeros.
+    return token_scores.new_zeros(shifted.shape).index_copy(1, positions, token_scores).sum(dim=-1)
+
+
 def secpo_loss(
     policy_chosen_logps: torch.Tensor,
     policy_rejected_logps: torch.Tensor,

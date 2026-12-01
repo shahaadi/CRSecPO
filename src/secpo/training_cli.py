@@ -55,15 +55,25 @@ class SecPOTrainingConfig:
     validation_judge_config: dict[str, Any] | None = None
     validation_judge_steps: int = 0
     validation_judge_batch_size: int = 32
+    validation_generation_batch_size: int = 1
+    validation_verify_batching: bool = False
+    validation_length_bucketing: bool = False
+    validation_adaptive_batching: bool = False
     eval_strategy: str = "no"
     eval_steps: int = 500
     per_device_eval_batch_size: int | None = None
+    preference_eval_batch_size: int | None = None
+    eval_policy_pair_batching: bool = False
     load_best_model_at_end: bool = False
     metric_for_best_model: str = "eval_loss"
     greater_is_better: bool = False
     max_prompt_length: int | None = None
     seed: int = 42
     data_seed: int | None = None
+    policy_pair_batching: bool = False
+    policy_pair_benchmark: bool = False
+    policy_pair_max_tokens: int = 4096
+    selective_policy_logits: bool = False
     dataloader_drop_last: bool = False
     max_steps: int = -1
     attn_implementation: str | None = None
@@ -222,10 +232,19 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         "trust_remote_code",
         "online_retain_files",
         "dataloader_drop_last",
+        "policy_pair_batching",
+        "policy_pair_benchmark",
+        "selective_policy_logits",
+        "validation_verify_batching",
+        "validation_length_bucketing",
+        "validation_adaptive_batching",
+        "eval_policy_pair_batching",
     ):
         if name in values and type(values[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
 
+    if "policy_pair_max_tokens" in values:
+        _positive_int("policy_pair_max_tokens", values["policy_pair_max_tokens"])
     _positive_int("lora_r", values["lora_r"])
     _finite_number("lora_alpha", values["lora_alpha"], lower=0.0)
     _finite_number(
@@ -261,8 +280,9 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         values["eval_data_file"] = values["eval_data_file"].strip()
     if "validation_judge_steps" in values:
         _positive_int("validation_judge_steps", values["validation_judge_steps"], minimum=0)
-    if "validation_judge_batch_size" in values:
-        _positive_int("validation_judge_batch_size", values["validation_judge_batch_size"])
+    for name in ("validation_judge_batch_size", "validation_generation_batch_size"):
+        if name in values:
+            _positive_int(name, values[name])
     candidates = values.get("validation_candidates_file")
     if candidates is not None and (not isinstance(candidates, str) or not candidates.strip()):
         raise ValueError("validation_candidates_file must be a nonempty path")
@@ -278,6 +298,13 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         _positive_int("eval_steps", values["eval_steps"])
     if values.get("per_device_eval_batch_size") is not None:
         _positive_int("per_device_eval_batch_size", values["per_device_eval_batch_size"])
+    if values.get("preference_eval_batch_size") is not None:
+        fast = values["preference_eval_batch_size"]
+        _positive_int("preference_eval_batch_size", fast)
+        baseline = values.get("per_device_eval_batch_size") or values["per_device_train_batch_size"]
+        if fast < baseline or fast % baseline:
+            raise ValueError("preference_eval_batch_size must be a multiple of the ordinary eval batch size")
+
     for name in ("load_best_model_at_end", "greater_is_better"):
         if name in values and type(values[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")

@@ -15,15 +15,54 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
 
 echo "== Stage 3: train sft / dpo / crsecpo =="
-if [ "$VALIDATION_JUDGE_STEPS" != 0 ] && [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+python "${SCRIPT_DIR}/_make_train_config.py"
+judge_steps="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["validation_judge_steps"])' \
+  "${CFG_DIR}/train_experiment.json")"
+if [ "$judge_steps" != 0 ] && [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
   echo "Set OPENAI_API_KEY before training so periodic validation can use ${OPENAI_JUDGE_MODEL}." >&2
   exit 1
 fi
-python "${SCRIPT_DIR}/_make_train_config.py"
 
+TOKEN_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-tokens.XXXXXX")"
+export CRSECPO_TOKEN_CACHE="$TOKEN_CACHE_DIR/tokens.sqlite"
+SYNC_PID="" GRADE_PID=""
+unset CRSECPO_VALIDATION_GRADE_QUEUE
+cleanup_training() {
+  if [ -n "$GRADE_PID" ]; then
+    kill "$GRADE_PID" 2>/dev/null || true
+    wait "$GRADE_PID" 2>/dev/null || true
+  fi
+  if [ -n "${CRSECPO_VALIDATION_GRADE_QUEUE:-}" ]; then
+    if [ -z "${CRSECPO_VARIANT_GRADE_QUEUE:-}" ]; then rm -rf "$CRSECPO_VALIDATION_GRADE_QUEUE"; fi
+  fi
+  if [ -n "$SYNC_PID" ]; then
+    stop_periodic_backup "$SYNC_PID"
+  fi
+  rm -rf "$TOKEN_CACHE_DIR"
+  backup_work
+}
+trap cleanup_training EXIT
+if [ "$judge_steps" != 0 ] && [ -n "${OPENAI_JUDGE_MODEL:-}" ]; then
+  if [ -n "${CRSECPO_VARIANT_GRADE_QUEUE:-}" ]; then
+    CRSECPO_VALIDATION_GRADE_QUEUE="$CRSECPO_VARIANT_GRADE_QUEUE"
+  else
+    CRSECPO_VALIDATION_GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-validation-grade.XXXXXX")"
+    python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VALIDATION_GRADE_QUEUE" --parent "$$" &
+    GRADE_PID=$!
+  fi
+  export CRSECPO_VALIDATION_GRADE_QUEUE
+fi
+
+backup_training() {
+  backup_work || return
+  local arm
+  for arm in sft dpo crsecpo; do
+    python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$arm" "$DRIVE_BACKUP/checkpoints/$arm" --live-training \
+      || return
+  done
+}
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  ( while true; do sleep 120; backup_work || true; done ) & SYNC_PID=$!
-  trap 'kill ${SYNC_PID} 2>/dev/null || true; backup_work' EXIT
+  periodic_drive_backup backup_training & SYNC_PID=$!
 fi
 
 train_method () {  # $1 = method; remaining args passed through (e.g. resume)
@@ -35,32 +74,61 @@ train_method () {  # $1 = method; remaining args passed through (e.g. resume)
     --output-dir "${TRAIN_OUT}/${m}" "$@"
 }
 
+prune_checkpoints() {
+  local method="$1" backup=""
+  backup_work
+  if [ -n "${DRIVE_BACKUP:-}" ]; then
+    backup="$DRIVE_BACKUP/checkpoints/$method"
+  fi
+  python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$method" "$backup"
+}
+
 for METHOD in sft dpo crsecpo; do
   OUT="${TRAIN_OUT}/${METHOD}"
-  # Final adapter at the dir root means this arm already finished -> skip it.
-  if [ -f "${OUT}/adapter_config.json" ] && [ -f "${OUT}/trainer_state.json" ] &&
-     { [ -s "${OUT}/adapter_model.safetensors" ] || [ -s "${OUT}/adapter_model.bin" ]; }; then
+  latest="$(python -m secpo.crsecpo.sweep_storage resume-source "$OUT")"
+  if [ "$latest" = complete ]; then
     train_method "${METHOD}" --prepare
+    if [ -n "${CRSECPO_VALIDATION_GRADE_QUEUE:-}" ]; then
+      python -m secpo.crsecpo.grade_queue validation-arm "$CRSECPO_VALIDATION_GRADE_QUEUE" "$OUT" \
+        "${CFG_DIR}/train_experiment.json"
+    fi
     echo "--- ${METHOD}: already complete, skipping ---"
+    prune_checkpoints "$METHOD"
     continue
   fi
   # Otherwise resume from the newest saved checkpoint if one exists.
-  latest="$(ls -d "${OUT}"/checkpoint-* 2>/dev/null | sed 's#.*/checkpoint-##' | sort -n | tail -1 || true)"
   if [ -n "${latest}" ]; then
-    echo "--- ${METHOD}: resuming from checkpoint-${latest} ---"
-    train_method "${METHOD}" --resume-from-checkpoint "${OUT}/checkpoint-${latest}"
+    echo "--- ${METHOD}: resuming from ${latest##*/} ---"
+    train_method "${METHOD}" --resume-from-checkpoint "${latest}"
   else
     # Keep losses and judgments from interrupted runs that never saved a checkpoint.
     if [ -d "${OUT}" ]; then
       archive="$(mktemp -d "${TRAIN_OUT}/${METHOD}.interrupted.XXXXXX")"
+      if [ -n "${DRIVE_BACKUP:-}" ] && [ -d "$DRIVE_BACKUP/checkpoints/$METHOD" ]; then
+        backup_archive="$DRIVE_BACKUP/checkpoints/${archive##*/}"
+        mkdir -p "$backup_archive"
+        mv "$DRIVE_BACKUP/checkpoints/$METHOD" "$backup_archive/run"
+      fi
       mv "${OUT}" "${archive}/run"
       echo "--- ${METHOD}: preserved previous progress at ${archive}/run ---"
     fi
     echo "--- ${METHOD}: training from scratch ---"
     train_method "${METHOD}"
   fi
+  worker_pid="${GRADE_PID:-${CRSECPO_VARIANT_GRADE_PID:-}}"
+  if [ -n "$worker_pid" ] && ! kill -0 "$worker_pid" 2>/dev/null; then
+    echo "Validation grade worker exited early." >&2
+    exit 1
+  fi
   echo "adapter: ${OUT}"
-  backup_work
+  prune_checkpoints "$METHOD"
 done
+
+if [ -n "$GRADE_PID" ]; then
+  echo "Waiting for remaining validation grades."
+  touch "$CRSECPO_VALIDATION_GRADE_QUEUE/finish"
+  wait "$GRADE_PID"
+  GRADE_PID=""
+fi
 
 echo "Trained adapters under ${TRAIN_OUT}/{sft,dpo,crsecpo}."

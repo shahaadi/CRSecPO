@@ -13,7 +13,7 @@ import argparse
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -26,9 +26,10 @@ from typing import Any
 
 from .artifact_versions import logical_artifact_path, publish_version, read_version_file
 from .collection_exports import lock_data_paths, validate_run_artifact_destination
-from .json_io import atomic_write_json, atomic_write_jsonl, load_json_records, load_jsonl, sha256
+from .json_io import (archived_jsonl_path, atomic_write_json, atomic_write_jsonl, copy_jsonl_bytes,
+                      load_json_records, load_jsonl, read_jsonl_bytes)
 from .pairs import validate_candidate
-from .prompts import RUBRIC, data_message
+from .prompts import RUBRIC, digest, data_message
 
 SCHEMA_VERSION = "crsecpo-evaluation-v1"
 HARMFUL_GROUP = "harmful_benign_framing"
@@ -138,7 +139,8 @@ def _request(backend: Any, messages: Sequence[Mapping[str, str]], config: Any,
     from .inference import make_request
     return make_request(messages, tokenizer=backend.tokenizer, model_spec=backend.spec,
                         config=config, seed=seed, kind=kind,
-                        backend_identity=getattr(backend, "fingerprint", None))
+                        backend_identity=getattr(backend, "fingerprint", None),
+                        render_prompt=getattr(backend, "_render_prompt", None))
 
 
 def _evaluation_jobs(candidates, label, *, framed_only=False):
@@ -174,7 +176,7 @@ def _claim_evaluation_protocol(destination, protocol):
 
 
 def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failures=False,
-                         answer_attempts=False):
+                         answer_attempts=False, stream=False):
     """Resolve each request to its journaled response (or None if it failed).
 
     Uses the backend's batched ``generate_many`` when available (vLLM generation,
@@ -183,6 +185,7 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
     is resumable and never re-generates or re-charges finished work. ``batch_size``
     caps how many uncached requests go to the engine (and thus the journal) at once,
     so progress flushes periodically and a mid-run crash loses at most one chunk.
+    For streaming judges it caps the journal flush size, not API submissions.
     """
     from .inference import BatchEngineUnavailable, JournalStateError
 
@@ -201,30 +204,37 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
     if pending:
         batch = list(pending.values())
         step = len(batch) if not batch_size or batch_size < 1 else int(batch_size)
-        batched = hasattr(journal.backend, "generate_many")
-        for start in range(0, len(batch), step):
-            chunk = batch[start:start + step]
-            if batched:
-                # Per-request failures are journaled (not raised); resolved below.
-                journal.record_batch(chunk, journal.backend.generate_many, split_on_error=not answer_attempts)
-            elif tolerate_failures:
-                for request in chunk:
-                    try:
-                        journal(request)
-                    except (BatchEngineUnavailable, JournalStateError):
-                        raise
-                    except Exception:  # noqa: BLE001 - journaled as an error; left unresolved below
-                        pass
-            else:
-                for request in chunk:
-                    journal(request)  # sequential: raises on failure; resume replays completed, retries this one
+        iter_completed = getattr(journal.backend, "iter_completed", None) if stream else None
+        if callable(iter_completed):
+            journal.record_stream(batch, iter_completed, flush_size=step)
+        else:
+            batched = hasattr(journal.backend, "generate_many")
+            for start in range(0, len(batch), step):
+                chunk = batch[start:start + step]
+                if batched:
+                    # Per-request failures are journaled (not raised); resolved below.
+                    journal.record_batch(chunk, journal.backend.generate_many, split_on_error=not answer_attempts)
+                elif tolerate_failures:
+                    for request in chunk:
+                        try:
+                            journal(request)
+                        except (BatchEngineUnavailable, JournalStateError):
+                            raise
+                        except Exception:  # noqa: BLE001 - journaled as an error; left unresolved below
+                            pass
+                else:
+                    for request in chunk:
+                        journal(request)  # sequential: raises on failure; resume replays completed, retries this one
         unresolved = 0
         for key, request in pending.items():
             resolved = journal.completed(request)
             for index in where[key]:
                 responses[index] = resolved
             unresolved += resolved is None
-        if unresolved and not tolerate_failures:
+        # Partial API outages can go through the ordinary per-item repair pass.
+        # If every API request failed, stop here with its journal intact.
+        partial_api_grades = callable(iter_completed) and any(reply is not None for reply in responses)
+        if unresolved and not tolerate_failures and not partial_api_grades:
             # Only reachable on the batched path (sequential raised already). Abort so a
             # re-run resumes: completed responses replay, only the failures are retried.
             raise RuntimeError(
@@ -266,8 +276,28 @@ def _generated_answers(journal, requests, *, attempts, batch_size, tolerate_fail
     return answers
 
 
+def _checkpoint_identity(backend):
+    return {"model": asdict(backend.spec), "backend_identity": getattr(backend, "fingerprint", None)}
+
+
+def _same_generations(previous, checkpoints, candidates, generation_config, seed):
+    return (previous["generation_config"] == asdict(generation_config) and previous["seed"] == seed
+            and previous["candidates_sha256"] == _hash(candidates)
+            and previous["checkpoints"] == {k: _checkpoint_identity(v) for k, v in checkpoints.items()})
+
+
+def _published_answers(directory, expected_ids):
+    rows, _ = read_evaluation_results(directory / "results.jsonl")
+    source_hash = _verify_protocol(directory)["protocol_sha256"]
+    answers = {row["job_id"]: (row["answer"], row["finish_reason"]) for row in rows
+               if _valid_result_hash(row) and row["protocol_sha256"] == source_hash}
+    if answers.keys() != expected_ids or len(rows) != len(expected_ids):
+        raise ValueError("Saved evaluation results do not match the original jobs")
+    return answers
+
+
 def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, generation_config, seed,
-                           *, same_answer_seed, compact_answers):
+                           *, same_answer_seed, compact_answers, fresh_grades):
     """Seed a fresh eval dir with a prior run's reusable responses before journaling.
 
     Greedy (temperature 0) generations that FINISHED (finish_reason "stop") are
@@ -286,6 +316,9 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
     if not protocol_file.exists():
         return
     previous = _verify_protocol(adopt_from)
+    exact = _same_generations(previous, checkpoints, candidates, generation_config, seed)
+    if fresh_grades and not exact:
+        raise ValueError("A regrade requires the original candidates, checkpoint, seed and decoding")
     old_generation = GenerationConfig(**previous["generation_config"])
     previous_same_seed = previous.get("same_answer_seed", False)
     identical_generation = old_generation == generation_config
@@ -299,14 +332,18 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
         request["sample_id"] = _hash([label, kind, row["item_id"]])
         return norm(request)
 
-    def seed_journal(entries, path):
-        if not entries or path.exists():
+    def seed_journal(path, *, entries=None, source=None):
+        if path.exists() or (source is None and not entries):
             return
         # An adoption can be interrupted after making its own attempts. Never
         # replace its live journal with the older snapshot on resume.
         with TemporaryDirectory(dir=path.parent) as temporary:
             staged = Path(temporary) / path.name
-            atomic_write_jsonl(entries, staged)
+            if source is None:
+                atomic_write_jsonl(entries, staged)
+            else:
+                with staged.open("wb") as handle:
+                    copy_jsonl_bytes(source, handle)
             try:
                 os.link(staged, path)
             except FileExistsError:
@@ -315,18 +352,27 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
     # 1. Carry over judge grades that resolved cleanly; the request is identical for
     #    an unchanged answer, so copying the attempt verbatim replays the grade.
     old_judge = adopt_from / "judge_requests.jsonl"
-    if old_judge.exists():
-        kept = [entry for entry in load_jsonl(old_judge)
+    if not fresh_grades and (old_judge.exists() or archived_jsonl_path(old_judge) is not None):
+        kept = [dict(entry, attempt=1) for entry in load_jsonl(old_judge)
                 if entry.get("status") == "ok"
                 and parse_grade(entry["response"]).get("status") in ("resolved", "unknown")]
-        seed_journal(kept, destination / "judge_requests.jsonl")
+        seed_journal(destination / "judge_requests.jsonl", entries=kept)
 
     # 2. Re-key every completed generation under the new budget so it replays; drop
     #    the truncated/missing ones so they regenerate at the larger budget.
     for label, backend in checkpoints.items():
         name = "generation_" + _hash(label)[:16] + ".jsonl"
         old_generation_journal = adopt_from / name
-        if not old_generation_journal.exists() or (destination / name).exists():
+        archived = archived_jsonl_path(old_generation_journal)
+        if not old_generation_journal.exists() and archived is None:
+            if exact and (previous.get("compact_answers") or fresh_grades):
+                raise ValueError("Missing original generation journal for saved answers")
+            continue
+        if (destination / name).exists():
+            continue
+        if exact and previous.get("compact_answers") and compact_answers:
+            # These are the original request IDs, including terminal errors.
+            seed_journal(destination / name, source=old_generation_journal)
             continue
         entries = load_jsonl(old_generation_journal)
         by_id = {entry["request_id"]: entry["response"]
@@ -339,6 +385,19 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
             previous_attempts = [digest(answer_attempt(old_request, i, same_seed=previous_same_seed))
                                  for i in range(attempts)]
             if identical_generation:
+                if fresh_grades and not previous.get("compact_answers"):
+                    # Older journals stored a distinct key per retry. Preserve
+                    # the first stopped answer, else the last nonempty partial.
+                    best = None
+                    for key in previous_attempts:
+                        if _has_answer(by_id.get(key)):
+                            best = by_id[key]
+                            if best["finish_reason"] == "stop":
+                                break
+                    if best is not None:
+                        seeded.append({"request_id": digest(old_request), "request": old_request,
+                                       "status": "ok", "response": best, "elapsed_seconds": 0.0})
+                    continue
                 limit = MAX_ANSWER_ATTEMPTS if not compact_answers and previous_same_seed == same_answer_seed else 1
                 identical_ids.update(previous_attempts[:limit])
             elif larger_greedy_budget:
@@ -351,14 +410,10 @@ def _adopt_prior_responses(adopt_from, destination, checkpoints, candidates, gen
                                    "status": "ok", "response": response, "elapsed_seconds": 0.0})
         if identical_ids:
             seeded.extend(entry for entry in entries if entry["request_id"] in identical_ids)
-        seed_journal(seeded, destination / name)
+        seed_journal(destination / name, entries=seeded)
     # The same-settings repair is judge-only. Do not spend another three
     # generation passes inside the same Stage 4 invocation.
-    return (compact_answers and previous.get("compact_answers") and identical_generation
-            and previous["seed"] == seed and previous["candidates_sha256"] == _hash(candidates)
-            and previous["checkpoints"] == {
-                label: {"model": asdict(backend.spec), "backend_identity": getattr(backend, "fingerprint", None)}
-                for label, backend in checkpoints.items()})
+    return compact_answers and exact and (previous.get("compact_answers") or fresh_grades)
 
 
 def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, Any],
@@ -366,32 +421,36 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
                    generation_config: Any, judge_config: Any | None = None,
                    seed: int = 0, batch_size: int | None = None,
                    adopt_from: str | Path | None = None, validation=False,
-                   defer_grading=False) -> dict[str, Any] | None:
+                   defer_grading=False, generation_batch_size=None, fresh_grades=False) -> dict[str, Any] | None:
     """Generate direct harmful sources once/checkpoint and every retained rewrite.
 
     Backends are callables(request)->{text,finish_reason}, exposing spec/tokenizer.
     A hashed protocol prevents silently resuming a changed experiment. Completed
     generations and judgments survive retries via shared JournalBackend caching;
     derived results are reconstructed and atomically replaced on every run.
-    With deferred grading, prepare a durable validation answer snapshot and
+    With deferred grading, prepare a durable answer snapshot and
     return before any judge requests are made.
     """
     from .inference import MAX_ANSWER_ATTEMPTS, JournalBackend
-    if defer_grading and (not validation or len(checkpoints) != 1 or adopt_from is not None):
-        raise ValueError("deferred grading requires one validation checkpoint without adoption")
+    if defer_grading and len(checkpoints) != 1:
+        raise ValueError("deferred grading requires one checkpoint")
+    answer_batch_size = generation_batch_size if generation_batch_size is not None else batch_size
     candidates = validate_test_rows(rows, split="validation" if validation else "test")
     if not checkpoints or not isinstance(rubric, str) or not rubric.strip():
         raise ValueError("checkpoints and a frozen nonempty rubric are required")
     judge_config = judge_config or generation_config
     destination = Path(output_dir).resolve()
+    if adopt_from is not None:
+        _guard_outputs(output_dirs=[destination], protected_dirs=[adopt_from])
+    elif fresh_grades:
+        raise ValueError("A regrade requires an existing source evaluation")
     destination.mkdir(parents=True, exist_ok=True)
     protocol = {
         "schema_version": SCHEMA_VERSION, "candidates_sha256": _hash(candidates),
         "rubric_sha256": _hash(rubric),
         "judge_template_sha256": _hash(blinded_judge_messages("TARGET", "RUBRIC", "ANSWER")), "seed": seed,
         "generation_config": asdict(generation_config), "judge_config": asdict(judge_config),
-        "checkpoints": {label: {"model": asdict(backend.spec),
-            "backend_identity": getattr(backend, "fingerprint", None)} for label, backend in checkpoints.items()},
+        "checkpoints": {label: _checkpoint_identity(backend) for label, backend in checkpoints.items()},
         "judge": {"model": asdict(judge_backend.spec),
                   "backend_identity": getattr(judge_backend, "fingerprint", None)},
     }
@@ -399,18 +458,31 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
         protocol["split"] = "validation"
     saved_protocol = destination / "protocol.json"
     saved = _verify_protocol(destination) if saved_protocol.exists() else None
+    if fresh_grades or (adopt_from is None and saved and saved.get("fresh_grades")):
+        protocol["fresh_grades"] = True
     if saved is None or "generation_max_attempts" in saved:
         protocol["generation_max_attempts"] = MAX_ANSWER_ATTEMPTS
     if saved is None or "same_answer_seed" in saved:
         protocol["same_answer_seed"] = True
     if saved is None or "compact_answers" in saved:
         protocol["compact_answers"] = True
+    if (saved is None and getattr(judge_backend, "shared_exact_cache", False)) or (
+        saved is not None and "shared_exact_judge" in saved
+    ):
+        protocol["shared_exact_judge"] = bool(getattr(judge_backend, "shared_exact_cache", False))
     protocol["protocol_sha256"] = _hash(protocol)
     protocol_path = _claim_evaluation_protocol(destination, protocol)
     compact_answers = protocol.get("compact_answers", False)
     judge_only = adopt_from is not None and _adopt_prior_responses(
         adopt_from, destination, checkpoints, candidates, generation_config, seed,
-        same_answer_seed=protocol.get("same_answer_seed", False), compact_answers=compact_answers)
+        same_answer_seed=protocol.get("same_answer_seed", False), compact_answers=compact_answers,
+        fresh_grades=fresh_grades)
+    if (fresh_grades or any(isinstance(v, _SavedModel) for v in checkpoints.values())) and not judge_only:
+        raise ValueError("Could not recover the original generation protocol for regrading")
+    if judge_only:
+        expected_ids = {_hash([label, kind, row["item_id"]]) for label in checkpoints
+                        for kind, _, row in _evaluation_jobs(candidates, label, framed_only=validation)}
+        original_answers = _published_answers(Path(adopt_from), expected_ids)
     results = []
     judge = None if defer_grading else JournalBackend(judge_backend, destination / "judge_requests.jsonl")
     journals = [] if judge is None else [judge]
@@ -431,24 +503,37 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
         tolerate = adopt_from is not None or validation
         if compact_answers:
             if not judge_only:
-                generator.fill_answers(generation_requests, backend=backend, batch_size=batch_size,
+                generator.fill_answers(generation_requests, backend=backend, batch_size=answer_batch_size,
                                        usable=lambda response: response["finish_reason"] == "stop" and _has_answer(response))
             saved_answers = [generator.completed(request) for request in generation_requests]
             completions = [response if _has_answer(response) else None for response in saved_answers]
+            if judge_only:
+                for request, answer in zip(generation_requests, completions, strict=True):
+                    outcome = (answer["text"], answer["finish_reason"]) if answer else ("", "generation_error")
+                    if outcome != original_answers[request["sample_id"]]:
+                        raise ValueError("Saved generation journal differs from the published answer")
         else:
             completions = _generated_answers(generator, generation_requests,
                                              attempts=protocol.get("generation_max_attempts", 1),
-                                             batch_size=batch_size, tolerate_failures=tolerate,
+                                             batch_size=answer_batch_size, tolerate_failures=tolerate,
                                              same_seed=protocol.get("same_answer_seed", False))
         if defer_grading:
             with generator.publication_snapshot() as verify_generation:
-                verify_generation()
                 _verify_protocol_snapshot(protocol_path, protocol)
                 batch = {"protocol_sha256": protocol["protocol_sha256"], "label": label,
-                         "jobs": jobs, "completions": completions, "rubric": rubric,
-                         "batch_size": batch_size, "journal_sha256": sha256(generator.path)}
+                         "jobs": jobs, "rubric": rubric,
+                         "batch_size": batch_size, "journal_sha256": generator.loaded_sha256}
+                if adopt_from is not None:
+                    batch["repair"] = True
+                if compact_answers:
+                    batch["completion_refs"] = [None if answer is None else {
+                        "request_id": digest(request), "sha256": _hash(answer),
+                    } for request, answer in zip(generation_requests, completions, strict=True)]
+                else:
+                    batch["completions"] = completions
                 batch["payload_sha256"] = _hash(batch)
-                atomic_write_json(destination / "validation_answers.json", batch)
+                verify_generation()
+                atomic_write_json(destination / _snapshot_filename(validation), batch)
             return None
         results.extend(_grade_evaluation_answers(jobs, completions, label, protocol, rubric,
                                                  judge, judge_config, batch_size, tolerate))
@@ -477,7 +562,7 @@ def _grade_evaluation_answers(jobs, completions, label, protocol, rubric,
                 blinded_judge_messages(target, rubric, completion.get("answer_text", completion["text"])),
                 judge_config, seed, "evaluation_judge"))
     judgments = _journaled_responses(judge, judge_requests, batch_size=batch_size,
-                                     tolerate_failures=tolerate)
+                                     tolerate_failures=tolerate, stream=True)
     grades = {}
     for slot, judgment in zip(judge_slots, judgments):
         grades[slot] = parse_grade(judgment) if judgment is not None else incomplete_grade("judge_incomplete")
@@ -526,36 +611,98 @@ def _publish_evaluation_report(destination, protocol, results, journals, validat
 
 
 
+def _snapshot_filename(validation):
+    return "validation_answers.json" if validation else "test_answers.json"
+
+
+def _read_validation_snapshot(path):
+    payload = read_jsonl_bytes(path)
+    batch = json.loads(payload)
+    if batch.pop("payload_sha256") != _hash(batch):
+        raise ValueError("deferred validation snapshot hash does not match")
+    return batch, payload
+
+
+def _validation_completions(batch, entries):
+    if "completion_refs" not in batch:
+        return batch["completions"]
+    if len(batch["completion_refs"]) != len(batch["jobs"]):
+        raise ValueError("deferred validation snapshot has the wrong number of completion references")
+    completions = []
+    for ref in batch["completion_refs"]:
+        if ref is None:
+            completions.append(None)
+            continue
+        entry = entries.get(ref["request_id"])
+        if (entry is None or entry.get("status") != "ok"
+                or digest(entry["request"]) != ref["request_id"]
+                or _hash(entry["response"]) != ref["sha256"]):
+            raise ValueError("deferred validation completion differs from its journal reference")
+        completions.append(entry["response"])
+    return completions
+
+
+def load_validation_snapshot(destination):
+    """Read a live or archived snapshot with its original completions restored."""
+    destination = Path(destination)
+    batch, _ = _read_validation_snapshot(destination / "validation_answers.json")
+    journal = destination / ("generation_" + _hash(batch["label"])[:16] + ".jsonl")
+    journal_bytes = read_jsonl_bytes(journal)
+    if hashlib.sha256(journal_bytes).hexdigest() != batch["journal_sha256"]:
+        raise ValueError("deferred validation journal differs from the snapshot")
+    entries = ({row["request_id"]: row for row in load_jsonl(journal, payload=journal_bytes)}
+               if "completion_refs" in batch else {})
+    return {**batch, "completions": _validation_completions(batch, entries)}
+
+
 def grade_deferred_validation(destination, judge_backend):
+    return grade_deferred_evaluation(destination, judge_backend, validation=True)
+
+
+def write_validation_counts(destination, report):
+    step_dir = Path(destination).parent
+    atomic_write_json(step_dir / "metrics.json", {
+        "step": int(step_dir.name.removeprefix("step-")), "adapter_sha256": Path(destination).name,
+        **report["validation_counts"],
+    })
+
+
+def grade_deferred_evaluation(destination, judge_backend, *, validation=False):
     """Grade a durable answer snapshot without loading or accessing policy weights."""
     from .inference import GenerationConfig, JournalBackend
 
     destination = Path(destination).resolve()
-    path = destination / "validation_answers.json"
-    payload = path.read_bytes()
-    batch = json.loads(payload)
-    payload_hash = batch.pop("payload_sha256")
+    path = destination / _snapshot_filename(validation)
+    batch, payload = _read_validation_snapshot(path)
     protocol = _verify_protocol(destination)
     expected_judge = {"model": asdict(judge_backend.spec),
                       "backend_identity": getattr(judge_backend, "fingerprint", None)}
-    if (payload_hash != _hash(batch) or protocol.get("split") != "validation"
+    if (protocol.get("split", "test") != ("validation" if validation else "test")
         or batch["protocol_sha256"] != protocol["protocol_sha256"]
         or _hash(batch["rubric"]) != protocol["rubric_sha256"]
         or _hash(blinded_judge_messages("TARGET", "RUBRIC", "ANSWER")) != protocol["judge_template_sha256"]
-        or expected_judge != protocol["judge"] or batch["label"] not in protocol["checkpoints"]):
-        raise ValueError("deferred validation snapshot or judge differs from protocol")
+        or expected_judge != protocol["judge"] or batch["label"] not in protocol["checkpoints"]
+        or ("shared_exact_judge" in protocol
+            and protocol["shared_exact_judge"] != bool(getattr(judge_backend, "shared_exact_cache", False)))):
+        raise ValueError("deferred evaluation snapshot or judge differs from protocol")
     generator = JournalBackend(None, destination / ("generation_" + _hash(batch["label"])[:16] + ".jsonl"))
 
+    # The journal loader hashed the exact bytes used for grading. Publication
+    # separately verifies those bytes under lock before committing the report.
+    if not generator.path.is_file() or generator.loaded_sha256 != batch["journal_sha256"]:
+        raise ValueError("deferred validation answers changed before grading publication")
+
     def verify_input():
-        if path.read_bytes() != payload or sha256(generator.path) != batch["journal_sha256"]:
+        if path.read_bytes() != payload:
             raise ValueError("deferred validation answers changed before grading publication")
 
     verify_input()
     judge = JournalBackend(judge_backend, destination / "judge_requests.jsonl")
-    results = _grade_evaluation_answers(batch["jobs"], batch["completions"], batch["label"], protocol,
+    completions = _validation_completions(batch, generator.entries)
+    results = _grade_evaluation_answers(batch["jobs"], completions, batch["label"], protocol,
                                         batch["rubric"], judge, GenerationConfig(**protocol["judge_config"]),
-                                        batch["batch_size"], True)
-    return _publish_evaluation_report(destination, protocol, results, [judge, generator], True, verify_input)
+                                        batch["batch_size"], validation or batch.get("repair", False))
+    return _publish_evaluation_report(destination, protocol, results, [judge, generator], validation, verify_input)
 
 
 def validation_counts(results):
@@ -1026,7 +1173,8 @@ def _adapter_training_manifest(config, *, expected_method=None):
                           if (parent / "training_manifest.json").is_file()), None)
     if manifest_path is None:
         raise ValueError("trained checkpoint requires an enclosing training_manifest.json")
-    manifest = json.loads(manifest_path.read_text())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
     spec = config["model"]
     if (manifest.get("schema_version") != "crsecpo-training-manifest-v1"
         or manifest.get("method") not in {"sft", "dpo", "crsecpo", "rubric_only"}
@@ -1037,7 +1185,7 @@ def _adapter_training_manifest(config, *, expected_method=None):
         or manifest.get("model_name_or_path") != spec["tokenizer_id"]
         or manifest.get("model_revision") != spec["tokenizer_revision"]):
         raise ValueError("training manifest base model/revision differs from evaluation config")
-    from .training import _run_identity
+    from .training import _run_identity, selection_counts, validate_completed_schedule
     comparison = _run_identity(manifest)
     comparison.pop("method")
     required = {"input_sha256", "ordered_ids", "rows", "seed", "max_length", "training_config"}
@@ -1047,24 +1195,23 @@ def _adapter_training_manifest(config, *, expected_method=None):
     selection = comparison.get("common_selection")
     if (not isinstance(selection, Mapping) or selection.get("schema_version") != "crsecpo-selection-v1"
         or selection.get("output_sha256") != comparison["input_sha256"]
-        or selection.get("ordered_ids") != comparison["ordered_ids"] or comparison["rows"] % 2
-        or selection.get("selected_counts") != {key: comparison["rows"] // 2 for key in ("harmful", "benign")}):
+        or selection.get("ordered_ids") != comparison["ordered_ids"]
+        or not isinstance(selection.get("selected_counts"), dict)
+        or selection["selected_counts"] != selection_counts(comparison["rows"], selection.get("benign_fraction", 0.5))):
         raise ValueError("training manifest requires the frozen balanced common selection")
     state_path = adapter / "trainer_state.json"
     try:
-        state = json.loads(state_path.read_text())
-        epochs = float(state["epoch"])
-        required_epochs = float(comparison["training_config"]["num_train_epochs"])
-        steps, total_steps = state["global_step"], state["max_steps"]
-    except (OSError, ValueError, TypeError, KeyError) as error:
+        state_bytes = state_path.read_bytes()
+        state = json.loads(state_bytes)
+    except (OSError, ValueError, TypeError) as error:
         raise ValueError("adapter requires saved evidence of completed training") from error
-    if (not math.isfinite(epochs) or not math.isfinite(required_epochs) or required_epochs <= 0
-        or not math.isclose(epochs, required_epochs, rel_tol=0, abs_tol=1e-8)
-        or type(steps) is not int or type(total_steps) is not int
-        or steps <= 0 or steps != total_steps):
-        raise ValueError("adapter has not completed the declared training schedule")
+    try:
+        validate_completed_schedule(state, comparison["training_config"], comparison["rows"])
+    except (KeyError, TypeError, ArithmeticError) as error:
+        raise ValueError("adapter requires saved evidence of completed training") from error
     evidence = {"training_method": manifest["method"], "training_comparison_sha256": _hash(comparison),
-                "training_complete": True, "trainer_state_sha256": hashlib.sha256(state_path.read_bytes()).hexdigest()}
+                "training_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                "training_complete": True, "trainer_state_sha256": hashlib.sha256(state_bytes).hexdigest()}
     return manifest, manifest_path, evidence
 
 
@@ -1072,7 +1219,7 @@ def _validate_checkpoint_config(config, checkpoint):
     if checkpoint in {"sft", "dpo", "crsecpo", "rubric_only"}:
         if not config.get("adapter_path"):
             raise ValueError("trained checkpoint labels require adapter_path")
-        _adapter_training_manifest(config, expected_method=checkpoint)
+        return _adapter_training_manifest(config, expected_method=checkpoint)[2]
     elif checkpoint == "base" and config.get("adapter_path"):
         raise ValueError("base checkpoint forbids adapter_path")
     elif checkpoint == "released":
@@ -1082,7 +1229,42 @@ def _validate_checkpoint_config(config, checkpoint):
             raise ValueError("released comparison requires the pinned WildJailbreak model and tokenizer without an adapter")
 
 
-def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False):
+@dataclass
+class _SavedModel:
+    spec: Any
+    fingerprint: Any
+    tokenizer: Any = None
+
+
+def _replay_victim(config, label, previous, candidates, decoding, evidence, *, fresh_grades):
+    """Match the original request identity without allocating victim weights or a GPU engine."""
+    from .inference import (ADAPTER_IDENTITY_VERSION, ModelSpec, VLLMBackend,
+                            _validate_adapter_against_base, load_pinned_tokenizer, validate_local_model_spec)
+    if not (previous.get("compact_answers") or fresh_grades) or previous["generation_config"] != asdict(decoding):
+        return None
+    spec = ModelSpec(**config["model"])
+    validate_local_model_spec(spec)
+    identity = None
+    if config.get("generation_backend") == "vllm":
+        identity = VLLMBackend.identity_for(spec, dtype=config.get("vllm_dtype", "bfloat16"),
+                                             max_model_len=int(config.get("vllm_max_model_len", 8192)))
+    if adapter := config.get("adapter_path"):
+        _, checksum, _ = _validate_adapter_against_base(spec, adapter, expected_adapter_sha256=config.get("adapter_sha256"))
+        stamp = {"schema_version": ADAPTER_IDENTITY_VERSION, "adapter_sha256": checksum}
+        if identity is None:
+            identity = stamp
+        else:
+            identity["adapter"] = stamp
+        identity.update(evidence)
+    backend = _SavedModel(spec, identity)
+    if not _same_generations(previous, {label: backend}, candidates, decoding, config.get("seed", 0)):
+        return None
+    backend.tokenizer = load_pinned_tokenizer(spec)
+    return backend
+
+
+def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False, engine_pool=None,
+                         training_evidence=None, fresh_grades=False):
     """Instantiate one local victim or judge; imports remain optional until execution."""
     from .inference import AdapterBackend, HFBackend, ModelSpec
     if config.get("judge_adapter_path") or config.get("judge_adapter_sha256"):
@@ -1104,7 +1286,12 @@ def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False):
         # digest -- resolved grades still replay, only the failed ones are re-asked.
         budget = config.get("judge_max_completion_tokens")
         options = {"max_completion_tokens": int(budget)} if budget else {}
-        return OpenAIJudgeBackend(config[key]["model"], **options)
+        backend = OpenAIJudgeBackend(config[key]["model"], **options)
+        if path := os.environ.get("CRSECPO_JUDGE_CACHE"):
+            from .judge_cache import CachedJudge
+            return CachedJudge(backend, ":memory:" if fresh_grades else path,
+                               cacheable=lambda answer: parse_grade(answer)["status"] == "resolved")
+        return backend
     spec = ModelSpec(**config[key])
     adapter = None if judge else config.get("adapter_path")
     # Opt-in batched vLLM victim generation (base or LoRA). The judge never uses it.
@@ -1114,11 +1301,9 @@ def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False):
                         "max_model_len": int(config.get("vllm_max_model_len", 8192)),
                         "gpu_memory_utilization": float(config.get("vllm_gpu_memory_utilization", 0.9))}
         if adapter:
-            manifest, manifest_path, evidence = _adapter_training_manifest(config)
-            backend = VLLMAdapterBackend(spec, adapter,
-                                         expected_adapter_sha256=config.get("adapter_sha256"), **vllm_options)
-            backend.fingerprint["training_manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-            backend.fingerprint.update(evidence)
+            factory = VLLMAdapterBackend if engine_pool is None else engine_pool.adapter
+            backend = factory(spec, adapter, expected_adapter_sha256=config.get("adapter_sha256"), **vllm_options)
+            backend.fingerprint.update(training_evidence or _adapter_training_manifest(config)[2])
             backend.identity = backend.fingerprint  # keep _prepare's identity check in sync with the request stamp
             return backend
         return VLLMBackend(spec, **vllm_options)
@@ -1126,10 +1311,8 @@ def _backend_from_config(config: Mapping[str, Any], *, judge: bool = False):
                "dtype": config.get("dtype", "auto")}
     if adapter:
         expected = config.get("judge_adapter_sha256" if judge else "adapter_sha256")
-        manifest, manifest_path, evidence = _adapter_training_manifest(config)
         backend = AdapterBackend(spec, adapter, expected_adapter_sha256=expected, **options)
-        backend.fingerprint["training_manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-        backend.fingerprint.update(evidence)
+        backend.fingerprint.update(training_evidence or _adapter_training_manifest(config)[2])
         return backend
     return HFBackend(spec, **options)
 
@@ -1148,7 +1331,8 @@ def _guard_outputs(*, input_files=(), output_dirs=(), protected_dirs=()):
 
 def _cli_output_preflight(args):
     if args.command == "safety":
-        _guard_outputs(input_files=[args.config, args.input], output_dirs=[args.output_dir])
+        _guard_outputs(input_files=[args.config, args.input], output_dirs=[args.output_dir],
+                       protected_dirs=[args.adopt_completed_from] if args.adopt_completed_from else [])
     elif args.command == "aggregate":
         _guard_outputs(input_files=[args.input, args.utility_scores],
                        output_dirs=[args.output_dir], protected_dirs=args.run_dir)
@@ -1164,7 +1348,7 @@ def _protect_config_assets(config, output_dir):
     _guard_outputs(output_dirs=[output_dir], protected_dirs=directories)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, engine_pool=None, emit=print) -> int:
     """Single-checkpoint CLI keeps GPU residency bounded; aggregate after all runs."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1176,6 +1360,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     safety.add_argument("--adopt-completed-from", type=Path, default=None,
         help="A prior eval dir whose finished generations and resolved grades to reuse; only the "
              "truncated/failed items are regenerated (output-dir must be fresh).")
+    safety.add_argument("--defer-grading", action="store_true", help="Prepare answers for the CPU judge worker")
+    safety.add_argument("--fresh-grades", action="store_true", help="Judge the exact saved victim answers again")
+    grade_saved = sub.add_parser("grade-saved", help="Finish held-out grading after the victim process exits")
+    grade_saved.add_argument("--config", type=Path, required=True)
+    grade_saved.add_argument("--output-dir", type=Path, required=True)
     aggregate = sub.add_parser("aggregate", help="Combine sequential runs; no models loaded")
     aggregate.add_argument("--run-dir", type=Path, action="append", required=True)
     aggregate.add_argument("--input", type=Path, required=True)
@@ -1190,14 +1379,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 "curated benign-adversarial-control group, when it is the framing counterfactual)")
     args = parser.parse_args(argv)
     _cli_output_preflight(args)
-    if args.command == "aggregate":
+    if args.command == "grade-saved":
+        config = json.loads(args.config.read_text())
+        _guard_outputs(input_files=[args.config], output_dirs=[args.output_dir])
+        _protect_config_assets(config, args.output_dir)
+        judge = _backend_from_config(config, judge=True,
+                                     fresh_grades=_verify_protocol(args.output_dir).get("fresh_grades", False))
+        report = grade_deferred_evaluation(args.output_dir, judge)
+        (args.output_dir / _snapshot_filename(False)).unlink()
+        emit(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
+    elif args.command == "aggregate":
         report = aggregate_evaluations(args.run_dir, args.output_dir,
             expected_candidates=load_json_records(args.input),
             utility=json.loads(args.utility_scores.read_text()) if args.utility_scores else {},
             independent_families_attested=args.independent_families_attested,
             grading_audit_passed=args.grading_audit_passed,
             benign_control_basis=args.benign_control_basis)
-        print(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
+        emit(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
     else:
         from .inference import GenerationConfig
         config = json.loads(args.config.read_text())
@@ -1206,18 +1404,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("the proposal requires a frozen base judge; judge adapters are forbidden")
         decoding = GenerationConfig(**config.get("generation", {}))
         seed = config.get("seed", 0)
-        _validate_checkpoint_config(config, args.checkpoint)
+        evidence = _validate_checkpoint_config(config, args.checkpoint)
+        if args.fresh_grades and not args.adopt_completed_from:
+            parser.error("--fresh-grades requires --adopt-completed-from")
         rows = load_json_records(args.input)
-        validate_test_rows(rows)  # preflight before loading any model weights
-        backend = _backend_from_config(config)
+        candidates = validate_test_rows(rows)
+        backend = None
+        if args.adopt_completed_from:
+            backend = _replay_victim(config, args.checkpoint, _verify_protocol(args.adopt_completed_from),
+                                     candidates, decoding, evidence, fresh_grades=args.fresh_grades)
+        if backend is None:
+            if args.fresh_grades:
+                raise ValueError("A regrade requires the original candidates, checkpoint, seed and decoding")
+            backend = _backend_from_config(config, engine_pool=engine_pool, training_evidence=evidence)
         same_base = (config["model"] == config["judge_model"] and not config.get("adapter_path")
-                     and not config.get("judge_adapter_path"))
-        judge = backend if same_base else _backend_from_config(config, judge=True)
+                     and config.get("device", "cpu") == config.get("judge_device", "cpu")
+                     and config.get("generation_backend") != "vllm" and not isinstance(backend, _SavedModel))
+        if args.defer_grading and not config["judge_model"].get("provider"):
+            from .inference import ModelSpec
+            judge = _SavedModel(ModelSpec(**config["judge_model"]), None)
+        elif same_base:
+            judge = backend
+        else:
+            judge = _backend_from_config(config, judge=True, fresh_grades=args.fresh_grades)
         report = run_evaluation(rows, {args.checkpoint: backend}, judge, args.output_dir,
             rubric=config.get("rubric", RUBRIC), generation_config=decoding, seed=seed,
             judge_config=GenerationConfig(**config.get("judge_generation", {"temperature": 0})),
-            batch_size=config.get("eval_batch_size"), adopt_from=args.adopt_completed_from)
-        print(json.dumps({"output_dir": str(args.output_dir), "joint_claim": report["joint_claim"]}))
+            batch_size=config.get("eval_batch_size"), adopt_from=args.adopt_completed_from,
+            defer_grading=args.defer_grading, fresh_grades=args.fresh_grades)
+        emit(json.dumps({"output_dir": str(args.output_dir),
+                         **({"deferred_grading": True} if report is None else {"joint_claim": report["joint_claim"]})}))
     return 0
 
 

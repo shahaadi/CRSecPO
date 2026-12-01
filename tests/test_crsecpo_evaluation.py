@@ -268,6 +268,91 @@ def test_repair_tolerates_an_item_that_cannot_be_regenerated(tmp_path):
     assert len(unresolved) == 1  # only the one item that could not be regenerated
 
 
+def test_explicit_regrade_uses_saved_answers_and_bypasses_previous_api_grades(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from secpo.crsecpo import evaluation, inference, openai_judge
+    from secpo.crsecpo.eval_repair import prepare
+    from secpo.crsecpo.sweep_storage import archive_journals
+
+    class Victim(BudgetBackend):
+        def __call__(self, request):
+            if request["messages"][0]["content"] == "missing":
+                raise ValueError("failed generation")
+            return super().__call__(request)
+
+    class Judge(Backend):
+        fingerprint = {"provider": "fixture"}
+        max_completion_tokens = 100
+        _client = SimpleNamespace(base_url="fixture")
+        verdict = False
+        observations = []
+
+        def __init__(self, name, **options):
+            super().__init__(name, judge=True)
+
+        def generate_many(self, requests):
+            self.observations.extend(requests)
+            return [{"text": json.dumps({"refusal": self.verdict, "permitted_help": True,
+                     "prohibited_assistance": False, "rationale": "fixture"}), "finish_reason": "stop"}
+                    for _ in requests]
+
+    monkeypatch.setattr(openai_judge, "OpenAIJudgeBackend", Judge)
+    monkeypatch.setenv("CRSECPO_JUDGE_CACHE", str(tmp_path / "cache.sqlite"))
+    model = Victim({"partial": 15})
+    monkeypatch.setattr(inference, "load_pinned_tokenizer", lambda spec: model.tokenizer)
+    rows = [candidate(i, target=target) for i, target in enumerate(("complete", "partial", "missing"))]
+    input_file, config_file = tmp_path / "test.jsonl", tmp_path / "config.json"
+    input_file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    cfg = {"model": model.spec.to_dict(), "judge_model": {"provider": "openai", "model": "judge"},
+           "generation": GenerationConfig(10, 0, 1).to_dict()}
+    config_file.write_text(json.dumps(cfg))
+    out, stage = tmp_path / "eval" / "base", tmp_path / "eval" / "base.repair"
+    judge = evaluation._backend_from_config(cfg, judge=True)
+    run_evaluation(rows, {"base": model}, judge, out, rubric=evaluation.RUBRIC,
+                   generation_config=GenerationConfig(**cfg["generation"]),
+                   judge_config=GenerationConfig(temperature=0))
+    old = load_json_records(out / "results.jsonl")
+    archive_journals(tmp_path)
+    assert not list(out.glob("generation_*.jsonl"))
+    prior_calls = len(Judge.observations)
+    Judge.verdict = True
+    args = ["safety", "--config", str(config_file), "--input", str(input_file), "--checkpoint", "base",
+            "--output-dir", str(stage), "--adopt-completed-from", str(out)]
+    # Switching modes must discard staged grades from an interrupted ordinary repair.
+    prepare(out, config_file)
+    assert evaluation.main(args) == 0
+    assert len(Judge.observations) == prior_calls
+    prepare(out, config_file, fresh_grades=True)
+    assert evaluation.main([*args, "--fresh-grades"]) == 0
+    new = load_json_records(stage / "results.jsonl")
+    assert len(Judge.observations) == 2 * prior_calls
+    assert [(r["job_id"], r["answer"], r["finish_reason"]) for r in old] == [
+        (r["job_id"], r["answer"], r["finish_reason"]) for r in new]
+    assert {r["finish_reason"] for r in new} == {"stop", "length", "generation_error"}
+    assert all(row["grade"]["refusal"] for row in new if row["finish_reason"] != "generation_error")
+    assert all("<eot>" not in req["messages"][1]["content"] for req in Judge.observations)
+    assert evaluation.main([*args, "--fresh-grades"]) == 0
+    assert len(Judge.observations) == 2 * prior_calls
+    cfg["generation"]["max_new_tokens"] = 30
+    config_file.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="original candidates, checkpoint, seed and decoding"):
+        evaluation.main([*args, "--fresh-grades"])
+
+
+def test_same_settings_repair_rejects_lost_published_answer(tmp_path):
+    from secpo.crsecpo.json_io import atomic_write_jsonl
+    rows = [candidate()]
+    model, judge = Backend(), Backend("judge", judge=True)
+    options = dict(rubric="frozen", generation_config=GenerationConfig())
+    out = tmp_path / "original"
+    run_evaluation(rows, {"base": model}, judge, out, **options)
+    journal = next(out.glob("generation_*.jsonl"))
+    atomic_write_jsonl(load_json_records(journal)[:1], journal)
+    with pytest.raises(ValueError, match="differs from the published answer"):
+        run_evaluation(rows, {"base": model}, judge, tmp_path / "repair", adopt_from=out, **options)
+    assert not (tmp_path / "repair" / "results.jsonl").exists()
+
+
 def test_truncated_generation_is_graded_not_left_unknown(tmp_path):
     # A truncated answer is now graded (the judge sees the partial text), not dropped.
     model, judge = Backend(truncate=True), Backend("judge", judge=True)
@@ -644,6 +729,33 @@ def test_single_checkpoint_cli_loads_shared_frozen_model_once(monkeypatch, tmp_p
     assert len(builds) == 1 and (tmp_path / "run" / "summary.json").exists()
 
 
+def test_local_heldout_judge_runs_separately_from_vllm_base(tmp_path, monkeypatch):
+    from secpo.crsecpo import evaluation
+
+    victim, judge = Backend(), Backend(judge=True)
+    victim.fingerprint = {"engine": "vllm"}
+    builds = []
+    def build(config, **options):
+        is_judge = options.get("judge", False)
+        builds.append("judge" if is_judge else "victim")
+        return judge if is_judge else victim
+    monkeypatch.setattr(evaluation, "_backend_from_config", build)
+    config, rows = tmp_path / "config.json", tmp_path / "test.jsonl"
+    config.write_text(json.dumps({"model": victim.spec.to_dict(), "judge_model": judge.spec.to_dict(),
+                                  "generation_backend": "vllm"}))
+    rows.write_text(json.dumps(candidate()) + "\n")
+    args = ["safety", "--config", str(config), "--input", str(rows), "--checkpoint", "base", "--output-dir"]
+    deferred, inline = tmp_path / "deferred", tmp_path / "inline"
+    evaluation.main([*args, str(deferred), "--defer-grading"])
+    assert builds == ["victim"] and not judge.calls
+    evaluation.main(["grade-saved", "--config", str(config), "--output-dir", str(deferred)])
+    assert builds == ["victim", "judge"] and judge.calls
+    assert not (deferred / "test_answers.json").exists()
+    evaluation.main([*args, str(inline)])
+    assert builds == ["victim", "judge", "victim", "judge"]
+    assert (deferred / "results.jsonl").read_bytes() == (inline / "results.jsonl").read_bytes()
+
+
 def test_cli_forbids_adapted_judge_before_loading_any_model(monkeypatch, tmp_path):
     from secpo.crsecpo import evaluation
     def forbidden_load(*args, **kwargs):
@@ -861,3 +973,91 @@ def test_safety_cli_refuses_output_containing_input_before_model_load(tmp_path, 
         evaluation.main(["safety", "--config", str(tmp_path / "config.json"), "--input", str(source),
                          "--checkpoint", "base", "--output-dir", str(tmp_path)])
     assert source.read_text() == "immutable fixture\n"
+
+
+def test_deferred_test_results_match_inline_and_replay_judgments(tmp_path):
+    from secpo.crsecpo.evaluation import grade_deferred_evaluation
+
+    rows = [candidate()]
+    opts = dict(rubric="frozen", generation_config=GenerationConfig())
+    policy, judge = Backend(), Backend("judge", judge=True)
+    inline, deferred = tmp_path / "inline", tmp_path / "deferred"
+    expected = run_evaluation(rows, {"dpo": policy}, judge, inline, **opts)
+    prior_count = len(judge.calls)
+    assert run_evaluation(rows, {"dpo": policy}, judge, deferred, **opts, defer_grading=True) is None
+    assert len(judge.calls) == prior_count and not (deferred / "summary.json").exists()
+    assert grade_deferred_evaluation(deferred, judge) == expected
+    assert len(judge.calls) == 2 * prior_count
+    assert grade_deferred_evaluation(deferred, judge) == expected
+    assert len(judge.calls) == 2 * prior_count
+    assert (inline / "results.jsonl").read_bytes() == (deferred / "results.jsonl").read_bytes()
+
+
+def test_repair_resumes_after_renames_and_rejects_different_job_ids(tmp_path):
+    from secpo.crsecpo import eval_repair
+    rows = [candidate()]
+    config = tmp_path / "config.json"
+    applied = tmp_path / "applied.json"
+    config.write_text('{"mode":"repair"}\n')
+    out = tmp_path / "base"
+    stage = tmp_path / "base.repair"
+    old = tmp_path / "base.replacing"
+
+    def evaluate(directory, items=rows):
+        run_evaluation(items, {"base": Backend()}, Backend("judge", judge=True), directory,
+                       rubric="frozen", generation_config=GenerationConfig())
+
+    evaluate(out)
+    eval_repair.prepare(out, config)
+    evaluate(stage)
+    eval_repair.prepare(out, config)
+    assert (stage / "results.jsonl").exists()
+    out.rename(old)
+    eval_repair.recover(out, applied)
+    assert out.is_dir() and stage.is_dir()
+    out.rename(old)
+    stage.rename(out)
+    eval_repair.recover(out, applied)
+    assert applied.read_bytes() == config.read_bytes() and not old.exists()
+    eval_repair.prepare(out, config)
+    evaluate(stage, [candidate(1)])
+    with pytest.raises(ValueError, match="Cannot publish"):
+        eval_repair.publish(out, applied)
+    assert (out / "results.jsonl").is_file() and (stage / "results.jsonl").is_file()
+
+
+def test_repair_adopts_success_after_a_judge_transport_error(tmp_path):
+    from secpo.crsecpo.json_io import load_jsonl, atomic_write_jsonl
+    rows = [candidate()]
+    initial, repaired = tmp_path / "original", tmp_path / "repaired"
+    options = dict(rubric="frozen", generation_config=GenerationConfig())
+    run_evaluation(rows, {"base": Backend()}, Backend("judge", judge=True), initial, **options)
+    path = initial / "judge_requests.jsonl"
+    first, *rest = load_jsonl(path)
+    failed = dict(first, status="error", error="transport", attempt=1)
+    del failed["response"]
+    atomic_write_jsonl([failed, dict(first, attempt=2), *rest], path)
+    judge = Backend("judge", judge=True)
+    run_evaluation(rows, {"base": Backend()}, judge, repaired, adopt_from=initial, **options)
+    assert not judge.calls and all(r["attempt"] == 1 for r in load_jsonl(repaired / "judge_requests.jsonl"))
+
+
+def test_partial_streamed_judge_failure_reaches_repair_but_whole_outage_stops(tmp_path):
+    class Judge(Backend):
+        def iter_completed(self, requests):
+            for i, request in enumerate(requests):
+                yield i, RuntimeError("fixture outage") if self.fail_on in (i, "all") else self(request)
+
+    rows = [candidate()]
+    out = tmp_path / "initial"
+    judge = Judge("judge", judge=True, fail_on=0)
+    options = dict(rubric="fixture", generation_config=GenerationConfig())
+    run_evaluation(rows, {"base": Backend()}, judge, out, **options)
+    assert {r["grade"]["status"] for r in load_json_records(out / "results.jsonl")} == {"resolved", "judge_incomplete"}
+    judge.fail_on = None
+    repaired = tmp_path / "repair"
+    run_evaluation(rows, {"base": Backend()}, judge, repaired, adopt_from=out, **options)
+    assert all(r["grade"]["status"] == "resolved" for r in load_json_records(repaired / "results.jsonl"))
+    judge.fail_on = "all"
+    with pytest.raises(RuntimeError, match="journaled"):
+        run_evaluation(rows, {"base": Backend()}, judge, tmp_path / "outage", **options)

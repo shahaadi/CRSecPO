@@ -13,6 +13,8 @@ Env in: REPO_ROOT, CFG_DIR, MODEL_ID, MODEL_REVISION, TRAIN_OUT, FROZEN_DIR,
 import json, os
 from pathlib import Path
 
+from secpo.crsecpo.json_io import atomic_write_json
+
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
 judge_config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
@@ -22,9 +24,31 @@ judge_model = os.environ["OPENAI_JUDGE_MODEL"].strip()
 if judge_model:
     judge_config["judge_model"] = {"provider": "openai", "model": judge_model}
 
+out = Path(os.environ["CFG_DIR"]) / "train_experiment.json"
+saved = json.loads(out.read_text()) if out.is_file() else None
+
+
+def flag(name, default=False):
+    value = os.environ.get(name, "1" if default else "0")
+    if value not in {"0", "1"}:
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+gpu_memory_mb = int(os.environ.get("GPU_MEM_MB", "0"))
+fresh_batch_size = 8 if gpu_memory_mb >= 38000 else 4
+train_batch_size = int(os.environ["TRAIN_BATCH"])
+fresh_eval_batch_size = train_batch_size * (4 if gpu_memory_mb >= 70000 else 2)
+fast_eval_batch_size = os.environ.get("PREFERENCE_EVAL_BATCH_SIZE")
+validation_generation_batch_size = int(os.environ.get(
+    "VALIDATION_GENERATION_BATCH_SIZE", str(fresh_batch_size if saved is None else saved.get("validation_generation_batch_size", 1))))
+
 template.update({
     "seed": seed,
     "data_seed": seed,
+    "policy_pair_batching": flag("POLICY_PAIR_BATCHING"),
+    "policy_pair_benchmark": flag("POLICY_PAIR_BENCHMARK"),
+    "policy_pair_max_tokens": int(os.environ.get("POLICY_PAIR_MAX_TOKENS", "4096")),
     "model_name_or_path": os.environ["MODEL_ID"],
     "model_revision": os.environ["MODEL_REVISION"],
     # Overridden on the CLI per stage, but must be present and valid here.
@@ -34,12 +58,29 @@ template.update({
     "eval_strategy": "steps",
     "eval_steps": 1,
     "validation_judge_config": judge_config,
-    "validation_judge_steps": int(os.environ["VALIDATION_JUDGE_STEPS"]),
+    "validation_judge_steps": int(saved["validation_judge_steps"] if (
+        saved is not None and "validation_judge_steps" in saved
+        and not flag("VALIDATION_JUDGE_STEPS_EXPLICIT", False)) else os.environ["VALIDATION_JUDGE_STEPS"]),
     "validation_judge_batch_size": int(os.environ["VALIDATION_JUDGE_BATCH_SIZE"]),
+    "validation_generation_batch_size": validation_generation_batch_size,
+    "validation_length_bucketing": validation_generation_batch_size > 1 and flag(
+        "VALIDATION_LENGTH_BUCKETING", saved is None or saved.get("validation_length_bucketing", False)),
+    "validation_adaptive_batching": validation_generation_batch_size > 1 and flag(
+        "VALIDATION_ADAPTIVE_BATCHING", saved is None or saved.get("validation_adaptive_batching", False)),
+    "preference_eval_batch_size": (
+        int(fast_eval_batch_size) if fast_eval_batch_size is not None else
+        fresh_eval_batch_size if saved is None else saved.get("preference_eval_batch_size")
+    ),
+    "eval_policy_pair_batching": flag(
+        "EVAL_POLICY_PAIR_BATCHING", saved is None or saved.get("eval_policy_pair_batching", False)),
+    "validation_verify_batching": validation_generation_batch_size > 1 and (
+        saved is None or saved.get("validation_verify_batching", False)),
+    "selective_policy_logits": flag("SELECTIVE_POLICY_LOGITS",
+                                    saved is None or saved.get("selective_policy_logits", False)),
     "output_dir": os.environ["TRAIN_OUT"],
     # Auto-tuned for the detected GPU (set in config.sh). Effective batch is kept
     # constant (batch * accum = 64), so the optimization is unchanged across cards.
-    "per_device_train_batch_size": int(os.environ["TRAIN_BATCH"]),
+    "per_device_train_batch_size": train_batch_size,
     "gradient_accumulation_steps": int(os.environ["GRAD_ACCUM"]),
     # Periodic checkpoints for resume; the final (end-of-epoch) model is kept.
     "save_strategy": "steps",
@@ -56,6 +97,7 @@ for env_key, config_key, cast in (("TRAIN_BETA", "beta", float),
     if os.environ.get(env_key):
         template[config_key] = cast(os.environ[env_key])
 
-out = Path(os.environ["CFG_DIR"]) / "train_experiment.json"
-out.write_text(json.dumps(template, indent=2) + "\n")
+# Preserve the existing choice when resuming a run made before rotation.
+template["save_total_limit"] = saved.get("save_total_limit") if saved is not None else 2
+atomic_write_json(out, template, sort_keys=False)
 print("wrote", out)

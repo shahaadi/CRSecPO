@@ -236,17 +236,18 @@ def test_journal_rejects_replacement_during_snapshot_load(tmp_path, monkeypatch)
 
     journal = tmp_path / "journal.jsonl"
     JournalBackend(lambda _: {"text": "original", "finish_reason": "stop"}, journal)({"seed": 1})
-    actual_read = Path.read_bytes
+    actual_open = Path.open
 
-    def replace_after_open(path):
-        payload = actual_read(path)
-        if path == journal:
+    def replace_after_open(path, mode="r", *args, **kwargs):
+        handle = actual_open(path, mode, *args, **kwargs)
+        if path == journal and mode == "rb":
             replacement = tmp_path / "replacement"
-            replacement.write_bytes(payload)
+            replacement.write_bytes(handle.read())
+            handle.seek(0)
             replacement.replace(journal)
-        return payload
+        return handle
 
-    monkeypatch.setattr(Path, "read_bytes", replace_after_open)
+    monkeypatch.setattr(Path, "open", replace_after_open)
     with pytest.raises(ValueError, match="journal changed after loading"):
         JournalBackend(None, journal)
 
@@ -500,3 +501,21 @@ def test_tiny_real_local_hf_adapter_generation(tmp_path, monkeypatch):
         backend(altered)
     with pytest.raises(ValueError, match="adapter identity"):
         backend({key: value for key, value in request.items() if key != "backend_identity"})
+
+
+def test_streamed_jsonl_validates_late_records_and_preserves_unicode(tmp_path):
+    import gzip
+    from secpo.crsecpo.json_io import iter_jsonl
+
+    path = tmp_path / "shared.jsonl"
+    payload = '{"text": "first\u2028line"}\r\n\n'.encode() + b'{"bad":}\n'
+    with gzip.open(path.with_suffix(".jsonl.gz"), "wb") as handle:
+        handle.write(payload)
+    records = iter_jsonl(path)
+    assert next(records) == {"text": "first\u2028line"}
+    with pytest.raises(ValueError, match=r"shared.jsonl:3: invalid JSONL"):
+        next(records)
+    with pytest.raises(ValueError, match="no rows"):
+        list(iter_jsonl(path, payload=b" \r\n\t"))
+    with pytest.raises(ValueError, match="could not read input JSONL"):
+        list(iter_jsonl(path, payload=b'{"x":"\xff"}'))

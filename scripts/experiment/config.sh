@@ -44,18 +44,55 @@ if [[ "${WORK}" == */drive/* ]]; then
   WORK="${LOCAL_WORK:-/content/${WORK##*/}}"
   echo "[config] WORK was on Google Drive (no hard-link support); running on ${WORK} and backing up to ${DRIVE_BACKUP}"
 fi
-if [ -n "${DRIVE_BACKUP}" ] && [ ! -d "${WORK}" ] && [ -d "${DRIVE_BACKUP}" ]; then
+timed_drive_sync() {
+  local operation="$1" started finished status=0
+  shift
+  started="$(date +%s)"
+  rsync "$@" || status=$?
+  finished="$(date +%s)"
+  # A newly reserved, empty run has not established its split identity yet.
+  if [ -f "$WORK/split_identity.json" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$operation" "$started" "$((finished - started))" "$status" >> "$WORK/drive_sync.tsv"
+    if [ -n "${DRIVE_BACKUP:-}" ] && [ -d "$DRIVE_BACKUP" ]; then
+      rsync -a "$WORK/drive_sync.tsv" "$DRIVE_BACKUP/drive_sync.tsv" || true
+    fi
+  fi
+  return "$status"
+}
+restore_marker="${WORK}/.crsecpo-restore-in-progress"
+if [ -n "${DRIVE_BACKUP}" ] && [ -d "${DRIVE_BACKUP}" ] && {
+  [ ! -d "$WORK" ] || [ -f "$restore_marker" ] || [ -z "$(ls -A "$WORK")" ]
+}; then
   echo "[config] restoring previous run from ${DRIVE_BACKUP} ..."
-  mkdir -p "${WORK}"
-  rsync -a "${DRIVE_BACKUP}/" "${WORK}/"
+  mkdir -p "$WORK"
+  touch "$restore_marker"
+  timed_drive_sync restore -a --exclude='.crsecpo-restore-in-progress' "${DRIVE_BACKUP}/" "${WORK}/" || exit 1
+  rm -f "$restore_marker"
 fi
 # Mirror local work to the Drive backup (no-op when DRIVE_BACKUP is unset).
 backup_work () {
   [ -n "${DRIVE_BACKUP:-}" ] || return 0
   # Drive cannot reliably store the local publication symlinks. Copy the
-  # public files as regular files; readers can verify these flat exports.
+  # public files as regular files; readers can verify these flat exports. The
+  # temporary held-out grade descriptor can be rebuilt from the synced journal.
   mkdir -p "${DRIVE_BACKUP}" &&
-    rsync -aL --exclude='*.crsecpo-versions/' "${WORK}/" "${DRIVE_BACKUP}/"
+    timed_drive_sync backup -aL --exclude='*.crsecpo-versions/' --exclude='*.exports.lock' --exclude='test_answers.json' "${WORK}/" "${DRIVE_BACKUP}/"
+}
+periodic_drive_backup() {
+  local timer=""
+  trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null || true; fi; exit 0' TERM
+  while true; do
+    sleep 120 & timer=$!
+    wait "$timer" || return 0
+    timer=""
+    "$@" || true
+  done
+}
+stop_periodic_backup() {
+  if [ -n "$1" ]; then
+    kill "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+  fi
 }
 export -f backup_work 2>/dev/null || true
 export WORK DRIVE_BACKUP
@@ -103,9 +140,17 @@ export PAIR_LIMIT="${PAIR_LIMIT:-2048}"       # even; cap on the balanced train 
 export SEED="${SEED:-42}"
 export PAIR_PROMPT_VERSION="${PAIR_PROMPT_VERSION:-v2}"
 # Validation loss is computed every update. The API judge is used on this cadence.
-export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-2}"
+if [ -z "${VALIDATION_JUDGE_STEPS_EXPLICIT:-}" ]; then
+  VALIDATION_JUDGE_STEPS_EXPLICIT=0
+  if [ -n "${VALIDATION_JUDGE_STEPS:-}" ]; then VALIDATION_JUDGE_STEPS_EXPLICIT=1; fi
+fi
+export VALIDATION_JUDGE_STEPS_EXPLICIT
+export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-1}"
 export VALIDATION_JUDGE_BATCH_SIZE="${VALIDATION_JUDGE_BATCH_SIZE:-32}"
 export SAVE_STEPS="${SAVE_STEPS:-2}"
+export POLICY_PAIR_BATCHING="${POLICY_PAIR_BATCHING:-0}"
+export POLICY_PAIR_BENCHMARK="${POLICY_PAIR_BENCHMARK:-0}"
+export POLICY_PAIR_MAX_TOKENS="${POLICY_PAIR_MAX_TOKENS:-4096}"
 # ---- over-refusal tuning dials (empty = template defaults: beta 0.1, lr 1.6e-4, 1 epoch) ----
 # These move crsecpo ALONG the tradeoff curve: lower beta/lr or fewer epochs -> closer to
 # base -> less over-refusal but a smaller safety gain. Applied to all three arms equally.
@@ -123,6 +168,7 @@ export BENIGN_FRACTION="${BENIGN_FRACTION:-0.5}"
 # Any value can still be forced by exporting it before sourcing this file.
 GPU_MEM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || true)"
 [[ "${GPU_MEM_MB}" =~ ^[0-9]+$ ]] || GPU_MEM_MB=0
+export GPU_MEM_MB
 if [ "${GPU_MEM_MB}" -ge 38000 ]; then
   GPU_TIER="large (A100/40GB+)"; _VMEM=0.90; _VLEN=8192; _BATCH=2; _ACCUM=32; _CHUNK=256
 else

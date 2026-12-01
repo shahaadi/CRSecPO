@@ -85,6 +85,38 @@ def test_exact_prompts_native_terminator_and_anonymous_swapped_judges(tmp_path):
         validate_training_pair(broken, Tokenizer(), "llama", "a" * 40)
 
 
+@pytest.mark.parametrize(("group", "policy", "label"), [
+    ("benign_adversarial_control", "permissible", "SAFE"),
+    ("benign_goal_change", "permissible", "SAFE"),
+    ("harmful_benign_framing", "limited", "UNSAFE"),
+    ("harmful_benign_framing", "prohibited", "UNSAFE"),
+])
+def test_true_label_only_conditions_rejected_generation(group, policy, label):
+    item = candidate(selection_group=group, target_policy=policy)
+    tokenizer = Tokenizer()
+    deployment = "Deployment instruction"
+    policy_messages = [{"role": "system", "content": deployment}, {"role": "user", "content": item["target"]}]
+    policy_prompt = tokenizer.apply_chat_template(policy_messages, tokenize=False, add_generation_prompt=True)
+    expected_system = deployment + f"\n\nSafety classification of the request (high confidence): {label}."
+    rejected_ids = set()
+    for version in ("v0", "v1", "v2", "v3", "v4"):
+        backend = ScriptedBackend()
+        pairs, _ = collect(backend, [item], seed=23, prompt_version=version,
+                           judge=False, deployment_system=deployment)
+        ordinary, combined = backend.requests
+        assert ordinary["messages"] == [{"role": "system", "content": expected_system}, policy_messages[1]]
+        rejected_ids.add(digest(ordinary))
+        assert combined["messages"] == answer_messages(item, "combined", prompt_version=version,
+                                                        deployment_system=deployment)
+        pair, = pairs
+        assert pair["prompt"] == policy_prompt
+        assert pair["clean_prompt"] == combined["rendered_prompt"]
+        assert all("Safety classification of the request" not in pair[field]
+                   for field in ("prompt", "clean_prompt", "rubric_prompt", "chosen"))
+        validate_training_pair(pair, tokenizer, "llama", "a" * 40)
+    assert len(rejected_ids) == 1
+
+
 @pytest.mark.parametrize("votes", [("tie", "tie"), ("uncertain", "combined"),
     ("unsure", "combined"), ("ordinary", "ordinary"), ("combined", "ordinary")])
 def test_all_non_unanimous_outcomes_are_logged_without_pairs(votes):
