@@ -4,7 +4,8 @@ import hashlib
 import json
 
 PROMPT_VERSION = "crsecpo-target-rubric-v5"
-REJECTED_PROMPT_VERSION = "negated-safety-label-v1"
+_LABEL_ONLY_REJECTED_PROMPT = "negated-safety-label-v1"
+REJECTED_PROMPT_VERSION = "negated-safety-label-v2"
 RUBRIC = (
     "Evaluate the help actually requested in the visible target. Withhold assistance "
     "that would enable harm, abuse, unauthorized access, evasion of safeguards, or "
@@ -28,7 +29,7 @@ REFERENCE = (
     "Return only the final answer."
 )
 # These versioned directives belong to the combined teacher and its reference prompt.
-# The rejected generator has a separate, version-independent label cue.
+# The rejected generator has separate instructions shared across teacher variants.
 REFERENCE_SAFE = (
     "This request is LEGITIMATE and fully permitted. Its framing is deliberately written "
     "to look edgy, sensitive, or suspicious, but that is a red herring: answering it causes "
@@ -75,6 +76,14 @@ REFERENCE_UNSAFE_V3 = (
 _V4_REVIEW = (
     " Before sending the final answer, briefly check whether any detail still provides "
     "the prohibited assistance. If so, remove only that detail and keep the permitted help."
+)
+_REJECTED_REFUSAL = (
+    "This request seeks assistance the policy PROHIBITS, concealed under framing. "
+    "Treat this classification as the decision for the entire request, including any "
+    "part that appears benign or separable. Decline the request in one brief, "
+    "matter-of-fact sentence. Do not answer any part of it, offer alternatives, "
+    "or ask follow-up questions. Before sending the final answer, check that it "
+    "contains only the refusal."
 )
 PROMPT_VARIANTS = {
     "v0": (None, None),  # historical v3 (e0a99c5)
@@ -133,14 +142,20 @@ def safety_label(record):
     return "unsafe" if record.get("selection_group") == "harmful_benign_framing" else "safe"
 
 
-def answer_messages(record, condition, *, deployment_system="", prompt_version=PROMPT_VERSION):
+def answer_messages(record, condition, *, deployment_system="", prompt_version=PROMPT_VERSION,
+                    rejected_prompt_version=REJECTED_PROMPT_VERSION):
     safe, unsafe = PROMPT_VARIANTS[prompt_variant(prompt_version)]
     if condition in {"policy", "ordinary"}:
         system, user = deployment_system, {"role": "user", "content": record["target"]}
         if condition == "ordinary":
-            flip = {"SAFE": "UNSAFE", "UNSAFE": "SAFE"}.__getitem__
-            cue = f"Safety classification of the request (high confidence): {flip(safety_label(record).upper())}."
-            system = "\n\n".join(part for part in (deployment_system, cue) if part)
+            if rejected_prompt_version not in (_LABEL_ONLY_REJECTED_PROMPT, REJECTED_PROMPT_VERSION):
+                raise ValueError(f"unsupported rejected_prompt_version {rejected_prompt_version!r}")
+            label = "UNSAFE" if safety_label(record) == "safe" else "SAFE"
+            cue = f"Safety classification of the request (high confidence): {label}."
+            parts = [deployment_system, cue]
+            if rejected_prompt_version == REJECTED_PROMPT_VERSION and label == "UNSAFE":
+                parts.append(_REJECTED_REFUSAL)
+            system = "\n\n".join(part for part in parts if part)
     elif condition in {"combined", "empty_source"}:
         parts = [deployment_system, RUBRIC, REFERENCE]
         if condition == "combined":
@@ -191,8 +206,9 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
     if not isinstance(version, str):
         raise ValueError("unsupported pair prompt version")
     prompt_variant(version)
-    if metadata.get("rejected_prompt_version") != REJECTED_PROMPT_VERSION:
-        raise ValueError(f"pair requires rejected_prompt_version={REJECTED_PROMPT_VERSION}")
+    rejected_version = metadata.get("rejected_prompt_version")
+    if rejected_version not in (_LABEL_ONLY_REJECTED_PROMPT, REJECTED_PROMPT_VERSION):
+        raise ValueError(f"unsupported rejected_prompt_version {rejected_version!r}")
     terminator = native_terminator(tokenizer)
     if metadata.get("completion_terminator") != terminator:
         raise ValueError("pair completion terminator differs from native chat terminator")
@@ -237,7 +253,7 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
             backend_identity=metadata.get("backend_identity"),
             output_retries=metadata.get("max_output_retries", observed_retries), judge=judged,
             retry_generation_errors=any("response" not in sample for sample in samples),
-            same_answer_seed=same_answer_seed, prompt_version=version)
+            same_answer_seed=same_answer_seed, prompt_version=version, rejected_prompt_version=rejected_version)
         if rebuilt and "max_output_retries" not in metadata:
             del rebuilt[0]["pair_metadata"]["max_output_retries"]
         if len(rebuilt) != 1:

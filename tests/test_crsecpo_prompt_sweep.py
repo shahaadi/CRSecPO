@@ -11,7 +11,7 @@ import pytest
 
 from secpo.crsecpo.collection_exports import read_collection_export, write_collection_exports
 from secpo.crsecpo.pairs import generate_pairs
-from secpo.crsecpo.prompts import answer_messages, validate_training_pair
+from secpo.crsecpo.prompts import REJECTED_PROMPT_VERSION, answer_messages, validate_training_pair
 from test_crsecpo_pairs import SPEC, ScriptedBackend, Tokenizer, candidate
 
 
@@ -205,7 +205,7 @@ backup_work() {
     assert not any(call[0] == "00_setup.sh" for call in calls)
     assert [call for call in calls if call[-1] == "--ordinary-only"] == [
         ["01_generate_pairs.sh", "v2", "34", "base_34", "--ordinary-only"]]
-    assert (root / "base_34" / "rejections_ready_negated-safety-label-v1").exists()
+    assert (root / "base_34" / f"rejections_ready_{REJECTED_PROMPT_VERSION}").exists()
 
     assert all(seed == "34" for _, _, seed, *_ in calls)
     assert [call for call in calls if call[0] == "04_eval_safety.sh" and call[-1] == "base"] == [
@@ -222,7 +222,7 @@ backup_work() {
     assert [row[-1] for row in times if row[0] == "03_train"] == ["42", "0"]
     assert all(int(row[2]) >= 0 for row in times)
     for marker_root in {root, local}:
-        (marker_root / "base_34" / "rejections_ready_negated-safety-label-v1").unlink(missing_ok=True)
+        (marker_root / "base_34" / f"rejections_ready_{REJECTED_PROMPT_VERSION}").unlink(missing_ok=True)
     stale = subprocess.run(["bash", runner, "--resume", "34"], env=env, capture_output=True, text=True, timeout=30)
     assert stale.returncode != 0 and "different rejected-prompt version" in stale.stderr
     assert [line.split() for line in log.read_text().splitlines()] == calls
@@ -442,7 +442,9 @@ def test_shared_generation_and_frozen_pair_exports(tmp_path, monkeypatch, engine
     for request in backend.requests:
         system, user = request["messages"]
         expected = "UNSAFE" if user["content"] == "OTHER_TARGET" else "SAFE"
-        assert system["content"].endswith(f": {expected}.")
+        cue, _, instruction = system["content"].partition("\n\n")
+        assert cue.endswith(f": {expected}.")
+        assert bool(instruction) == (expected == "UNSAFE")
     ordinary_bytes = shared.read_bytes()
     teacher = shared.with_name("train_teacher.jsonl")
     teacher_args = ["--shared-teacher", str(teacher)] if share_teacher else []
@@ -721,7 +723,7 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
             (run / "adapter_cleanup_complete").touch()
     base = root / "base_42"
     (base / "sweep_complete").touch()
-    (base / "rejections_ready_negated-safety-label-v1").touch()
+    (base / f"rejections_ready_{REJECTED_PROMPT_VERSION}").touch()
     (root / "v0_42/example").write_text("original")
     shutil.copytree(root / "v0_42", local / "v0_42")
     receipt = root / "v0_42/adapter_cleanup_complete"

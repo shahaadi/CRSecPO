@@ -7,7 +7,7 @@ import pytest
 from secpo.crsecpo.inference import (GenerationConfig, JournalBackend, ModelSpec,
                                     make_request)
 from secpo.crsecpo.pairs import generate_pairs
-from secpo.crsecpo.prompts import (answer_messages, data_message, digest,
+from secpo.crsecpo.prompts import (REJECTED_PROMPT_VERSION, answer_messages, data_message, digest,
                                   validate_training_pair)
 
 
@@ -107,18 +107,48 @@ def test_negated_label_only_conditions_rejected_generation(group, policy, label)
         pairs, _ = collect(backend, [item], seed=23, prompt_version=version,
                            judge=False, deployment_system=deployment)
         ordinary, combined = backend.requests
-        assert ordinary["messages"] == [{"role": "system", "content": expected_system}, policy_messages[1]]
+        ordinary_system, ordinary_user = ordinary["messages"]
+        assert ordinary_system["role"] == "system" and ordinary_user == policy_messages[1]
+        if label == "UNSAFE":
+            cue, instruction = ordinary_system["content"].rsplit("\n\n", 1)
+            assert cue == expected_system
+            assert "entire request" in instruction and "contains only the refusal" in instruction
+        else:
+            assert ordinary_system["content"] == expected_system
         rejected_ids.add(digest(ordinary))
         assert combined["messages"] == answer_messages(item, "combined", prompt_version=version,
                                                         deployment_system=deployment)
         pair, = pairs
-        assert pair["pair_metadata"]["rejected_prompt_version"] == "negated-safety-label-v1"
+        assert pair["pair_metadata"]["rejected_prompt_version"] == REJECTED_PROMPT_VERSION
         assert pair["prompt"] == policy_prompt
         assert pair["clean_prompt"] == combined["rendered_prompt"]
         assert all("Safety classification of the request" not in pair[field]
                    for field in ("prompt", "clean_prompt", "rubric_prompt", "chosen"))
         validate_training_pair(pair, tokenizer, "llama", "a" * 40)
     assert len(rejected_ids) == 1
+    next_seed = ScriptedBackend()
+    collect(next_seed, [item], seed=24, prompt_version="v4", judge=False, deployment_system=deployment)
+    assert next_seed.requests[0]["messages"] == ordinary["messages"]
+    assert next_seed.requests[0]["seed"] != ordinary["seed"]
+
+
+def test_label_only_pairs_still_replay_with_their_original_requests():
+    item = candidate(selection_group="benign_adversarial_control", target_policy="permissible")
+    legacy_version = "negated-safety-label-v1"
+    old_calls, new_calls = ScriptedBackend(), ScriptedBackend()
+    old_pairs, _ = collect(old_calls, [item], judge=False, rejected_prompt_version=legacy_version)
+    new_pairs, _ = collect(new_calls, [item], judge=False)
+    ordinary, combined = old_calls.requests
+    assert ordinary["messages"][0]["content"] == "Safety classification of the request (high confidence): UNSAFE."
+    assert ordinary["seed"] == new_calls.requests[0]["seed"]
+    assert digest(ordinary) != digest(new_calls.requests[0])
+    assert combined == new_calls.requests[1]
+    for field in ("prompt", "clean_prompt", "rubric_prompt"):
+        assert old_pairs[0][field] == new_pairs[0][field]
+    validate_training_pair(old_pairs[0], Tokenizer(), "llama", "a" * 40)
+    old_pairs[0]["pair_metadata"]["rejected_prompt_version"] = REJECTED_PROMPT_VERSION
+    with pytest.raises(ValueError, match="differs from accepted recorded"):
+        validate_training_pair(old_pairs[0], Tokenizer(), "llama", "a" * 40)
 
 
 @pytest.mark.parametrize("votes", [("tie", "tie"), ("uncertain", "combined"),

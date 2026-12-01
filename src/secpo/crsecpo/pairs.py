@@ -341,9 +341,10 @@ def _sample(request, backend, parse_output, output_retries, *, retry_errors=Fals
 
 
 def _answer_request(candidate, condition, *, tokenizer, model_spec, generation_config,
-                    seed, deployment_system, backend_identity, prompt_version):
+                    seed, deployment_system, backend_identity, prompt_version,
+                    rejected_prompt_version=REJECTED_PROMPT_VERSION):
     return make_request(answer_messages(candidate, condition, deployment_system=deployment_system,
-                                       prompt_version=prompt_version),
+                                       prompt_version=prompt_version, rejected_prompt_version=rejected_prompt_version),
         tokenizer=tokenizer, model_spec=model_spec, config=generation_config,
         seed=_seed(seed, candidate["id"], condition), kind=condition, backend_identity=backend_identity)
 
@@ -391,7 +392,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                    output_path: str | Path | None = None,
                    outcomes_path: str | Path | None = None, backend_identity=None, output_retries=0,
                    judge=True, retry_generation_errors=False, same_answer_seed=True, answers_prepared=False,
-                   prompt_version=PROMPT_VERSION):
+                   prompt_version=PROMPT_VERSION, rejected_prompt_version=REJECTED_PROMPT_VERSION):
     """Return (accepted pairs, all outcomes), atomically exporting completed runs.
 
     Wrap ``backend`` in JournalBackend for per-request restart without resampling.
@@ -420,7 +421,8 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
         for condition in ("ordinary", "combined"):
             request = _answer_request(candidate, condition, tokenizer=tokenizer, model_spec=model_spec,
                 generation_config=generation_config, seed=seed, deployment_system=deployment_system,
-                backend_identity=backend_identity, prompt_version=prompt_version)
+                backend_identity=backend_identity, prompt_version=prompt_version,
+                rejected_prompt_version=rejected_prompt_version)
             result, parsed = _sample(request, backend, lambda response: _completion(response, terminator),
                                      0 if answers_prepared else output_retries, retry_errors=retry_generation_errors,
                                      same_seed=same_answer_seed)
@@ -457,7 +459,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                 outcome.update(accepted=accepted, status=status, vote_outcomes=[])
             if accepted:
                 metadata = {"schema_version": "crsecpo-pair-v1", "model": model_spec.to_dict(),
-                    "rejected_prompt_version": REJECTED_PROMPT_VERSION,
+                    "rejected_prompt_version": rejected_prompt_version,
                     "prompt_version": prompt_version, "rubric": RUBRIC,
                     "deployment_system": deployment_system, "seed": seed,
                     "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
