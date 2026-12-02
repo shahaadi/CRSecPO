@@ -111,8 +111,13 @@ settings are stored once in the collection manifest. Readers verify these refere
 training row. Keep the base and variant directories together when moving or
 restoring outputs.
 
-CRSecPO training keeps every scheduled checkpoint by default. The save cadence is
-unchanged (every two optimizer updates by default, plus the final update).
+To keep storage and grading costs within the experiment budget, new runs save
+a checkpoint every **eight optimizer steps** and at the final step. After training,
+the sweep generates and grades validation responses at each of those checkpoints.
+For a 28-step run, these are steps 8, 16, 24, and 28. Validation loss is still
+recorded after every optimizer step. Set `SAVE_STEPS` before starting a new run to
+choose another interval. Resumed variants use the interval in their saved config.
+
 With Drive enabled, it attempts a backup every 30 seconds
 (`CRSECPO_DRIVE_SYNC_SECONDS` overrides the interval). Once an active generation or grading journal
 reaches 8 MiB, the backup stores it in 4 MiB chunks. Appends reuse unchanged

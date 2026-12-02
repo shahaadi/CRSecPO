@@ -162,7 +162,7 @@ export MAX_CANDIDATES="${MAX_CANDIDATES:-20}"
 export PAIR_LIMIT="${PAIR_LIMIT:-2048}"       # even; cap on the balanced train set
 export SEED="${SEED:-42}"
 export PAIR_PROMPT_VERSION="${PAIR_PROMPT_VERSION:-v2}"
-# Validation loss is computed every update. The API judge is used on this cadence.
+# Validation loss is computed every update. Inline grading uses VALIDATION_JUDGE_STEPS.
 if [ -z "${VALIDATION_JUDGE_STEPS_EXPLICIT:-}" ]; then
   VALIDATION_JUDGE_STEPS_EXPLICIT=0
   if [ -n "${VALIDATION_JUDGE_STEPS:-}" ]; then VALIDATION_JUDGE_STEPS_EXPLICIT=1; fi
@@ -170,7 +170,7 @@ fi
 export VALIDATION_JUDGE_STEPS_EXPLICIT
 export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-8}"
 export VALIDATION_JUDGE_BATCH_SIZE="${VALIDATION_JUDGE_BATCH_SIZE:-32}"
-export SAVE_STEPS="${SAVE_STEPS:-2}"
+export SAVE_STEPS="${SAVE_STEPS:-8}"
 export POLICY_PAIR_BATCHING="${POLICY_PAIR_BATCHING:-0}"
 export POLICY_PAIR_BENCHMARK="${POLICY_PAIR_BENCHMARK:-0}"
 export POLICY_PAIR_MAX_TOKENS="${POLICY_PAIR_MAX_TOKENS:-4096}"

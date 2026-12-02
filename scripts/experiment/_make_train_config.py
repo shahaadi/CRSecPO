@@ -85,9 +85,9 @@ template.update({
     # constant (batch * accum = 64), so the optimization is unchanged across cards.
     "per_device_train_batch_size": train_batch_size,
     "gradient_accumulation_steps": int(os.environ["GRAD_ACCUM"]),
-    # Periodic checkpoints for resume; the final (end-of-epoch) model is kept.
+    # The checkpoint interval is part of the recorded training identity on resume.
     "save_strategy": "steps",
-    "save_steps": int(os.environ["SAVE_STEPS"]),
+    "save_steps": int((saved or {}).get("save_steps", os.environ["SAVE_STEPS"])),
 })
 
 # Tunable training strength (set in config.sh; defaults keep the template values).
@@ -103,4 +103,4 @@ for env_key, config_key, cast in (("TRAIN_BETA", "beta", float),
 # Preserve the existing choice when resuming a run made before rotation.
 template["save_total_limit"] = saved.get("save_total_limit") if saved is not None else 2
 write_generated_config(out, template)
-print("wrote", out)
+print(f"wrote {out} (checkpoint every {template['save_steps']} optimizer steps)")

@@ -1096,20 +1096,27 @@ def test_scientific_training_requires_common_selection_and_both_classes(tmp_path
     assert not (tmp_path / "empty").exists()
 
 
-def test_default_run_saves_a_resumable_checkpoint_before_completion(tmp_path):
-    """The 2,048-pair budget must not finish before its first resume point."""
+@pytest.mark.parametrize("pairs,expected_steps", [(2048, [8, 16, 24, 32]), (1792, [8, 16, 24, 28])])
+def test_default_run_saves_resumable_checkpoints_including_final(tmp_path, pairs, expected_steps):
     from dataclasses import replace
     from transformers import TrainerControl, TrainerState
     from transformers.trainer_callback import DefaultFlowCallback
     from secpo.training_cli import _build_training_arguments, load_training_config
 
     cfg = load_training_config(Path(__file__).parents[1] / "configs/train_crsecpo_llama31.json")
-    steps = 2048 // (cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps)
+    steps = pairs // (cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps)
     args = _build_training_arguments(replace(cfg, output_dir=str(tmp_path),
         bf16=False, torch_dtype="float32", optim="adamw_torch"))
-    state = TrainerState(global_step=cfg.save_steps, max_steps=steps, save_steps=cfg.save_steps)
-    control = DefaultFlowCallback().on_step_end(args, state, TrainerControl())
-    assert control.should_save and not control.should_training_stop
+    state = TrainerState(max_steps=steps, save_steps=cfg.save_steps)
+    callback = DefaultFlowCallback()
+    saved = []
+    for step in range(1, steps + 1):
+        state.global_step = step
+        control = callback.on_step_end(args, state, TrainerControl())
+        if control.should_save:
+            saved.append(step)
+        assert control.should_training_stop == (step == steps)
+    assert saved == expected_steps
     assert not args.save_only_model  # Resume must retain optimizer/scheduler/RNG state.
 
 

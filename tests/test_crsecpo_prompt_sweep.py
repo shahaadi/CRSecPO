@@ -264,7 +264,8 @@ def test_drive_backup_materializes_pair_exports_and_restores(tmp_path):
            "REPO_ROOT": str(repo), "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
     env.pop("VALIDATION_JUDGE_STEPS", None)
     env.pop("VALIDATION_JUDGE_STEPS_EXPLICIT", None)
-    subprocess.run(["bash", "-c", 'source "$1"; [ "$VALIDATION_JUDGE_STEPS" = 8 ]', "--", config],
+    env.pop("SAVE_STEPS", None)
+    subprocess.run(["bash", "-c", 'source "$1"; [[ "$SAVE_STEPS" = 8 && "$VALIDATION_JUDGE_STEPS" = 8 ]]', "--", config],
                    env=env, check=True, capture_output=True)
     pairs = local / "pairs" / "train_pairs.jsonl"
     outcomes = local / "pairs" / "train_outcomes.jsonl"
