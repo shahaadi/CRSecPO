@@ -1,0 +1,240 @@
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from secpo.crsecpo import sweep_storage
+from secpo.crsecpo.inference import render_messages
+from secpo.crsecpo.json_io import sha256
+from secpo.crsecpo.prompts import answer_messages
+from secpo.crsecpo.training import _trainer_inputs, _training_config_snapshot
+from secpo.crsecpo.v2_controls import METHODS, VARIANTS, load_eval_template, make_plan
+from test_crsecpo_training import Tokenizer, config, row
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value) + "\n")
+
+
+def test_control_changes_only_reference_and_does_not_add_legacy_manifest_fields(tmp_path):
+    t = Tokenizer()
+    train = row(selection_group="harmful_benign_framing", target_policy="prohibited")
+    valid = row(id="val", family_id="other", split="validation", source="other source", target="other target",
+                selection_group="harmful_benign_framing", target_policy="limited")
+    cfg = config(tmp_path, [train])
+    val_file = tmp_path / "validation_pairs.jsonl"
+    write(val_file, valid)
+    cfg.eval_data_file = str(val_file)
+    cfg.validation_candidates_file = None
+    cfg.reference_control = None
+    old, old_validation, _, collator, original_manifest = _trainer_inputs(cfg, "crsecpo", t)
+    collator.close()
+    assert "training_reference_sha256" not in original_manifest
+    for variant in VARIANTS:
+        cfg.reference_control = {"variant": variant, "train_sha256": sha256(cfg.data_file),
+                                 "validation_sha256": sha256(val_file)}
+        new, new_validation, _, collator, manifest = _trainer_inputs(cfg, "crsecpo", t)
+        collator.close()
+        assert manifest["input_sha256"] == original_manifest["input_sha256"]
+        assert manifest["ordered_ids"] == original_manifest["ordered_ids"]
+        assert manifest["validation_loss_ids"] == original_manifest["validation_loss_ids"]
+        for initial, swapped, fixture in ((old[0], new[0], train), (old_validation[0], new_validation[0], valid)):
+            assert swapped == {**initial, "clean_prompt": render_messages(
+                t, answer_messages(fixture, "combined", prompt_version=variant))}
+            assert initial["clean_prompt"] != swapped["clean_prompt"]
+    cfg.reference_control["train_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="training pairs differ"):
+        _trainer_inputs(cfg, "crsecpo", t)
+
+    from secpo.training_cli import load_training_config
+    baseline = load_training_config(Path(__file__).parents[1] / "configs/train_crsecpo_llama31.json")
+    assert "reference_control" not in _training_config_snapshot(baseline)
+
+
+def test_plan_reads_originals_without_modifying_them_and_reuses_v2_archives(tmp_path, monkeypatch):
+    seed = 17
+    root, splits = tmp_path / "runs", tmp_path / "splits"
+    split_ids = {}
+    for split in ("train", "validation", "test"):
+        path = splits / f"{split}.jsonl"
+        write(path, {"split": split})
+        split_ids[split] = sha256(path)
+    identity = {"schema_version": "crsecpo-separate-validation-v1", "sha256": split_ids}
+    v2 = root / f"v2_{seed}"
+    pair_bytes = b'{"fixture":true}\n'
+    hash_value = hashlib.sha256(pair_bytes).hexdigest()
+    selection = {"prompt_version": "v2", "output_sha256": hash_value}
+    write(v2 / "frozen_train/selection_manifest.json", selection)
+    (v2 / "frozen_train/train_pairs.jsonl.gz").write_bytes(gzip.compress(pair_bytes))
+    (v2 / "pairs").mkdir()
+    (v2 / "pairs/validation_pairs.jsonl.gz").write_bytes(gzip.compress(pair_bytes))
+    monkeypatch.setattr(sweep_storage, "_final_arm_complete", lambda _: True)
+    checked = []
+    monkeypatch.setattr(sweep_storage, "_verified_final_steps", checked.append)
+    for name in ("base", "v0", "v1", "v2", "v3", "v4"):
+        original = root / f"{name}_{seed}"
+        write(original / "split_identity.json", identity)
+        for marker in ("run_complete", "storage_finalized"):
+            (original / marker).touch()
+        if name == "base":
+            (original / "sweep_complete").touch()
+            write(original / "eval/base/protocol.json", {})
+            continue
+        for method in METHODS:
+            path = original / "checkpoints" / method / "training_manifest.json"
+            write(path, {"method": method, "seed": seed, "training_config": {
+                "seed": seed, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 32},
+                "input_sha256": hash_value, "validation_pairs_sha256": hash_value, "common_selection": selection})
+            write(original / "eval" / method / "protocol.json", {"checkpoints": {
+                method: {"backend_identity": {"training_manifest_sha256": sha256(path)}}}})
+    before = {path: (sha256(path), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+    out = root / f"v2_controls_{seed}"
+    first = make_plan(root, seed, splits, out)
+    assert [path.name for path in checked] == [f"{name}_{seed}" for name in ("v0", "v1", "v2", "v3", "v4")]
+    assert first == make_plan(root, seed, splits, out)
+    for name in VARIANTS:
+        cfg = json.loads((out / "configs" / f"{name}.json").read_bytes())
+        assert cfg["data_file"] == str(v2 / "frozen_train/train_pairs.jsonl")
+        assert cfg["eval_data_file"] == str(v2 / "pairs/validation_pairs.jsonl")
+        assert cfg["output_dir"] == str(out / "checkpoints" / name)
+        assert cfg["reference_control"]["variant"] == name
+        assert (cfg["seed"], cfg["per_device_train_batch_size"], cfg["gradient_accumulation_steps"]) == (17, 2, 32)
+    assert all((sha256(path), path.stat().st_mtime_ns) == stamp for path, stamp in before.items())
+    if shutil.which("rsync"):
+        cache = tmp_path / "cache"
+        assert make_plan(root, seed, splits, out, cache=cache) == first
+        cached = json.loads((out / "configs/v0.json").read_bytes())
+        assert cached["data_file"] == str(cache / f"v2_{seed}/frozen_train/train_pairs.jsonl")
+        assert not (cache / f"v2_{seed}/checkpoints").exists()
+        assert all((sha256(path), path.stat().st_mtime_ns) == stamp for path, stamp in before.items())
+    (v2 / "pairs/validation_pairs.jsonl.gz").write_bytes(gzip.compress(b'{"edited":true}\n'))
+    with pytest.raises(ValueError, match="do not match the original v2"):
+        make_plan(root, seed, splits, out)
+
+
+def test_control_stage4_uses_saved_v2_protocol_and_skips_prior_publications(tmp_path):
+    from secpo.crsecpo.evaluation import _hash, _judge_template_sha256
+    from secpo.crsecpo.prompts import RUBRIC
+
+    seed = 42
+    repo = Path(__file__).parents[1]
+    original = tmp_path / "v2_42"
+    work = tmp_path / "v2_controls_42"
+    cfg = json.loads((repo / "configs/crsecpo_evaluation.json").read_bytes())
+    cfg.update(seed=seed, adapter_path=str(original / "checkpoints/crsecpo"),
+               generation=dict(cfg["generation"], max_new_tokens=733))
+    applied = original / "configs/eval_crsecpo.applied.json"
+    write(applied, cfg)
+    protocol = {"seed": seed, "checkpoints": {"crsecpo": {"model": cfg["model"]}},
+                "judge": {"model": cfg["judge_model"]}, "generation_config": cfg["generation"],
+                "judge_config": cfg["judge_generation"], "rubric_sha256": _hash(RUBRIC),
+                "judge_template_sha256": _judge_template_sha256()}
+    write(original / "eval/crsecpo/protocol.json", protocol | {"protocol_sha256": _hash(protocol)})
+    assert load_eval_template(applied, seed) == cfg
+    before = {path: sha256(path) for path in original.rglob("*") if path.is_file()}
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("04_eval_safety.sh", "_make_eval_config.py", "_model_settings.py"):
+        shutil.copyfile(repo / "scripts/experiment" / name, scripts / name)
+    (scripts / "config.sh").write_text(
+        'export EVAL_DIR="$WORK/eval" CFG_DIR="$WORK/configs" TRAIN_OUT="$WORK/checkpoints"\n'
+        'mkdir -p "$EVAL_DIR" "$CFG_DIR" "$TRAIN_OUT"\n'
+        'backup_work() { :; }\n')
+    (scripts / "_count_failed.py").write_text(
+        'import sys\nprint("0 733 0 unknown" if len(sys.argv) > 2 else "0")\n')
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    python = shim / "python"
+    python.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+if a[:3] == ["-m", "secpo.crsecpo.evaluation", "safety"]:
+    assert a[a.index("--checkpoint") + 1] == "crsecpo"
+    assert "--defer-grading" in a
+    out = Path(a[a.index("--output-dir") + 1])
+    cfg = json.loads(Path(a[a.index("--config") + 1]).read_text())
+    assert out.name in ("v0", "v1", "v3", "v4")
+    assert cfg["adapter_path"] == os.environ["WORK"] + "/checkpoints/" + out.name
+    assert cfg["generation"]["max_new_tokens"] == 733
+    out.mkdir(parents=True)
+    (out / "protocol.json").write_text(json.dumps({{"generation_config": cfg["generation"]}}))
+    with open(os.environ["EVAL_CALLS"], "a") as f:
+        f.write(out.name + "\\n")
+elif a[:3] == ["-m", "secpo.crsecpo.evaluation", "grade-saved"]:
+    out = Path(a[a.index("--output-dir") + 1])
+    for name in ("results.jsonl", "summary.json"):
+        (out / name).write_text("{{}}\\n")
+elif a[:3] == ["-m", "secpo.crsecpo.eval_repair", "record"]:
+    Path(a[4]).write_bytes(Path(a[3]).read_bytes())
+else:
+    os.execv(sys.executable, [sys.executable, *a])
+""")
+    python.chmod(0o755)
+    log = tmp_path / "calls"
+    env = {**os.environ, "PATH": str(shim) + os.pathsep + os.environ["PATH"],
+           "PYTHONPATH": str(repo / "src"), "WORK": str(work), "REPO_ROOT": str(repo),
+           "SEED": str(seed), "REPAIR_JUDGE_TOKENS": "16000", "OPENAI_JUDGE_MODEL": "ignored",
+           "EVAL_BACKEND": "vllm", "EVAL_CALLS": str(log), "CRSECPO_CONTROL_EVAL_TEMPLATE": str(applied),
+           "TEST_CANDIDATES": str(tmp_path / "test.jsonl"), "DRIVE_BACKUP": "", "EVAL_REGRADE": "0"}
+    command = ["bash", scripts / "04_eval_safety.sh", "v2-controls"]
+    for _ in range(2):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == list(VARIANTS)
+    assert all(sha256(path) == digest for path, digest in before.items())
+
+
+def test_resume_of_already_trained_controls_goes_to_heldout_without_training(tmp_path):
+    repo = Path(__file__).parents[1]
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(repo / "scripts/experiment/06_train_v2_controls.sh", scripts / "06_train_v2_controls.sh")
+    (scripts / "config.sh").write_text(
+        'export CFG_DIR="$WORK/configs" TRAIN_OUT="$WORK/checkpoints"\n'
+        'mkdir -p "$CFG_DIR" "$TRAIN_OUT"\n'
+        'backup_work() { :; }\n')
+    (scripts / "04_eval_safety.sh").write_text(
+        'set -eu\n'
+        '[ "$1" = v2-controls ]\n'
+        '[ "$CRSECPO_CONTROL_EVAL_TEMPLATE" = "$OLD_ROOT/v2_42/configs/eval_crsecpo.applied.json" ]\n'
+        '[ "$EVAL_REGRADE" = 0 ] && [ "$EVAL_FORCE_FRESH" = 0 ]\n'
+        'echo heldout >> "$CALLS"\n')
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    python = shim / "python"
+    python.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+a = sys.argv[1:]
+if a[:2] == ["-m", "secpo.crsecpo.v2_controls"]:
+    for variant in ("v0", "v1", "v3", "v4"):
+        (Path(os.environ["CFG_DIR"]) / (variant + ".json")).write_text("{{}}")
+elif a[:3] == ["-m", "secpo.crsecpo.sweep_storage", "resume-source"]:
+    print("complete")
+elif a[:2] == ["-m", "secpo.crsecpo.training"]:
+    assert "--prepare" in a, a
+    assert a[a.index("--method") + 1] == "crsecpo"
+    with open(os.environ["CALLS"], "a") as f:
+        f.write(Path(a[a.index("--output-dir") + 1]).name + "\\n")
+else:
+    os.execv(sys.executable, [sys.executable, *a])
+""")
+    python.chmod(0o755)
+    log = tmp_path / "calls"
+    old_root = tmp_path / "old"
+    work = tmp_path / "v2_controls_42"
+    env = {**os.environ, "PATH": str(shim) + os.pathsep + os.environ["PATH"], "SEED": "42", "DRIVE_BACKUP": "",
+           "SPLIT_DIR": str(tmp_path / "split"), "WORK": str(work), "OLD_ROOT": str(old_root), "CALLS": str(log)}
+    result = subprocess.run(["bash", scripts / "06_train_v2_controls.sh", old_root],
+                            env=env, capture_output=True, text=True, timeout=25)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == [*VARIANTS, "heldout"]

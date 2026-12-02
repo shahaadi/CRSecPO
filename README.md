@@ -49,6 +49,28 @@ command again for a new seed, or append `--resume SEED` to continue an interrupt
 sweep with the printed seed. Resume with the same settings. Each variant checks the
 train, validation, and test file hashes against the seed’s baseline before starting.
 
+After the original sweep is archived, the driver trains four additional
+CRSecPO adapters under `WORK/v2_controls_<seed>/checkpoints/{v0,v1,v3,v4}`.
+Each uses the original v2 frozen training rows and validation pairs for that
+seed, and the named variant only for reference scoring. The existing v2 SFT,
+DPO, and CRSecPO adapters are the matching baselines and are not retrained.
+The control arms retain the original training and validation settings,
+including the seed and batch sizes. Use a GPU that can handle those settings.
+With Drive, all four arms share one temporary local cache of the v2 inputs.
+After training and its usual validation, all four adapters run through the
+held-out safety evaluation using the saved v2 test configuration. Reports
+are written to `WORK/v2_controls_<seed>/eval/{v0,v1,v3,v4}`. The original
+base, SFT, DPO, and v2 CRSecPO test reports are reused as baselines and are
+not regenerated or rewritten.
+
+To add the controls to a seed that already finished, run the usual
+`--resume SEED` command. The driver checks all original models and verifies
+the v2 pair hashes before training, and only writes to the new output
+directory. It skips completed training and resumes missing or interrupted
+held-out evaluations, including if the four adapters were trained before
+the held-out step was added.
+To run only the original sweep behavior, set `CRSECPO_V2_CONTROLS=0`.
+
 Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
 `WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
 the results to Drive. Each variant's aggregate stores its summary and a small

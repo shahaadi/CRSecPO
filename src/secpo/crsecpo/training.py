@@ -265,10 +265,29 @@ def _selected_stored_rows(stored_rows, ordered_ids, audit):
 
 def _training_config_snapshot(config):
     snapshot = asdict(config)
+    if snapshot.get("reference_control") is None:
+        snapshot.pop("reference_control", None)
     snapshot.pop("tokenizer_id", None)
     snapshot.pop("tokenizer_revision", None)
     snapshot.update(ModelSpec.from_training_config(config).tokenizer_overrides())
     return snapshot
+
+
+def _reference_control_row(row, config, tokenizer, collator):
+    """Change only the reference after replay has verified the original v2 pair."""
+    from .inference import render_messages
+    from .prompts import answer_messages, prompt_variant
+
+    if prompt_variant(row["pair_metadata"]["prompt_version"]) != "v2":
+        raise PreferenceSchemaError("Reference controls require original v2 pairs")
+    variant = config.reference_control["variant"]
+    clean = render_messages(tokenizer, answer_messages(row, "combined", prompt_version=variant))
+    length = collator.checked_prompt_length("clean_prompt", clean)
+    if ((config.max_prompt_length is not None and length > config.max_prompt_length)
+            or any(length + len(collator._cached_tokens(row[key])) > config.max_length
+                   for key in ("chosen", "rejected"))):
+        raise PairLengthError(f"{row['id']}: {variant} reference exceeds the v2 control token budget")
+    return {**row, "clean_prompt": clean}
 
 
 def _training_columns(method):
@@ -310,8 +329,14 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
     spec = ModelSpec.from_training_config(config)
     collator = ComparisonCollator(tokenizer, config.max_length, method=method,
                                   max_prompt_length=config.max_prompt_length)
+    control = getattr(config, "reference_control", None)
+    if control and method != "crsecpo":
+        raise ValueError("Only CRSecPO uses a swapped reference")
+    reference_hash = hashlib.sha256() if control else None
     errors = []
     with _read_pair_rows(path) as (stored_rows, input_hash):
+        if control and input_hash != control["train_sha256"]:
+            raise PreferenceSchemaError("Reference control training pairs differ from the saved v2 manifest")
         for row in stored_rows.expanded():
             if not isinstance(row, dict):
                 raise PreferenceSchemaError("each pair must be an object")
@@ -321,6 +346,9 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
             seen.add(row_id)
             try:
                 _validate_training_row(row, config, tokenizer, collator, spec=spec)
+                if control:
+                    row = _reference_control_row(row, config, tokenizer, collator)
+                    reference_hash.update(hashlib.sha256(row["clean_prompt"].encode()).digest())
             except PreferenceSchemaError as error:
                 errors.append(str(error))
             else:
@@ -362,6 +390,8 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
         "model_name_or_path": config.model_name_or_path, "model_revision": config.model_revision,
         **tokenizer_pins,
     }
+    if control:
+        manifest["training_reference_sha256"] = reference_hash.hexdigest()
     return rows, collator, manifest
 
 
@@ -632,7 +662,11 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
     settings = {field: training_rows[0]["pair_metadata"].get(field) for field in COLLECTION_FIELDS}
     spec = ModelSpec.from_training_config(config)
     seen, errors, usable, excluded = set(), [], [], {}
+    control = getattr(config, "reference_control", None)
+    reference_hash = hashlib.sha256() if control else None
     with _read_pair_rows(path) as (stored_rows, input_hash):
+        if control and input_hash != control["validation_sha256"]:
+            raise PreferenceSchemaError("Reference control validation pairs differ from the saved v2 manifest")
         for row in stored_rows.expanded():
             if not isinstance(row, dict):
                 raise PreferenceSchemaError("each pair must be an object")
@@ -650,6 +684,9 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
             except PreferenceSchemaError as error:
                 errors.append(str(error))
                 continue
+            if control and row_id not in excluded:
+                row = _reference_control_row(row, config, tokenizer, collator)
+                reference_hash.update(hashlib.sha256(row["clean_prompt"].encode()).digest())
             rows.append(_validated_row(row, ("id",) if row_id in excluded else columns))
             if row_id not in excluded:
                 usable.append(rows[-1])
@@ -662,6 +699,8 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
     identity = {"validation_pairs_sha256": input_hash,
                 "validation_loss_ids": [row["id"] for row in usable],
                 "validation_excluded_pairs": excluded}
+    if control:
+        identity["validation_reference_sha256"] = reference_hash.hexdigest()
     candidates = []
     if getattr(config, "validation_candidates_file", None):
         from .evaluation import validate_test_rows

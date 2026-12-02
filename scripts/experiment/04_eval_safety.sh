@@ -12,6 +12,30 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
+EVAL_MODE="${1:-all}"
+case "$EVAL_MODE" in
+  all|base|trained) TRAINED_SLOTS=(sft dpo crsecpo); PUBLIC_SLOTS=(base sft dpo crsecpo) ;;
+  v2-controls)
+    TRAINED_SLOTS=(v0 v1 v3 v4)
+    PUBLIC_SLOTS=("${TRAINED_SLOTS[@]}")
+    : "${CRSECPO_CONTROL_EVAL_TEMPLATE:?Missing the saved v2 evaluation config}"
+    settings="$(python - "$CRSECPO_CONTROL_EVAL_TEMPLATE" "$SEED" "$REPAIR_JUDGE_TOKENS" <<'PY'
+import sys
+from secpo.crsecpo.v2_controls import load_eval_template
+
+config = load_eval_template(sys.argv[1], int(sys.argv[2]))
+judge = config["judge_model"]
+print(config.get("generation_backend", "hf"),
+      config.get("judge_max_completion_tokens", int(sys.argv[3])),
+      judge["model"] if judge.get("provider") == "openai" else "-")
+PY
+)"
+    read -r EVAL_BACKEND REPAIR_JUDGE_TOKENS OPENAI_JUDGE_MODEL <<< "$settings"
+    if [ "$OPENAI_JUDGE_MODEL" = - ]; then OPENAI_JUDGE_MODEL=""; fi
+    export EVAL_BACKEND REPAIR_JUDGE_TOKENS OPENAI_JUDGE_MODEL
+    ;;
+  *) echo "Usage: $0 [all|base|trained|v2-controls]" >&2; exit 2 ;;
+esac
 
 # Serialize recovery, grade submission and publication swaps for this variant.
 exec 9>>"${EVAL_DIR}/stage4.lock"
@@ -72,7 +96,7 @@ cleanup_evaluation() {
   fi
   if [ -n "${DRIVE_BACKUP:-}" ]; then
     local ck suffix local_out backup_out
-    for ck in base sft dpo crsecpo; do
+    for ck in "${PUBLIC_SLOTS[@]}"; do
       local_out="$EVAL_DIR/$ck"
       backup_out="$DRIVE_BACKUP/eval/$ck"
       for suffix in repair replacing; do
@@ -117,9 +141,10 @@ maybe_start_eval_worker() {
   fi
 }
 
-make_eval_config () {  # $1 = checkpoint, $2 = adapter_dir (""), $3 = mode (normal|repair) -> prints config path
-  REPO_ROOT="${REPO_ROOT}" CK="$1" ADAPTER="$2" MODE="${3:-normal}" \
-  OUT="${CFG_DIR}/eval_$1${3:+_$3}.json" CFG_DIR="${CFG_DIR}" EVAL_DIR="${EVAL_DIR}" \
+make_eval_config () {  # checkpoint, adapter, mode, storage slot -> config path
+  local slot="${4:-$1}"
+  REPO_ROOT="${REPO_ROOT}" CK="$1" EVAL_SLOT="$slot" ADAPTER="$2" MODE="${3:-normal}" \
+  OUT="${CFG_DIR}/eval_${slot}${3:+_$3}.json" CFG_DIR="${CFG_DIR}" EVAL_DIR="${EVAL_DIR}" \
   OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL:-}" EVAL_BACKEND="${EVAL_BACKEND:-hf}" \
   EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-128}" PAIRS_GPU_MEM="${PAIRS_GPU_MEM:-0.9}" \
   PAIRS_MAX_LEN="${PAIRS_MAX_LEN:-8192}" REPAIR_MAX_NEW_TOKENS="${REPAIR_MAX_NEW_TOKENS:-4096}" \
@@ -170,13 +195,14 @@ eval_safety () {  # command runner, checkpoint, config, output-dir, then any ext
 
 count_failed () { python "${SCRIPT_DIR}/_count_failed.py" "$1/results.jsonl"; }
 
-run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
-  local ck="$1" adapter="$2"
+run_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
+  local slot="$1" ck="$1" adapter="$2"
+  if [ "$EVAL_MODE" = v2-controls ]; then ck=crsecpo; fi
   local -a defer=()
-  local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" normal)"
-  local out="${EVAL_DIR}/${ck}" log="${CFG_DIR}/eval_${ck}.log"
-  local applied="${CFG_DIR}/eval_${ck}.applied.json"
-  echo "--- safety: ${ck} ---"
+  local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" normal "$slot")"
+  local out="${EVAL_DIR}/${slot}" log="${CFG_DIR}/eval_${slot}.log"
+  local applied="${CFG_DIR}/eval_${slot}.applied.json"
+  echo "--- safety: ${slot} ---"
   # Skip (no model load) only if this checkpoint already finished under the SAME
   # config AND has nothing left to repair.
   local status failed budget unfinished cap status_rc
@@ -185,9 +211,9 @@ run_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
       read -r failed budget unfinished cap <<< "$status"
       if [ "$budget" = "$COMMON_BUDGET" ]; then
         if [ "$failed" = 0 ] && { [ "$cap" = unknown ] || [ "$cap" = "$REPAIR_JUDGE_TOKENS" ]; }; then
-          READY_CHECKPOINTS="$READY_CHECKPOINTS $ck "
+          READY_CHECKPOINTS="$READY_CHECKPOINTS $slot "
         elif [ "$unfinished" -gt 0 ]; then
-          RETRY_GENERATION_CHECKPOINTS="$RETRY_GENERATION_CHECKPOINTS $ck "
+          RETRY_GENERATION_CHECKPOINTS="$RETRY_GENERATION_CHECKPOINTS $slot "
         fi
       fi
       # A published report, including an archived one, is the source for
@@ -255,10 +281,11 @@ dir_budget () {  # the max_new_tokens recorded in a dir's protocol.json ("" if n
   python -c "import json,sys; p=json.load(open(sys.argv[1]+'/protocol.json')); print(p['generation_config']['max_new_tokens'], p.get('judge_max_completion_tokens','unknown'))" "$1"
 }
 
-repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
-  local ck="$1" adapter="$2"
-  if [[ "$READY_CHECKPOINTS" == *" $ck "* ]]; then return 0; fi
-  local out="${EVAL_DIR}/${ck}"
+repair_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
+  local slot="$1" ck="$1" adapter="$2"
+  if [ "$EVAL_MODE" = v2-controls ]; then ck=crsecpo; fi
+  if [[ "$READY_CHECKPOINTS" == *" $slot "* ]]; then return 0; fi
+  local out="${EVAL_DIR}/${slot}"
   if [ ! -s "${out}/results.jsonl" ]; then
     echo "Missing held-out results for ${ck} at ${out}/results.jsonl" >&2
     return 1
@@ -288,10 +315,10 @@ repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
   else
     echo "    ${ck}: ${failed} incomplete item(s); repairing grades and aligning to the common budget ${target}"
   fi
-  local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" "$mode")"
+  local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" "$mode" "$slot")"
   local repair="${out}.repair"
   local retry_mode=0
-  if [[ "$RETRY_GENERATION_CHECKPOINTS" == *" $ck "* ]]; then
+  if [[ "$RETRY_GENERATION_CHECKPOINTS" == *" $slot "* ]]; then
     # On interruption the receipt keeps the mode of the already-started repair.
     retry_mode="$(python -m secpo.crsecpo.eval_repair prepare "$out" "$cfg" --retry-unfinished-generations)"
     if [ "$retry_mode" = 1 ]; then flags+=(--retry-unfinished-generations); fi
@@ -308,10 +335,10 @@ repair_ck () {  # $1 = checkpoint label, $2 = adapter_dir ("" for base)
     command=run_hf_grade_repair
   fi
   if eval_safety "$command" "${ck}" "${cfg}" "${repair}" --adopt-completed-from "${out}" ${flags[@]+"${flags[@]}"}; then
-    python -m secpo.crsecpo.eval_repair publish "$out" "${CFG_DIR}/eval_${ck}.applied.json" || return
+    python -m secpo.crsecpo.eval_repair publish "$out" "${CFG_DIR}/eval_${slot}.applied.json" || return
     # Other queued arms may still need a long repair. The last arm is synced
     # by the stage exit trap.
-    if [ "$DEFER_HELDOUT" = 1 ] && [ "$ck" != crsecpo ]; then backup_work || return; fi
+    if [ "$DEFER_HELDOUT" = 1 ] && [ "$slot" != "$LAST_CHECKPOINT" ]; then backup_work || return; fi
     echo "    ${ck}: repaired; $(count_failed "${out}") item(s) still unresolved (raise REPAIR_MAX_NEW_TOKENS if any remain)"
   else
     echo "    ${ck}: repair run failed; keeping the ORIGINAL dir unchanged (inspect ${repair})" >&2
@@ -334,32 +361,29 @@ eval_ck () {
   fi
 }
 
-case "${1:-all}" in
-  all|base|trained) ;;
-  *) echo "Usage: $0 [all|base|trained]" >&2; exit 2 ;;
-esac
 LAST_CHECKPOINT=crsecpo
-if [ "${1:-all}" = base ]; then LAST_CHECKPOINT=base; fi
+if [ "$EVAL_MODE" = base ]; then LAST_CHECKPOINT=base; fi
+if [ "$EVAL_MODE" = v2-controls ]; then LAST_CHECKPOINT=v4; fi
 COMMON_BUDGET=""
 if [ "${EVAL_REGRADE:-0}" != 1 ]; then
   COMMON_BUDGET="$(python "${SCRIPT_DIR}/_make_eval_config.py" --common-budget)"
 fi
-for ck in base sft dpo crsecpo; do
+for ck in "${PUBLIC_SLOTS[@]}"; do
   if [ -d "$EVAL_DIR/$ck.replacing" ] || [ -f "$EVAL_DIR/$ck/repair_source.json" ]; then
     python -m secpo.crsecpo.eval_repair recover "$EVAL_DIR/$ck" "$CFG_DIR/eval_${ck}.applied.json"
   fi
 done
-if [ "${1:-all}" != trained ]; then
+if [ "$EVAL_MODE" = all ] || [ "$EVAL_MODE" = base ]; then
   eval_ck base ""
 fi
-if [ "${1:-all}" != base ]; then
+if [ "$EVAL_MODE" != base ]; then
   if [ "${EVAL_REUSE_VLLM:-1}" = 1 ] && [ "$EVAL_BACKEND" = vllm ] && [ -n "${OPENAI_JUDGE_MODEL:-}" ] && [ "${EVAL_REGRADE:-0}" != 1 ]; then
     START_EVAL_WORKER=1
   fi
   if [ -n "${OPENAI_JUDGE_MODEL:-}" ] && [ "${EVAL_REGRADE:-0}" != "1" ]; then
     DEFER_HELDOUT=1
     GRADE_QUEUE="${CRSECPO_VARIANT_GRADE_QUEUE:-}"
-    for arm in sft dpo crsecpo; do
+    for arm in "${TRAINED_SLOTS[@]}"; do
       run_ck "$arm" "${TRAIN_OUT}/$arm"
     done
     if [ -n "$GRADE_QUEUE" ]; then
@@ -380,11 +404,11 @@ if [ "${1:-all}" != base ]; then
       fi
       backup_work
     fi
-    for arm in sft dpo crsecpo; do
+    for arm in "${TRAINED_SLOTS[@]}"; do
       repair_ck "$arm" "${TRAIN_OUT}/$arm"
     done
   else
-    for arm in sft dpo crsecpo; do
+    for arm in "${TRAINED_SLOTS[@]}"; do
       eval_ck "$arm" "${TRAIN_OUT}/$arm"
     done
   fi

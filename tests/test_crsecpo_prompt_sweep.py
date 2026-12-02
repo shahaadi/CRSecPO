@@ -102,6 +102,11 @@ def test_runner_skips_used_seed_and_resumes_only_unfinished_variants(tmp_path, d
     original = Path(__file__).resolve().parents[1] / "scripts" / "experiment" / "run_prompt_sweep.sh"
     runner = scripts / original.name
     shutil.copyfile(original, runner)
+    (scripts / "06_train_v2_controls.sh").write_text(
+        'set -eu\n'
+        '[ -f "$1/base_${SEED}/sweep_complete" ]\n'
+        'for variant in v0 v1 v2 v3 v4; do [ -f "$1/${variant}_${SEED}/storage_finalized" ]; done\n'
+        'printf "%s\n" "$WORK" >> "$CONTROLS_CALLS"\n')
     (scripts / "config.sh").write_text("""
 if [[ "$WORK" == */drive/* ]]; then
   DRIVE_BACKUP="$WORK"
@@ -152,8 +157,10 @@ backup_work() {
     root = (tmp_path / "drive" / "MyDrive" if drive_mode else tmp_path) / "crsecpo_out"
     local = tmp_path / "local" / "crsecpo_out" if drive_mode else root
     log = tmp_path / "calls"
+    controls_calls = tmp_path / "controls-calls"
     (root / "v4_12").mkdir(parents=True)
     env = {**os.environ, "OPENAI_JUDGE_MODEL": "", "WORK": str(root),
+           "CRSECPO_V2_CONTROLS": "1", "CONTROLS_CALLS": str(controls_calls),
            "SWEEP_LOCAL_ROOT": str(local), "CALLS": str(log), "CACHE_PATHS": str(tmp_path / "cache-paths"),
            "PYTHONPATH": os.pathsep.join((str(fake), str(original.parents[2] / "src"))),
            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
@@ -168,6 +175,7 @@ backup_work() {
     interrupted = subprocess.run(["bash", runner], env={**env, "FAIL_VARIANT": "v2"},
                                  capture_output=True, text=True, timeout=30)
     assert interrupted.returncode == 42, interrupted.stderr
+    assert not controls_calls.exists()
     before_resume = (tmp_path / "cache-paths").read_text().splitlines()
     assert len(set(before_resume)) == 1 and not Path(before_resume[0]).parent.exists()
     assert "Experiment seed: 34" in interrupted.stdout
@@ -188,13 +196,14 @@ backup_work() {
         reappeared = local / "v0_34"
         shutil.copytree(root / "v0_34", reappeared)
         (reappeared / "stage-artifact").write_text("local mutation")
-        blocked = subprocess.run(["bash", runner, "--resume", "34"], env=env,
+        blocked = subprocess.run(["bash", runner, "--resume", "34"], env={**env, "CRSECPO_V2_CONTROLS": "0"},
                                  capture_output=True, text=True, timeout=30)
         assert blocked.returncode != 0 and "Drive copy is verified" in blocked.stderr
         assert (reappeared / "stage-artifact").read_text() == "local mutation"
         shutil.rmtree(reappeared)
 
     subprocess.run(["bash", runner, "--resume", "34"], env=env, check=True, capture_output=True, timeout=30)
+    assert controls_calls.read_text().splitlines() == [str(root / "v2_controls_34")]
     after_resume = (tmp_path / "cache-paths").read_text().splitlines()[len(before_resume):]
     assert len(set(after_resume)) == 1 and after_resume[0] != before_resume[0]
     assert not Path(after_resume[0]).parent.exists()
@@ -203,7 +212,8 @@ backup_work() {
     if api_mode:
         completed = subprocess.run(["bash", runner, "--resume", "34"],
                                    env={**env, "OPENAI_API_KEY": ""}, capture_output=True, text=True, timeout=30)
-        assert completed.returncode == 0 and "already complete" in completed.stdout
+        assert completed.returncode == 0 and "Checking the v2-pair controls" in completed.stdout
+        assert len(controls_calls.read_text().splitlines()) == 2
     calls = [line.split() for line in log.read_text().splitlines()]
     assert not any(call[0] == "00_setup.sh" for call in calls)
     assert [call for call in calls if call[-1] == "--ordinary-only"] == [
@@ -734,6 +744,7 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     initial = receipt.stat().st_mtime_ns
     script = Path(__file__).resolve().parents[1] / "scripts/experiment/run_prompt_sweep.sh"
     env = {**os.environ, "WORK": str(root), "SWEEP_LOCAL_ROOT": str(local), "OPENAI_API_KEY": "",
+           "CRSECPO_V2_CONTROLS": "0",
            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
 
     def resume():

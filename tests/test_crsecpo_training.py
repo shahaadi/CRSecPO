@@ -488,8 +488,9 @@ def test_original_trainer_disables_adapter_and_reference_gradients(monkeypatch):
     assert all(torch.equal(a, b) for a, b in zip(cached, uncached))
 
 
-@pytest.mark.parametrize(("method", "compact"), [(method, True) for method in METHODS] + [("sft", False)])
-def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, compact):
+@pytest.mark.parametrize(("method", "compact", "control"), [(method, True, False) for method in METHODS]
+                         + [("sft", False, False), ("crsecpo", True, True)])
+def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, compact, control):
     """Optional real HF/PEFT integration: weights are random and local only."""
     pytest.importorskip("transformers")
     pytest.importorskip("peft")
@@ -539,6 +540,10 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, 
         validation_generation_batch_size=4, validation_verify_batching=True,
         validation_judge_config={"judge_model": {"provider": "openai"},
                                  "generation": {"max_new_tokens": 2, "temperature": 0}})
+    if control:
+        from secpo.crsecpo.json_io import sha256
+        cfg = replace(cfg, reference_control={"variant": "v0", "train_sha256": sha256(cfg.data_file),
+                                              "validation_sha256": sha256(val_pairs)})
     initial_states = []
 
     def tiny_policy(config):
@@ -589,6 +594,7 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, 
     assert result.global_step == 1
     assert manifest["ordered_ids"] == ["one"]
     assert manifest["validation_loss_ids"] == ["held-out"]
+    assert ("training_reference_sha256" in manifest) == control
     output = Path(cfg.output_dir)
     initial_metrics = json.loads((output / "losses/optimizer_steps/step-000000.json").read_text())
     step_metrics = json.loads((output / "losses/optimizer_steps/step-000001.json").read_text())

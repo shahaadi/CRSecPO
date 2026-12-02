@@ -186,6 +186,13 @@ cleanup_variant() {
   fi
 }
 
+run_v2_controls() (
+  [ "${CRSECPO_V2_CONTROLS:-1}" != 0 ] || exit 0
+  export WORK="${ROOT}/v2_controls_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/v2_controls_${SEED}" DRIVE_BACKUP=""
+  unset CRSECPO_BASE_SPLIT_IDENTITY
+  bash "${SCRIPT_DIR}/06_train_v2_controls.sh" "$ROOT"
+)
+
 rejected_version="$(PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python -c 'from secpo.crsecpo.prompts import REJECTED_PROMPT_VERSION; print(REJECTED_PROMPT_VERSION)')"
 rejected_marker="rejections_ready_${rejected_version}"
 if has_marker "$BASE_NAME" sweep_complete; then
@@ -202,6 +209,11 @@ if has_marker "$BASE_NAME" sweep_complete; then
       exit 1
     fi
   done
+  if [ "${CRSECPO_V2_CONTROLS:-1}" != 0 ]; then
+    echo "Original sweep ${SEED} is complete. Checking the v2-pair controls."
+    run_v2_controls
+    exit 0
+  fi
   for variant in v0 v1 v2 v3 v4; do cleanup_variant "${variant}_${SEED}"; done
   if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
   echo "Sweep ${SEED} is already complete."
@@ -269,3 +281,4 @@ finalize_storage "$BASE_NAME" v2
 in_run "$BASE_NAME" v2 mark_complete sweep_complete
 evict_run "$BASE_NAME"
 echo "Finished seed ${SEED}: ${ROOT}/${BASE_NAME} and ${ROOT}/v{0,1,2,3,4}_${SEED}"
+run_v2_controls

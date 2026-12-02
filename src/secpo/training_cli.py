@@ -54,6 +54,7 @@ class SecPOTrainingConfig:
     # single-split behaviour (no evaluation, final checkpoint kept).
     eval_data_file: str | None = None
     validation_candidates_file: str | None = None
+    reference_control: dict[str, str] | None = None
     validation_judge_config: dict[str, Any] | None = None
     validation_judge_steps: int = 0
     validation_judge_batch_size: int = 32
@@ -293,6 +294,14 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
     candidates = values.get("validation_candidates_file")
     if candidates is not None and (not isinstance(candidates, str) or not candidates.strip()):
         raise ValueError("validation_candidates_file must be a nonempty path")
+    if (control := values.get("reference_control")) is not None:
+        if (not isinstance(control, dict) or control.keys() != {"variant", "train_sha256", "validation_sha256"}
+                or control["variant"] not in ("v0", "v1", "v3", "v4")
+                or any(not isinstance(control[key], str) or len(control[key]) != 64
+                       or any(c not in "0123456789abcdef" for c in control[key])
+                       for key in ("train_sha256", "validation_sha256"))
+                or not values.get("eval_data_file")):
+            raise ValueError("reference_control requires a target variant and pinned train and validation inputs")
     if values.get("validation_judge_steps", 0) and (
         not candidates or not values.get("eval_data_file") or values.get("eval_strategy") != "steps"
         or not isinstance(values.get("validation_judge_config"), dict)

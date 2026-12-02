@@ -21,8 +21,12 @@ from pathlib import Path
 
 from _model_settings import apply_model_settings, write_generated_config
 
+control_template = os.environ.get("CRSECPO_CONTROL_EVAL_TEMPLATE")
+
 def common_budget():
     """Use the requested answer limit within the context available for generation."""
+    if control_template:
+        return json.loads(Path(control_template).read_bytes())["generation"]["max_new_tokens"]
     budget = int(os.environ["REPAIR_MAX_NEW_TOKENS"])
     if budget < 1:
         raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")
@@ -41,14 +45,25 @@ if sys.argv[1:] == ["--common-budget"]:
 
 repo = Path(os.environ["REPO_ROOT"])
 ck = os.environ["CK"]
+slot = os.environ.get("EVAL_SLOT", ck)
 out = Path(os.environ["OUT"])
 mode = os.environ.get("MODE", "normal")
+
+if control_template:
+    # Use the already-applied v2 protocol, changing only the evaluated adapter.
+    config = json.loads(Path(control_template).read_bytes())
+    if config["seed"] != int(os.environ["SEED"]) or ck != "crsecpo" or not os.environ.get("ADAPTER"):
+        raise ValueError("The shared-pair evaluation needs a CRSecPO control from the saved v2 seed")
+    config["adapter_path"] = os.environ["ADAPTER"]
+    write_generated_config(out, config)
+    print(str(out))
+    sys.exit(0)
 
 config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 config.setdefault("generation", {})
 config["seed"] = int(os.environ["SEED"])
-applied = Path(os.environ["CFG_DIR"]) / f"eval_{ck}.applied.json"
-evaluation_dir = Path(os.environ["EVAL_DIR"]) / ck
+applied = Path(os.environ["CFG_DIR"]) / f"eval_{slot}.applied.json"
+evaluation_dir = Path(os.environ["EVAL_DIR"]) / slot
 applied_config = json.loads(applied.read_text()) if applied.is_file() else None
 previous = applied_config
 protocol = None
