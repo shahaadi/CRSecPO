@@ -1,6 +1,6 @@
 # CRSecPO v5
 
-This branch contains the Colab framing experiment for Llama‑3.1‑8B‑Instruct.
+This repository contains the Colab framing experiment for Llama‑3.1‑8B‑Instruct.
 It compares the frozen base with SFT, DPO, and combined-reference SecPO on the
 checked-in preview splits across five versions of the teacher prompt. Within
 each variant, all three training methods use the same frozen pairs.
@@ -18,8 +18,9 @@ import os
 
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 
-!test -d /content/CRSecPO/.git || git clone --depth 1 --branch crsecpo-preview-splits https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
-!cd /content/CRSecPO && git switch crsecpo-preview-splits && git pull --ff-only origin crsecpo-preview-splits && bash scripts/experiment/00_setup.sh
+!test -d /content/CRSecPO/.git || git clone --depth 1 --branch main https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
+# An existing shallow Colab clone may still fetch only the former branch.
+!cd /content/CRSecPO && git remote set-branches origin main && git fetch origin && git switch main && git merge --ff-only origin/main && bash scripts/experiment/00_setup.sh
 ```
 
 **Restart the Colab session** after the setup cell completes. Don't delete the
