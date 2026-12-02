@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ORIGINAL_ROOT="$1"
+source "${SCRIPT_DIR}/config.sh"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+echo "== Stage 7: validation generation and grading for saved checkpoints =="
+QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-checkpoint-grades.XXXXXX")"
+GRADE_PID=""
+SYNC_PID=""
+BACKUP_DONE=0
+cleanup_validation() {
+  if [ -n "$GRADE_PID" ]; then
+    kill "$GRADE_PID" 2>/dev/null || true
+    wait "$GRADE_PID" 2>/dev/null || true
+  fi
+  if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; fi
+  rm -rf "$QUEUE"
+  if [ "$BACKUP_DONE" = 0 ]; then backup_work; fi
+}
+trap cleanup_validation EXIT
+export CRSECPO_JUDGE_CACHE="${CRSECPO_SWEEP_JUDGE_CACHE:-$QUEUE/grades.sqlite}"
+python -m secpo.crsecpo.grade_queue worker "$QUEUE" --parent "$$" &
+GRADE_PID=$!
+if [ -n "${DRIVE_BACKUP:-}" ]; then
+  periodic_drive_backup backup_work & SYNC_PID=$!
+fi
+args=(--queue "$QUEUE")
+if [ "${CRSECPO_V2_CONTROLS:-1}" = 0 ]; then args+=(--no-controls); fi
+python -m secpo.crsecpo.checkpoint_validation "$ORIGINAL_ROOT" "$SEED" "$VAL_CANDIDATES" "$WORK" "${args[@]}"
+touch "$QUEUE/finish"
+wait "$GRADE_PID"
+GRADE_PID=""
+if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; SYNC_PID=""; fi
+# Publish the latest result dictionaries before referencing them from archived journals.
+backup_work
+if [ ! -f "$WORK/storage_finalized" ]; then
+  echo "Archiving checkpoint validation answers, grades, and result rows."
+  python -m secpo.crsecpo.sweep_storage archive "$WORK" "${DRIVE_BACKUP:-}"
+  touch "$WORK/storage_finalized"
+  backup_work
+fi
+BACKUP_DONE=1
+echo "Saved checkpoint validation reports under ${DRIVE_BACKUP:-$WORK}/eval"

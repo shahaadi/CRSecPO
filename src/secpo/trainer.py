@@ -501,6 +501,12 @@ class SecPOTrainer(Trainer):
             return self._eval_baseline_scores(model, inputs, baseline_size)
         return fast
 
+    def _validation_scores(self, model, inputs):
+        baseline_size = getattr(self, "eval_baseline_batch_size", None)
+        if baseline_size is not None and not model.training:
+            return self._eval_fast_scores(model, inputs, baseline_size)
+        return self._eval_scores(model, inputs, fuse=None)
+
     def prediction_step(
         self,
         model: torch.nn.Module,
@@ -518,12 +524,8 @@ class SecPOTrainer(Trainer):
         generated: both fixed responses are scored under the current policy.
         """
 
-        baseline_size = getattr(self, "eval_baseline_batch_size", None)
         with torch.no_grad():
-            if baseline_size is not None and not model.training:
-                losses, margins = self._eval_fast_scores(model, inputs, baseline_size)
-            else:
-                losses, margins = self._eval_scores(model, inputs, fuse=None)
+            losses, margins = self._validation_scores(model, inputs)
             loss = losses.mean().detach()
         if prediction_loss_only:
             return (loss, None, None)

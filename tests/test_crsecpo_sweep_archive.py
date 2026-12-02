@@ -254,3 +254,28 @@ def test_pack_checks_deferred_inputs_without_any_reference_journal(seed, tmp_pat
     _put(directory / "validation_answers.json.gz", gzip.compress(json.dumps(batch).encode()))
     with pytest.raises(ValueError, match="shared validation inputs"):
         sweep_archive.pack_sweep(seed, 42, tmp_path / "absent-input.tar.xz")
+
+
+def test_export_includes_optional_seed_outputs_and_rolls_back_if_a_run_appears(seed, tmp_path, monkeypatch):
+    model = _put(seed / "v2_controls_42/checkpoints/v1/checkpoint-2/optimizer.pt", b"retained")
+    report = _put(seed / "checkpoint_validation_42/eval/v0_42/sft/validation/step-000002/metrics.json")
+    unrelated = _put(seed / "checkpoint_validation_99/item")
+    output = tmp_path / "seed.tar.xz"
+    sweep_archive.pack_sweep(seed, 42, output)
+    with tarfile.open(output, "r:xz") as archive:
+        for path in (model, report):
+            assert archive.extractfile(path.relative_to(seed).as_posix()).read() == path.read_bytes()
+        assert unrelated.relative_to(seed).as_posix() not in archive.getnames()
+
+    import shutil
+    shutil.rmtree(seed / "checkpoint_validation_42")
+    write = sweep_archive._write_archive
+
+    def archive_with_new_run(*args):
+        result = write(*args)
+        _put(report)
+        return result
+
+    monkeypatch.setattr(sweep_archive, "_write_archive", archive_with_new_run)
+    with pytest.raises(ValueError, match="changed"):
+        sweep_archive.pack_sweep(seed, 42, tmp_path / "changed.tar.xz")

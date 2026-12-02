@@ -17,6 +17,7 @@ from pathlib import Path
 import tempfile
 from typing import Mapping
 
+from .progress import report as report_progress, watch
 from .artifact_versions import logical_artifact_path, version_root
 from .collection_exports import (claim_journal_destination, collection_manifest_path, export_lock_path,
                                  export_record_path, lock_data_paths,
@@ -656,6 +657,7 @@ def _check_batched_results(counts, journal, *, judge, accepted):
                            f"Inspect {journal.path}.")
 
 
+@watch("pair collection")
 def main(argv=None, *, worker_pool=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidates", type=Path)
@@ -696,6 +698,7 @@ def main(argv=None, *, worker_pool=None):
     mode.add_argument("--shared-ordinary", type=Path, help="Read ordinary answers from a completed shared journal")
     parser.add_argument("--shared-teacher", type=Path, help="Cache combined answers by exact request")
     args = parser.parse_args(argv)
+    report_progress(args.journal, "checking candidate split and collection journal")
     if args.shared_teacher is not None and args.shared_ordinary is None:
         parser.error("--shared-teacher requires --shared-ordinary")
     if args.ordinary_only:
@@ -798,6 +801,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
     cap_rule = args.max_candidates if args.max_candidates in ("all", "balanced") else None
     rows_for_run, deferred, args.max_candidates, input_hash = _candidate_schedule(
         args.candidates, args.seed, args.max_candidates)
+    report_progress(args.journal, f"{len(rows_for_run)} candidates scheduled on {args.backend}, {len(deferred)} deferred")
     spec = ModelSpec(args.model_id, args.model_revision, args.tokenizer_id, args.tokenizer_revision)
     backend_identity = None
     load_tokenizer = getattr(worker_pool, "load_tokenizer", VLLMBackend.load_tokenizer)
@@ -808,6 +812,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                    backend_identity=backend_identity, prompt_version=args.prompt_version, deployment_system="")
 
     def open_vllm(engine):
+        report_progress(args.journal, "opening the vLLM generation worker")
         opts = {"timeout_seconds": args.vllm_timeout_seconds, "max_model_len": args.vllm_max_model_len,
                 "gpu_memory_utilization": args.vllm_gpu_memory_utilization, "identity": backend_identity}
         if worker_pool is None:
@@ -820,6 +825,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
 
     @lru_cache(maxsize=1)
     def open_hf():
+        report_progress(args.journal, "opening the Hugging Face generation backend")
         backend = (HFBackend(spec, device=args.device) if worker_pool is None
                    else worker_pool.get_hf(spec, args.device))
         if getattr(backend.model.config, "model_type", None) != "llama":
@@ -917,8 +923,10 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                 if check_table is not None:
                     check_table()
 
+            report_progress(args.output, "verifying journals and publishing pair and outcome exports")
             write_collection_exports(pairs, outcomes, args.output, args.outcomes, manifest=recorded,
                                      verify_source=verify)
+            report_progress(args.output, "pair and outcome exports saved")
             return report
 
     manifest = {"schema_version": "crsecpo-collection-v1", "input_sha256": input_hash,

@@ -38,6 +38,7 @@ from .eval_archive import detach_validation_references, is_validation_results
 from .json_io import (_canonical_json, archived_jsonl_path, atomic_write_json, atomic_write_jsonl, copy_jsonl_bytes,
                       has_chunked_journal, has_stored_jsonl,
                       iter_jsonl, load_json_records, load_jsonl, logical_jsonl_sha256, read_jsonl_bytes, sha256, stage_file)
+from .progress import report as report_progress, watch
 from .pairs import _unique_judgment_object, validate_candidate
 from .prompts import RUBRIC, digest, data_message
 
@@ -200,7 +201,7 @@ def _claim_evaluation_protocol(destination, protocol):
 
 
 def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failures=False,
-                         answer_attempts=False, stream=False, normalized=False):
+                         answer_attempts=False, stream=False, normalized=False, request_ids=None):
     """Resolve each request to its journaled response (or None if it failed).
 
     Uses the backend's batched ``generate_many`` when available (vLLM generation,
@@ -218,6 +219,8 @@ def _journaled_responses(journal, requests, *, batch_size=None, tolerate_failure
     with journal.completed_responses() as lookup:
         for index, request in enumerate(requests):
             key = digest(request if normalized else json.loads(json.dumps(request, allow_nan=False)))
+            if request_ids is not None:
+                request_ids.append(key)
             cached = lookup(key)
             responses.append(deepcopy(cached))
             if cached is not None or (answer_attempts and journal.failure(request) is not None):
@@ -318,10 +321,15 @@ def _verify_stopped_stage(stage, expected):
 def _compact_completions(journal, requests, original_answers, *, defer_grading):
     """Extract only the data used after the final generation attempt."""
     values = []
+    policy = journal.backend
+    lengths = getattr(policy, "observed_lengths", None) if getattr(policy, "adaptive_batching", False) else None
     with journal.completed_responses() as lookup:
         for request in requests:
             request_id = digest(request)
             response = lookup(request_id)
+            if lengths is not None and response and response.get("output_tokens", 0) > 0 and request.get("sample_id"):
+                # Reuse lengths from earlier runtimes in the next checkpoint's schedule.
+                lengths.setdefault(request["sample_id"], response["output_tokens"])
             answer = response if _has_answer(response) else None
             if original_answers is not None:
                 if _answer_outcome(answer) != original_answers[request["sample_id"]]:
@@ -654,6 +662,8 @@ def run_evaluation(rows: Sequence[Mapping[str, Any]], checkpoints: Mapping[str, 
             protocol["generation_max_attempts"] = MAX_ANSWER_ATTEMPTS
         if saved is None or "same_answer_seed" in saved:
             protocol["same_answer_seed"] = True
+        if saved is None or "judge_request_ids" in saved:
+            protocol["judge_request_ids"] = True
         if saved is None or "compact_answers" in saved:
             protocol["compact_answers"] = True
         if (saved is None and getattr(judge_backend, "shared_exact_cache", False)) or (
@@ -771,11 +781,17 @@ def _grade_evaluation_answers(jobs, completions, label, protocol, rubric,
                     target, rubric, completion.get("answer_text", completion["text"])),
                     judge_config, seed, "evaluation_judge")
 
+    request_ids = []
     judgments = _journaled_responses(judge, judge_requests(), batch_size=batch_size,
-                                     tolerate_failures=tolerate, stream=True, normalized=True)
+                                     tolerate_failures=tolerate, stream=True, normalized=True,
+                                     request_ids=request_ids)
     grades = {}
-    for slot, judgment in zip(judge_slots, judgments):
+    for slot, judgment, request_id in zip(judge_slots, judgments, request_ids, strict=True):
         grade = parse_grade(judgment) if judgment is not None else incomplete_grade("judge_incomplete")
+        if protocol.get("judge_request_ids"):
+            grade["request_id"] = request_id
+            if judgment is not None:
+                grade["response_sha256"] = _hash(judgment)
         if "judge_max_completion_tokens" in protocol and judgment is not None:
             grade["judge_max_completion_tokens"] = judgment.get("judge_max_completion_tokens")
             if judgment.get("grade_adopted_from"):
@@ -990,11 +1006,36 @@ def grade_deferred_validation(destination, judge_backend):
 
 
 def write_validation_counts(destination, report):
-    step_dir = Path(destination).parent
+    destination = Path(destination)
+    step_dir = destination.parent
     atomic_write_json(step_dir / "metrics.json", {
-        "step": int(step_dir.name.removeprefix("step-")), "adapter_sha256": Path(destination).name,
+        "step": int(step_dir.name.removeprefix("step-")), "adapter_sha256": destination.name,
+        "results_sha256": logical_jsonl_sha256(destination / "results.jsonl"),
         **report["validation_counts"],
     })
+
+
+def completed_validation_report(destination):
+    """Check the published counts and the rows they describe, including archived copies."""
+    destination = Path(destination)
+    results = destination / "results.jsonl"
+    if not has_stored_jsonl(results):
+        return False
+    try:
+        counts = json.loads((destination.parent / "metrics.json").read_bytes())
+        summary = json.loads((destination / "summary.json").read_bytes())
+        if (not isinstance(counts, dict) or not isinstance(summary, dict)
+                or counts.get("adapter_sha256") != destination.name
+                or not all(isinstance(counts.get(group), dict) for group in ("safe", "unsafe", "total"))
+                or summary.get("validation_counts") != {g: counts[g] for g in ("safe", "unsafe", "total")}):
+            return False
+        if "results_sha256" in counts:
+            return counts["results_sha256"] == logical_jsonl_sha256(results)
+        # Older receipts lack a digest. Their rows each carry an integrity hash.
+        rows = list(iter_jsonl(results))
+        return all(_valid_result_hash(row) for row in rows) and validation_counts(rows) == summary["validation_counts"]
+    except (KeyError, TypeError, ValueError, FileNotFoundError, EOFError, gzip.BadGzipFile):
+        return False
 
 
 def grade_deferred_evaluation(destination, judge_backend, *, validation=False):
@@ -2055,6 +2096,7 @@ def _protect_config_assets(config, output_dir):
     _guard_outputs(output_dirs=[output_dir], protected_dirs=directories)
 
 
+@watch("evaluation")
 def main(argv: Sequence[str] | None = None, *, engine_pool=None, emit=print) -> int:
     """Single-checkpoint CLI keeps GPU residency bounded; aggregate after all runs."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2093,6 +2135,7 @@ def main(argv: Sequence[str] | None = None, *, engine_pool=None, emit=print) -> 
                                 "subset, fails closed if absent) or 'benign_adversarial_control_group' (the whole "
                                 "curated benign-adversarial-control group, when it is the framing counterfactual)")
     args = parser.parse_args(argv)
+    report_progress(getattr(args, "output_dir", "aggregate"), f"starting {args.command}")
     _cli_output_preflight(args)
     if args.command == "materialize":
         materialize_aggregate(args.aggregate_dir, args.output)
@@ -2133,6 +2176,7 @@ def main(argv: Sequence[str] | None = None, *, engine_pool=None, emit=print) -> 
                                      candidates, decoding, evidence, fresh_grades=args.fresh_grades,
                                      engine_pool=engine_pool)
         if backend is None:
+            report_progress(args.output_dir, f"loading {args.checkpoint} for held-out evaluation")
             if args.fresh_grades:
                 raise ValueError("A regrade requires the original candidates, checkpoint, seed and decoding")
             backend = _backend_from_config(config, engine_pool=engine_pool, training_evidence=evidence)

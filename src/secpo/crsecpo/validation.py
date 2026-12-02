@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import random
+import time
 
 import numpy as np
 import torch
@@ -16,12 +17,13 @@ from peft import get_peft_model_state_dict
 from transformers import TrainerCallback
 
 from .evaluation import (
-    _backend_from_config, grade_deferred_validation, run_evaluation, write_validation_counts,
+    _backend_from_config, completed_validation_report, grade_deferred_validation, run_evaluation, write_validation_counts,
 )
 from .inference import (GenerationConfig, HFBackend, ModelSpec, load_pinned_tokenizer,
                         render_messages, validate_local_model_spec)
 from .json_io import atomic_write_json, has_stored_jsonl
 from .prompts import RUBRIC
+from .progress import enabled as progress_enabled, outcome as progress_outcome, report as report_progress
 
 
 class ValidationPromptCache:
@@ -170,7 +172,7 @@ class ValidationPolicy(HFBackend):
 
     def __init__(self, model, tokenizer, spec, generation_batch_size=1, *,
                  prompt_cache=None, verify_batching=False, length_bucketing=False, adaptive_batching=False,
-                 previous_lengths=None):
+                 previous_lengths=None, progress_path=None):
         self.model, self.tokenizer, self.spec = model, tokenizer, spec
         self.generation_batch_size = generation_batch_size
         if prompt_cache is not None and prompt_cache.tokenizer is not tokenizer:
@@ -179,6 +181,7 @@ class ValidationPolicy(HFBackend):
         self.length_bucketing = length_bucketing
         self.adaptive_batching = adaptive_batching and length_bucketing
         self.previous_lengths = previous_lengths or {}
+        self.progress_path = progress_path
         self.observed_lengths = {}
         self._verify_batching = verify_batching
         self._verified_size = 0
@@ -210,31 +213,75 @@ class ValidationPolicy(HFBackend):
 
     @property
     def generate_many(self):
-        if self.generation_batch_size <= 1:
+        if self.generation_batch_size <= 1 and not self._reporting():
             raise AttributeError("serial validation policy")
         return self._generate_batch
 
-    def _generate_batch(self, requests):
+    def _reporting(self):
+        return getattr(self, "progress_path", None) is not None and progress_enabled()
+
+    def generate_subbatches(self, requests, commit):
+        """Release each verified group to the journal before decoding the next one."""
+        self._generate_batch(requests, commit=commit)
+
+    def _generate_batch(self, requests, *, commit=None):
         """Batch only matching greedy requests; retain per-request seeds for sampling."""
         from transformers import set_seed
 
         results = [None] * len(requests)
         groups = defaultdict(list)
+        reporting = self._reporting()
+        completed = 0
 
-        def serial(index):
+        def note(message):
+            report_progress(self.progress_path, message)
+
+        def finished(indices):
+            nonlocal completed
+            items = [(index, results[index]) for index in indices]
+            if commit is not None:
+                commit(items)
+            if self.adaptive_batching:
+                for index, result in items:
+                    sample = requests[index].get("sample_id")
+                    if sample and isinstance(result, dict) and result.get("output_tokens", 0) > 0:
+                        self.observed_lengths[sample] = result["output_tokens"]
+            completed += len(items)
+            if reporting:
+                if len(items) == 1:
+                    result = items[0][1]
+                    tokens = f", {result['output_tokens']} tokens" if isinstance(result, dict) and "output_tokens" in result else ""
+                    note(f"prompt {completed}/{len(requests)} {progress_outcome(result)}{tokens}")
+                else:
+                    errors = sum(isinstance(result, Exception) for _, result in items)
+                    note(f"GPU batch complete, {completed}/{len(requests)} prompts returned ({errors} errors in batch)")
+            if commit is not None:
+                for index, _ in items:
+                    results[index] = None
+
+        def serial(index, *, publish=True):
+            if reporting:
+                started = time.monotonic()
+                note(f"{'serial prompt' if publish else 'serial verification probe'} started "
+                     f"({completed}/{len(requests)} returned, cap {requests[index]['max_new_tokens']} tokens)")
             try:
                 results[index] = self(requests[index])
             except Exception as error:
                 results[index] = _release_error_frames(error)
+            if publish:
+                finished([index])
+            elif reporting:
+                note(f"serial verification probe returned in {time.monotonic() - started:.1f}s")
 
         for index, request in enumerate(requests):
-            if self._batch_verified is False or request["temperature"] != 0:
+            if self.generation_batch_size <= 1 or self._batch_verified is False or request["temperature"] != 0:
                 serial(index)
                 continue
             try:
                 encoded, width = self._prepare_request(request)
             except Exception as error:
                 results[index] = _release_error_frames(error)
+                finished([index])
             else:
                 keys = tuple(sorted(encoded))
                 # Only pad the standard decoder-only encoding.
@@ -251,6 +298,10 @@ class ValidationPolicy(HFBackend):
                 return
             width = max(length for _, _, length in chunk)
             mixed = any(length != width for _, _, length in chunk)
+            if reporting:
+                started = time.monotonic()
+                note(f"GPU batch started ({len(chunk)} prompts, {completed}/{len(requests)} returned, "
+                     f"cap {requests[chunk[0][0]]['max_new_tokens']} tokens)")
             inputs = None
             try:
                 options, stops = self._generation_options(requests[chunk[0][0]])
@@ -272,6 +323,8 @@ class ValidationPolicy(HFBackend):
                 oom = isinstance(error, torch.OutOfMemoryError)
             else:
                 del inputs
+                if reporting:
+                    note(f"GPU batch returned in {time.monotonic() - started:.1f}s")
                 for (index, _, length), tokens in zip(chunk, tokens_by_row, strict=True):
                     count = next((i + 1 for i, token in enumerate(tokens) if token in stops), len(tokens))
                     try:
@@ -280,32 +333,43 @@ class ValidationPolicy(HFBackend):
                         results[index] = _release_error_frames(error)
                 new_size = (self.adaptive_batching and self._verify_batching and
                             len(chunk) > self._verified_size)
+                uncommitted = chunk
                 if self._batch_verified is None or (mixed and self._mixed_verified is None) or new_size:
                     probe = (chunk[0], chunk[-1]) if self.adaptive_batching else chunk
                     batched = [results[index] for index, _, _ in probe]
+                    probed = {index for index, _, _ in probe}
+                    uncommitted = [row for row in chunk if row[0] not in probed]
+                    serial_results = []
                     for index, _, _ in probe:
-                        serial(index)
-                    matches = (not any(isinstance(item, Exception) for item in batched)
-                               and batched == [results[index] for index, _, _ in probe])
+                        serial(index, publish=False)
+                        # The serial value is authoritative in either parity outcome.
+                        serial_results.append(results[index])
+                        finished([index])
+                    matches = not any(isinstance(item, Exception) for item in batched) and batched == serial_results
                     self._batch_verified = matches
-                    if matches:
-                        self._verified_size = max(self._verified_size, len(chunk))
-                    else:
-                        probed = {row[0] for row in probe}
-                        for index, _, _ in chunk:
-                            if index not in probed:
-                                serial(index)
                     if mixed:
                         self._mixed_verified = matches
-                if self._batch_verified is not False and not any(
-                        isinstance(results[index], Exception) for index, _, _ in chunk):
+                    if not matches:
+                        if reporting:
+                            note("batch verification differed; switching to serial generation")
+                        for index, _, _ in uncommitted:
+                            serial(index)
+                        return
+                    self._verified_size = max(self._verified_size, len(chunk))
+                if not any(isinstance(results[index], Exception) for index, _, _ in uncommitted):
                     self.capacity.succeeded(len(chunk))
+                if uncommitted:
+                    finished(index for index, _, _ in uncommitted)
                 return
             del inputs
             if oom:
+                if reporting:
+                    note(f"GPU batch hit out-of-memory in {time.monotonic() - started:.1f}s; splitting the batch")
                 torch.cuda.empty_cache()
                 self.capacity.oom(len(chunk))
                 return len(chunk) // 2
+            if reporting:
+                note(f"GPU batch failed in {time.monotonic() - started:.1f}s; retrying these prompts serially")
             for index, _, _ in chunk:
                 serial(index)
 
@@ -347,10 +411,6 @@ class ValidationPolicy(HFBackend):
                             # successful results go as soon as the caller is done.
                             pending.extend((chunk[midpoint:], chunk[:midpoint]))
                     offset = end
-        if self.adaptive_batching:
-            for request, response in zip(requests, results, strict=True):
-                if isinstance(response, dict) and request.get("sample_id") and response.get("output_tokens", 0) > 0:
-                    self.observed_lengths[request["sample_id"]] = response["output_tokens"]
         return results
 
     def _validate_backend_identity(self, request):
@@ -386,6 +446,54 @@ def _previous_validation_lengths(root, step):
     return {}
 
 
+class ValidationLossTrace:
+    """Ordered batch losses from one actual Trainer evaluation pass."""
+
+    def __init__(self, directory, step):
+        folder = directory / "losses" / "validation_batches" / f"step-{step:06}"
+        folder.mkdir(parents=True, exist_ok=True)
+        # A resumed or repeated pass must never overwrite an earlier partial one.
+        number = 1
+        while True:
+            try:
+                self.file = (folder / f"pass-{number:04}.jsonl").open("x", encoding="utf-8")
+                break
+            except FileExistsError:
+                number += 1
+        self.pending = []
+        self.last_flush = time.monotonic()
+
+    def add(self, size, loss, examples):
+        self.pending.append((size, loss.detach().reshape(1), examples))
+        if len(self.pending) >= 16 or time.monotonic() - self.last_flush >= 5:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        # Transfer the small scalars/vectors together, with no extra forward or
+        # per-batch host synchronization. Strings preserve nonfinite IEEE values
+        # while keeping the result valid JSON.
+        tensors = [x for _, loss, examples in self.pending for x in (loss, examples) if x is not None]
+        values = iter(value if math.isfinite(value) else str(value) for value in torch.cat(tensors).cpu().tolist())
+        for size, _, examples in self.pending:
+            row = {"batch_size": size, "loss": next(values)}
+            if examples is not None:
+                row["example_losses"] = [next(values) for _ in range(size)]
+            self.file.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+        self.file.flush()
+        self.pending.clear()
+        self.last_flush = time.monotonic()
+
+    def close(self, complete):
+        try:
+            self.flush()
+            if complete:
+                self.file.write('{"complete":true}\n')
+        finally:
+            self.file.close()
+
+
 class ProgressRecorder(TrainerCallback):
     def __init__(self, config, candidates):
         self.config = config
@@ -405,6 +513,36 @@ class ProgressRecorder(TrainerCallback):
         recorder = self
 
         class ObservedTrainer(trainer_class):
+            _validation_loss_trace = None
+            _validation_example_losses = None
+
+            def evaluation_loop(self, *args, **kwargs):
+                trace = ValidationLossTrace(recorder.directory, self.state.global_step)
+                self._validation_loss_trace = trace
+                complete = False
+                try:
+                    result = super().evaluation_loop(*args, **kwargs)
+                    complete = True
+                    return result
+                finally:
+                    self._validation_loss_trace = self._validation_example_losses = None
+                    trace.close(complete)
+
+            def _validation_scores(self, model, inputs):
+                # Preference training already computes individual row losses.
+                losses, margins = super()._validation_scores(model, inputs)
+                if self._validation_loss_trace is not None:
+                    self._validation_example_losses = losses.detach().reshape(-1)
+                return losses, margins
+
+            def prediction_step(self, model, inputs, *args, **kwargs):
+                from transformers.trainer_pt_utils import find_batch_size
+                result = super().prediction_step(model, inputs, *args, **kwargs)
+                if self._validation_loss_trace is not None and result[0] is not None:
+                    self._validation_loss_trace.add(find_batch_size(inputs), result[0], self._validation_example_losses)
+                self._validation_example_losses = None
+                return result
+
             def train(self, *args, **kwargs):
                 eval_on_start = self.args.eval_on_start
                 try:
@@ -417,6 +555,10 @@ class ProgressRecorder(TrainerCallback):
                 recorder.close()
                 return result
 
+            def _save_checkpoint(self, *args, **kwargs):
+                report_progress(recorder.directory / f"checkpoint-{self.state.global_step}", "writing training checkpoint")
+                return super()._save_checkpoint(*args, **kwargs)
+
             def compute_loss(self, model, inputs, *args, **kwargs):
                 result = super().compute_loss(model, inputs, *args, **kwargs)
                 if self.is_in_train and model.training:
@@ -425,6 +567,10 @@ class ProgressRecorder(TrainerCallback):
                 return result
 
         return ObservedTrainer
+
+    def on_save(self, args, state, control, **kwargs):
+        if getattr(state, "is_world_process_zero", True):
+            report_progress(self.directory / f"checkpoint-{state.global_step}", "training checkpoint saved locally")
 
     def on_train_begin(self, args, state, control, **kwargs):
         step = state.global_step
@@ -450,7 +596,8 @@ class ProgressRecorder(TrainerCallback):
         if work and backup and self.directory.resolve().parent == (Path(work) / "checkpoints").resolve():
             backup_arm = Path(backup) / "checkpoints" / self.directory.name
         archive_superseded_steps(self.directory, global_step, backup_arm)
-        if self.async_grading and self.config.validation_judge_steps:
+        if (self.async_grading and self.config.validation_judge_steps
+                and os.environ.get("CRSECPO_DEFER_VALIDATION") != "1"):
             from .grade_queue import validation_snapshot_directories
             for destination in validation_snapshot_directories(self.directory):
                 self.submit_grading(destination)
@@ -458,9 +605,7 @@ class ProgressRecorder(TrainerCallback):
     def submit_grading(self, destination):
         if destination in self.pending:
             return
-        step_dir = destination.parent
-        metrics = step_dir / "metrics.json"
-        if metrics.exists() and json.loads(metrics.read_text()).get("adapter_sha256") == destination.name:
+        if completed_validation_report(destination):
             return
         if queue := os.environ.get("CRSECPO_VALIDATION_GRADE_QUEUE"):
             from .grade_queue import submit
@@ -522,14 +667,20 @@ class ProgressRecorder(TrainerCallback):
         previous.update({key: value if math.isfinite(value) else None for key, value in logs.items()
                          if isinstance(value, (int, float))})
         atomic_write_json(path, previous)
+        if "eval_loss" in logs:
+            report_progress(self.directory, f"step {state.global_step} validation loss saved ({logs['eval_loss']})")
 
     def on_evaluate(self, args, state, control, model=None, processing_class=None, **kwargs):
         step = state.global_step
         interval = self.config.validation_judge_steps
         if not self.candidates or not interval or step == 0 or (step % interval and step != state.max_steps):
             return
+        if os.environ.get("CRSECPO_DEFER_VALIDATION") == "1":
+            return
         config = self.config.validation_judge_config
         spec = ModelSpec.from_training_config(self.config)
+        step_dir = self.directory / "validation" / f"step-{step:06}"
+        report_progress(step_dir, f"starting validation for {len(self.candidates)} prompts; fingerprinting the adapter")
         if self.validation_prompt_cache is None or self.validation_prompt_cache.tokenizer is not processing_class:
             self.validation_prompt_cache = ValidationPromptCache(processing_class)
         adaptive = getattr(self.config, "validation_adaptive_batching", False)
@@ -539,11 +690,12 @@ class ProgressRecorder(TrainerCallback):
                                   prompt_cache=self.validation_prompt_cache,
                                   verify_batching=getattr(self.config, "validation_verify_batching", False),
                                   length_bucketing=getattr(self.config, "validation_length_bucketing", False),
-                                  adaptive_batching=adaptive, previous_lengths=previous_lengths)
-        step_dir = self.directory / "validation" / f"step-{step:06}"
+                                  adaptive_batching=adaptive, previous_lengths=previous_lengths,
+                                  progress_path=step_dir)
         snapshot = policy.fingerprint["validation_adapter_sha256"]
         destination = step_dir / snapshot
         if self.async_grading and has_stored_jsonl(destination / "validation_answers.json"):
+            report_progress(step_dir, "answer snapshot already saved; reusing it for grading")
             self.submit_grading(destination)
             return
         python_state, numpy_state = random.getstate(), np.random.get_state()
@@ -571,6 +723,8 @@ class ProgressRecorder(TrainerCallback):
         if policy.observed_lengths:
             atomic_write_json(destination / "length_hints.json", policy.observed_lengths)
         if self.async_grading:
+            report_progress(step_dir, "answer snapshot saved; submitting background grading")
             self.submit_grading(destination)
         else:
             write_validation_counts(destination, report)
+            report_progress(step_dir, "validation generation and grading saved")

@@ -44,7 +44,7 @@ python -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
 echo "== Stage 4: safety evaluation on test =="
 
 # Each checkpoint can take tens of minutes, so mirror the journals to the Drive
-# backup every 2 min (and on exit), not just after each checkpoint -- a disconnect
+# backup periodically (and on exit), not just after each checkpoint -- a disconnect
 # mid-checkpoint then loses little. The eval is journaled, so the resumed run
 # replays completed generations/grades.
 SYNC_PID="" EVAL_PID="" EVAL_SOCKET="" EVAL_WORKER_DIR="" JUDGE_CACHE_DIR="" GRADE_PID="" GRADE_QUEUE=""
@@ -105,6 +105,10 @@ cleanup_evaluation() {
            cmp -s "$local_out/protocol.json" "$backup_out/protocol.json" &&
            cmp -s "$local_out/results.jsonl" "$backup_out/results.jsonl" &&
            cmp -s "$CFG_DIR/eval_${ck}.applied.json" "$DRIVE_BACKUP/configs/eval_${ck}.applied.json"; then
+          python -m secpo.crsecpo.eval_repair retain-mirror "$backup_out.$suffix" "$local_out" || return 1
+          if [ -f "$local_out.history.sqlite3" ]; then
+            rsync -a --checksum "$local_out.history.sqlite3" "$backup_out.history.sqlite3" || return 1
+          fi
           rm -rf "$backup_out.$suffix"
         fi
       done

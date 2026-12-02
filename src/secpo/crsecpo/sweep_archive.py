@@ -18,6 +18,7 @@ from .artifact_versions import _sync_directory, committed_version
 from .eval_archive import (_read_input_values, _result_answers, is_validation_results, validation_input_file,
                            validation_snapshot_input_key, verify_gzip_archive, verify_reference_archive)
 from .sweep_storage import _verified_final_steps
+from .progress import watch
 
 
 _ARMS = ("sft", "dpo", "crsecpo")
@@ -279,7 +280,13 @@ def pack_sweep(root, seed, output):
     if type(seed) is not int or not 0 <= seed < 2**31:
         raise ValueError("Seed must be an integer in [0, 2^31)")
     root = Path(root).resolve(strict=True)
-    runs = [root / f"{label}_{seed}" for label in ("base", "v0", "v1", "v2", "v3", "v4")]
+    original_runs = [root / f"{label}_{seed}" for label in ("base", "v0", "v1", "v2", "v3", "v4")]
+
+    def selected_runs():
+        optional = (root / f"{name}_{seed}" for name in ("v2_controls", "checkpoint_validation"))
+        return original_runs + [path for path in optional if os.path.lexists(path)]
+
+    runs = selected_runs()
     output = Path(output)
     output = output.parent.resolve(strict=True) / output.name
     if any(output.is_relative_to(run) for run in runs) or os.path.lexists(output):
@@ -290,15 +297,19 @@ def pack_sweep(root, seed, output):
         probe = staged.with_name("publish-check")
         _publish(staged, probe)
         probe.unlink()
-        entries = _inventory(root, runs)
-        _require_outputs(runs)
-        _verify_journal_dependencies(root, entries)
-        hashes = _write_archive(staged, root, entries)
-        for run in runs[1:]:
-            _verified_final_steps(run, hash_adapter_file=lambda path: hashes[path.relative_to(root).as_posix()].hex())
-        _verify_archive(staged, entries, hashes)
-        if entries != _inventory(root, runs):
-            raise ValueError("Sweep changed while the archive was being written")
+        # Progress must stay outside the trees whose immutability is being verified.
+        with watch("checking seed export inputs", persist=False):
+            entries = _inventory(root, runs)
+            _require_outputs(original_runs)
+            _verify_journal_dependencies(root, entries)
+        with watch(f"writing {len(entries)} archive members for seed {seed}", persist=False):
+            hashes = _write_archive(staged, root, entries)
+        with watch(f"verifying the completed archive for seed {seed}", persist=False):
+            for run in original_runs[1:]:
+                _verified_final_steps(run, hash_adapter_file=lambda path: hashes[path.relative_to(root).as_posix()].hex())
+            _verify_archive(staged, entries, hashes)
+            if runs != selected_runs() or entries != _inventory(root, runs):
+                raise ValueError("Sweep changed while the archive was being written")
         with staged.open("rb") as handle:
             os.fsync(handle.fileno())
         _publish(staged, output)
@@ -308,10 +319,11 @@ def pack_sweep(root, seed, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="Directory containing the six completed run directories")
+    parser.add_argument("root", type=Path, help="Directory containing the completed original sweep and its additional seed outputs")
     parser.add_argument("seed", type=int)
-    parser.add_argument("output", type=Path, help="New .tar.xz path outside the six runs")
+    parser.add_argument("output", type=Path, help="New .tar.xz path outside the selected runs")
     args = parser.parse_args()
+    os.environ.setdefault("CRSECPO_PROGRESS", "1")
     print(pack_sweep(args.root, args.seed, args.output))
 
 

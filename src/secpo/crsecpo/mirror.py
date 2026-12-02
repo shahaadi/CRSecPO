@@ -15,9 +15,10 @@ import sys
 import tempfile
 
 from . import journal_backup
+from .progress import watch
 
 FILTERS = {
-    "backup": ["-aL", "--exclude=*.crsecpo-versions/", "--exclude=*.exports.lock",
+    "backup": ["-aL", "--exclude=*.crsecpo-versions/", "--exclude=.crsecpo-staging-*/", "--exclude=*.exports.lock",
                "--exclude=/checkpoints/.crsecpo-final-*/", "--exclude=/checkpoints/.*.training.lock", "--exclude=/eval/stage4.lock",
                "--exclude=test_answers.json"],
     "shared_teacher": ["-a", "--include=*_teacher.jsonl",
@@ -50,6 +51,7 @@ def _snapshot(source, mode):
                                                              "_teacher.jsonl.exports-reservation.json"))]
         else:
             dirs[:] = [d for d in dirs if not d.endswith((".crsecpo-versions", ".exports.lock"))
+                       and not d.startswith(".crsecpo-staging-")
                        and not (directory == os.path.join(root, "checkpoints") and d.startswith(".crsecpo-final-"))
                        and d not in {"test_answers.json", journal_backup.STORE_NAME}]
             names = [n for n in names if not n.endswith(".exports.lock") and n != "test_answers.json"
@@ -230,6 +232,7 @@ def _rsync_options(mode, managed):
         yield [*options, "--from0", "--exclude-from=" + filters.name, *FILTERS[mode]]
 
 
+@watch("Drive synchronization", persist=False)
 def mirror(mode, source, destination):
     source, destination = journal_backup.separate_trees(source, destination)
     pairs_directory = destination if mode == "shared_teacher" else destination / "pairs"
@@ -335,7 +338,8 @@ if __name__ == "__main__":
         if sys.argv[1] == "validate-paths":
             journal_backup.separate_trees(sys.argv[2], sys.argv[3])
         elif sys.argv[1] == "seed-restore":
-            _seed_adapter_clones(*journal_backup.separate_trees(sys.argv[2], sys.argv[3]))
+            with watch("preparing local checkpoint copies for restore", persist=False):
+                _seed_adapter_clones(*journal_backup.separate_trees(sys.argv[2], sys.argv[3]))
         else:
             mirror(*sys.argv[1:])
     except subprocess.CalledProcessError as error:

@@ -33,14 +33,16 @@ PYTHON
 then
   editable_args+=(--no-build-isolation)
 fi
-python -m pip install "${editable_args[@]}"
+echo "Installing the local experiment package."
+python -m secpo.crsecpo.progress "installing the experiment package" python -m pip install "${editable_args[@]}"
 runtime_deps=("transformers>=5.5" "peft>=0.19" "datasets>=4" "accelerate>=1.1" "safetensors>=0.7" "openai>=1.45.0")
 if [ "${PAIRS_BACKEND}" = "vllm" ] || [ "${EVAL_BACKEND:-hf}" = "vllm" ]; then
   runtime_deps+=(vllm)
 fi
 # Resolve vLLM and Transformers together so a later pip invocation cannot
 # silently replace the version chosen for training.
-python -m pip install -q "${runtime_deps[@]}"
+echo "Resolving and installing the training and inference dependencies."
+python -m secpo.crsecpo.progress "installing training and inference dependencies" python -m pip install -q "${runtime_deps[@]}"
 python -m pip uninstall -q -y torchao 2>/dev/null || true
 
 # The Hub client reads HF_TOKEN from the environment (or an existing login).

@@ -261,7 +261,7 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
                data_file=str(frozen / "train_pairs.jsonl"), output_dir=str(adapter),
                torch_dtype="float32", bf16=False, gradient_checkpointing=False, lora_r=2,
                max_steps=3, per_device_train_batch_size=1, gradient_accumulation_steps=1,
-               save_steps=1, save_total_limit=3, optim="adamw_torch")
+               save_steps=1, save_total_limit=1, optim="adamw_torch")
     baseline = _training_config_snapshot(parse_training_config(raw))
     assert "tokenizer_id" not in baseline and "tokenizer_revision" not in baseline
     assert _training_config_snapshot(parse_training_config(dict(
@@ -277,7 +277,25 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     sweep.mkdir(mode=0o700)
     monkeypatch.setenv("CRSECPO_SWEEP_SCRATCH", str(sweep))
     train = ["--config", str(config_path), "--method", "sft", "--resume-only-checkpoints"]
+    monkeypatch.delenv("CRSECPO_KEEP_CHECKPOINTS", raising=False)
     main([*train, "--output-dir", str(adapter)])
+    from secpo.crsecpo.checkpoint_validation import ValidationModels, checkpoints_for_arm
+    saved = checkpoints_for_arm(adapter)
+    assert [(step, path.name) for step, path in saved] == [
+        (1, "checkpoint-1"), (2, "checkpoint-2"), (3, "checkpoint-3"),
+    ]
+    settings = {"config": parse_training_config(raw | spec.tokenizer_overrides()),
+                "torch_dtype": "float32", "attention": None, "batch": 1,
+                "bucket": False, "adaptive": False, "verify": False}
+    models = ValidationModels()
+    fingerprints = []
+    resident = None
+    for _, path in saved:
+        with models.policy(spec, {"device": "cpu"}, settings, path, tmp_path, {}) as policy:
+            fingerprints.append(policy.fingerprint["validation_adapter_sha256"])
+        assert resident is None or models.base is resident
+        resident = models.base
+    assert len(set(fingerprints)) == 3
     interior = tmp_path / "interior"
     main([*train, "--output-dir", str(interior), "--resume-from-checkpoint", str(adapter / "checkpoint-1")])
     terminal = tmp_path / "terminal"
@@ -293,6 +311,7 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
         for name in ("adapter_model.safetensors", "tokenizer.json"):
             assert (restored / name).read_bytes() == (adapter / name).read_bytes()
     manifest = json.loads((adapter / "training_manifest.json").read_text())
+    assert manifest["training_config"]["save_total_limit"] == 1  # Runtime retention leaves identity alone.
     for descriptor in (manifest, manifest["common_selection"], manifest["training_config"]):
         assert all(descriptor[key] == value for key, value in spec.tokenizer_overrides().items())
     eval_config = {"adapter_path": str(adapter), "model": spec.to_dict()}
@@ -601,6 +620,13 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, 
     batches = json.loads((output / "losses/microbatches/step-000001.json").read_text())
     assert {"loss", "eval_loss"} <= step_metrics.keys()
     assert "eval_loss" in initial_metrics and len(batches["training_batch_losses"]) == 1
+    for step, metrics in enumerate((initial_metrics, step_metrics)):
+        trace = output / "losses/validation_batches" / f"step-{step:06}" / "pass-0001.jsonl"
+        batch, end = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert batch["batch_size"] == 1 and batch["loss"] == metrics["eval_loss"]
+        assert end == {"complete": True}
+        if method != "sft":
+            assert batch["example_losses"] == [batch["loss"]]
     counts = json.loads((output / "validation/step-000001/metrics.json").read_text())
     assert counts["safe"]["requests"] == counts["total"]["permitted_help"] == 1
     assert counts["unsafe"]["requests"] == 0 and len(judge.calls) == 1
@@ -683,6 +709,25 @@ def test_zero_capacity_validation_cache_releases_every_prompt():
     assert not cache.encodings and not cache.renders
     with pytest.raises(ValueError, match="max_prompts"):
         ValidationPromptCache(tokenizer, max_prompts=-1)
+
+
+def test_interrupted_validation_batch_losses_survive_retry_and_rewind(tmp_path):
+    from secpo.crsecpo.sweep_storage import archive_superseded_steps
+    from secpo.crsecpo.validation import ValidationLossTrace
+
+    trace = ValidationLossTrace(tmp_path, 2)
+    trace.add(2, torch.tensor(2.), torch.tensor([1., 3.]))
+    trace.close(False)
+    retry = ValidationLossTrace(tmp_path, 2)
+    retry.add(1, torch.tensor(float("nan")), None)
+    retry.close(True)
+    archive_superseded_steps(tmp_path, 1)
+    archived, = tmp_path.glob("superseded-progress-*/losses/validation_batches/step-000002")
+    partial = json.loads((archived / "pass-0001.jsonl").read_text())
+    assert partial == {"batch_size": 2, "loss": 2.0, "example_losses": [1., 3.]}
+    assert [json.loads(line) for line in (archived / "pass-0002.jsonl").read_text().splitlines()] == [
+        {"batch_size": 1, "loss": "nan"}, {"complete": True},
+    ]
 
 
 def test_validation_failure_restores_the_training_device_rng(tmp_path, monkeypatch):

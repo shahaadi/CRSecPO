@@ -23,6 +23,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
 
+from .progress import report as report_progress, watch
 from .json_io import atomic_write_json, atomic_write_jsonl, jsonl_objects, sha256
 
 from ..data import BenignReferenceCollator, PreferenceSchemaError, iter_json_records, validate_preference_record
@@ -353,6 +354,8 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
                 errors.append(str(error))
             else:
                 rows.append(row if _columns is None else _validated_row(row, _columns))
+            if len(seen) % 256 == 0:
+                report_progress(path, f"checked {len(seen)} training pairs for {method}")
     if not seen:
         raise PreferenceSchemaError("training pair file is empty")
     if errors:
@@ -468,6 +471,8 @@ def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fract
                 except PreferenceSchemaError as error:
                     entry.update(status="excluded", reason=str(error))
                 audit.append(entry)
+                if len(audit) % 256 == 0:
+                    report_progress(source, f"checked {len(audit)} pairs for freezing, {len(eligible)} fit")
     finally:
         if close := getattr(collator, "close", None):
             close()
@@ -570,6 +575,9 @@ def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidat
 
     set_seed(config.seed)
     training_args = _build_training_arguments(config)
+    if os.environ.get("CRSECPO_KEEP_CHECKPOINTS", "1") == "1":
+        # Retention is operational, not a change to the saved training identity.
+        training_args.save_total_limit = None
     if training_args.world_size != 1 or training_args.n_gpu > 1:
         raise ValueError("the fixed-batch CRSecPO protocol requires one process and at most one GPU")
     policy = _load_policy(config)
@@ -992,6 +1000,7 @@ def _record_run(config, manifest, *, prepare_only, resume_from_checkpoint=None, 
         _write_manifest_once(Path(manifest_path).expanduser(), manifest)
 
 
+@watch("training and data preparation")
 def main(argv: Sequence[str] | None = None) -> None:
     from ..training_cli import load_training_config, _load_tokenizer
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1051,8 +1060,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     config = load_training_config(args.config)
     config = replace(config, output_dir=args.output_dir or str(Path(config.output_dir) / args.method),
                      data_file=args.data_file or config.data_file)
+    report_progress(config.output_dir, "loading the pinned tokenizer")
     tokenizer = _load_tokenizer(config)
     if args.freeze_pairs:
+        report_progress(config.output_dir, "checking pair lengths and freezing the training selection")
         print(json.dumps(freeze_pairs(config, tokenizer=tokenizer, output_dir=args.output_dir,
                                       pair_limit=args.pair_limit, benign_fraction=args.benign_fraction,
                                       replace_existing=args.replace_frozen_selection), indent=2))
@@ -1067,6 +1078,7 @@ def _run_method(config, args, tokenizer):
     if args.prepare_only:
         _record_run(config, _comparison_manifest(config, args.method, tokenizer), **record_options)
         return
+    report_progress(config.output_dir, f"preparing training and validation inputs for {args.method}")
     prepared = _trainer_inputs(config, args.method, tokenizer, require_selection=True)
     manifest = prepared[-1]
     with closing(prepared[3]):
@@ -1074,6 +1086,7 @@ def _run_method(config, args, tokenizer):
         if args.resume_from_checkpoint and _publish_terminal_checkpoint(
                 args.resume_from_checkpoint, config, manifest, tokenizer, prepared[2]):
             return
+        report_progress(config.output_dir, f"loading the base and building the {args.method} trainer")
         trainer, tokenizer, _ = _build_prepared_trainer(
             config, args.method, tokenizer, *prepared, resume_only_checkpoints=args.resume_only_checkpoints)
         del prepared
@@ -1089,7 +1102,9 @@ def _run_method(config, args, tokenizer):
                         state.best_model_checkpoint = str(best_path)
 
                 trainer.add_callback(RestoreBestPath())
+        report_progress(config.output_dir, f"starting {args.method} optimizer updates")
         trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
+        report_progress(config.output_dir, "optimizer updates complete, publishing final adapter")
         from .tokenizer_export import final_tokenizer
         if trainer.is_world_process_zero():
             output = Path(config.output_dir)

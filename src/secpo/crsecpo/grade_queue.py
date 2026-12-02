@@ -9,8 +9,10 @@ import time
 import uuid
 
 from .collection_exports import lock_data_paths
-from .evaluation import _backend_from_config, _verify_protocol, grade_deferred_evaluation, write_validation_counts
+from .evaluation import (_backend_from_config, _verify_protocol, completed_validation_report,
+                         grade_deferred_evaluation, write_validation_counts)
 from .json_io import atomic_write_json
+from .progress import report as report_progress, watch
 
 
 def submit(queue, destination, config, *, validation=False):
@@ -29,8 +31,7 @@ def validation_snapshot_directories(arm):
 
 def submit_validation_arm(queue, arm, config):
     for destination in validation_snapshot_directories(arm):
-        metrics = destination.parent / "metrics.json"
-        if not metrics.is_file() or json.loads(metrics.read_text()).get("adapter_sha256") != destination.name:
+        if not completed_validation_report(destination):
             submit(queue, destination, config, validation=True)
 
 
@@ -59,17 +60,15 @@ def _drain(queue, parent, poll_interval):
         if parent is not None and os.getppid() != parent:
             raise RuntimeError("judge queue owner exited before draining")
         jobs = sorted(queue.glob("*.job"))
-        for job in jobs:
+        for position, job in enumerate(jobs, 1):
             if parent is not None and os.getppid() != parent:
                 raise RuntimeError("judge queue owner exited before draining")
             record = json.loads(job.read_text())
             destination = Path(record["destination"])
             validation = record["validation"]
-            if validation:
-                metrics = destination.parent / "metrics.json"
-                if metrics.is_file() and json.loads(metrics.read_text()).get("adapter_sha256") == destination.name:
-                    job.unlink()
-                    continue
+            if validation and completed_validation_report(destination):
+                job.unlink()
+                continue
             config = record["config"]
             if config.get("judge_model", {}).get("provider") != "openai":
                 raise ValueError("the background worker accepts only API judges")
@@ -93,7 +92,10 @@ def _drain(queue, parent, poll_interval):
                     else:
                         os.environ["CRSECPO_JUDGE_CACHE"] = original_cache
                 backend_key = key
-            report = grade_deferred_evaluation(destination, backend, validation=validation)
+            with watch("grading saved answers"):
+                split = "validation" if validation else "test"
+                report_progress(destination, f"grading saved {split} answers, {len(jobs) - position} more jobs queued")
+                report = grade_deferred_evaluation(destination, backend, validation=validation)
             if validation:
                 write_validation_counts(destination, report)
                 job.unlink()
@@ -101,6 +103,7 @@ def _drain(queue, parent, poll_interval):
                 done = job.with_suffix(".graded")
                 job.replace(done)
                 _finish_test_job(done)
+            report_progress(destination, "saved grades and metrics")
         if finished:
             (queue / "drained").touch()
             return

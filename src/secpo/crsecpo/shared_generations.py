@@ -15,6 +15,7 @@ from .artifact_versions import logical_artifact_path
 from .inference import JournalStateError, RecordedGenerationError
 from .json_io import _journal_read_lock, _open_jsonl, has_chunked_journal, has_stored_jsonl, iter_jsonl, jsonl_objects
 from .prompts import digest
+from .response_history import observations
 
 
 def candidate_table_path(ordinary_journal):
@@ -280,6 +281,15 @@ def iter_expanded_generations(rows, export_path):
         yield from _expand_rows(rows, source, manifests, journals, candidates, needed, needed_candidates)
 
 
+def _saved_attempts(history):
+    for saved in reversed(history):
+        entry = _SharedRecords.load(saved)
+        yield entry
+        if "response_history" in entry:
+            for attempt in observations(entry):
+                yield {"request": entry["request"], **attempt}
+
+
 def _expand_rows(rows, source, manifests, journals, candidates, needed, needed_candidates):
     from .pairs import _completion, _sample
 
@@ -319,8 +329,7 @@ def _expand_rows(rows, source, manifests, journals, candidates, needed, needed_c
             needed[path][key] -= 1
             if not needed[path][key]:
                 del journals[path][key]
-            for saved in reversed(history):
-                entry = _SharedRecords.load(saved)
+            for entry in _saved_attempts(history):
                 request = entry.get("request")
                 if not isinstance(request, dict) or request.get("kind") != kind:
                     raise ValueError(f"missing or invalid shared {kind} request {key}")

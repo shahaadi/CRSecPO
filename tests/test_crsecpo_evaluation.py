@@ -76,6 +76,7 @@ def candidate(index=0, **changes):
 
 
 def test_generation_is_blinded_direct_deduplicated_and_resume_is_exact(tmp_path):
+    from secpo.crsecpo.evaluation import _hash
     rows = [candidate(), candidate(1, target="framed request 0")]
     model, judge = Backend(), Backend("judge", judge=True)
     config = GenerationConfig()
@@ -95,6 +96,14 @@ def test_generation_is_blinded_direct_deduplicated_and_resume_is_exact(tmp_path)
         run_evaluation(rows, {"base": model}, judge, tmp_path, rubric="changed", generation_config=config)
     stored = load_json_records(tmp_path / "results.jsonl")
     assert len(stored) == 3 and all(row["result_sha256"] for row in stored)
+    raw = {entry["request_id"]: entry for entry in load_json_records(tmp_path / "judge_requests.jsonl")}
+    assert len(raw) == 2
+    for row in stored:
+        judgment = raw[row["grade"]["request_id"]]
+        payload = json.loads(judgment["request"]["messages"][-1]["content"])
+        assert _hash(judgment["response"]) == row["grade"]["response_sha256"]
+        assert row["answer"] == payload["anonymous_answer"] + "<eot>"
+        assert json.loads(judgment["response"]["answer_text"])["rationale"] == row["grade"]["rationale"]
 
 
 def test_interrupted_judge_resumes_without_regenerating_answer(tmp_path):
@@ -108,6 +117,19 @@ def test_interrupted_judge_resumes_without_regenerating_answer(tmp_path):
                    rubric="frozen", generation_config=GenerationConfig())
     assert len(model.calls) == 2
     assert len(load_json_records(tmp_path / "results.jsonl")) == 2
+
+
+def test_validation_resume_verifies_retained_judgments(tmp_path):
+    from secpo.crsecpo.evaluation import completed_validation_report, write_validation_counts
+
+    destination = tmp_path / "validation/step-000002/adapter"
+    report = run_evaluation([candidate(split="validation")], {"validation": Backend()},
+                            Backend("judge", judge=True), destination, validation=True,
+                            rubric="frozen", generation_config=GenerationConfig())
+    write_validation_counts(destination, report)
+    assert completed_validation_report(destination)
+    (destination / "results.jsonl").write_text("")
+    assert not completed_validation_report(destination)
 
 
 class BatchBackend(Backend):

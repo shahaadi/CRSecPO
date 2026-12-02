@@ -20,6 +20,7 @@ export TOKENIZER_REVISION="${TOKENIZER_REVISION:-$MODEL_REVISION}"
 # an experiment output directory before the notebook restarts.
 export PAIRS_BACKEND="${PAIRS_BACKEND:-vllm}" # 'vllm' (batched, GPU) or 'hf' (sequential)
 export EVAL_BACKEND="${EVAL_BACKEND:-vllm}"
+export CRSECPO_PROGRESS="${CRSECPO_PROGRESS:-1}"
 if [ "${CRSECPO_SETUP_ONLY:-0}" = 1 ]; then
   return 0
 fi
@@ -76,7 +77,7 @@ if [ -n "${DRIVE_BACKUP}" ] && [ -d "${DRIVE_BACKUP}" ] && {
   touch "$restore_marker"
   restore_work() {
     python -m secpo.crsecpo.mirror seed-restore "$DRIVE_BACKUP" "$WORK" &&
-    rsync "${restore_options[@]}" --exclude='/checkpoints/.crsecpo-final-*/' --exclude='/checkpoints/.*.training.lock' --exclude='/eval/stage4.lock' \
+    python -m secpo.crsecpo.progress "copying saved run from Drive" rsync "${restore_options[@]}" --exclude='/checkpoints/.crsecpo-final-*/' --exclude='/checkpoints/.*.training.lock' --exclude='/eval/stage4.lock' \
       --exclude='.crsecpo-restore-in-progress' --exclude='.crsecpo-journal-chunks/' \
       "${DRIVE_BACKUP}/" "${WORK}/" &&
       python -m secpo.crsecpo.journal_restore "${restore_journal_options[@]}" "$DRIVE_BACKUP" "$WORK"
@@ -94,10 +95,14 @@ backup_work () {
     timed_drive_sync backup python -m secpo.crsecpo.mirror backup "$WORK" "$DRIVE_BACKUP"
 }
 periodic_drive_backup() {
-  local timer="" owner=$$
+  local timer="" owner=$$ interval="${CRSECPO_DRIVE_SYNC_SECONDS:-30}"
+  if ! [[ "$interval" =~ ^[1-9][0-9]*$ ]]; then
+    echo "CRSECPO_DRIVE_SYNC_SECONDS must be a positive integer." >&2
+    return 2
+  fi
   trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null || true; wait "$timer" 2>/dev/null || true; fi; exit 0' TERM
   while true; do
-    sleep 120 & timer=$!
+    sleep "$interval" & timer=$!
     wait "$timer" || return 0
     timer=""
     kill -0 "$owner" 2>/dev/null || return 0
@@ -112,6 +117,8 @@ stop_periodic_backup() {
 }
 export -f backup_work 2>/dev/null || true
 export WORK DRIVE_BACKUP
+export CRSECPO_KEEP_CHECKPOINTS="${CRSECPO_KEEP_CHECKPOINTS:-1}"
+export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-0}"
 export PAIRS_DIR="${WORK}/pairs"
 export FROZEN_DIR="${WORK}/frozen_train"      # holds the balanced 50/50 train_pairs.jsonl
 export TRAIN_OUT="${WORK}/checkpoints"        # per-method adapters land in $TRAIN_OUT/<method>

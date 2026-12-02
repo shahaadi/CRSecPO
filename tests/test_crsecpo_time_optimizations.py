@@ -1010,7 +1010,7 @@ def test_validation_hint_lookup_checks_only_the_previous_step_and_handles_gaps(t
     assert _previous_validation_lengths(tmp_path, 1) == {}
 
 
-def test_validation_uses_previous_decode_lengths_but_keeps_output_order(monkeypatch):
+def test_validation_uses_previous_decode_lengths_but_keeps_output_order(monkeypatch, tmp_path):
     from secpo.crsecpo import validation
     from secpo.crsecpo.evaluation import _request
     from secpo.crsecpo.inference import GenerationConfig, ModelSpec
@@ -1053,6 +1053,36 @@ def test_validation_uses_previous_decode_lengths_but_keeps_output_order(monkeypa
     outputs = policy.generate_many(requests)
     assert model.calls == [[3, 5], [3], [5], [4, 6]]
     assert [answer["generated_token_ids"] for answer in outputs] == [[token, 2] for token in (13, 14, 15, 16)]
+    assert policy.observed_lengths == {"0": 2, "1": 2, "2": 2, "3": 2}
+
+    from secpo.crsecpo.inference import JournalBackend
+
+    policy._batch_verified = policy._mixed_verified = None
+    policy._verified_size = 0
+    original_generate = model.generate
+
+    def interrupt_second_batch(input_ids, attention_mask, **kwargs):
+        if input_ids.shape[0] == 2 and attention_mask[0].sum() == 3:
+            raise KeyboardInterrupt()
+        return original_generate(input_ids, attention_mask, **kwargs)
+
+    model.calls.clear()
+    path = tmp_path / "generation_fixture.jsonl"
+    journal = JournalBackend(policy, path)
+    with monkeypatch.context() as interruption:
+        interruption.setattr(model, "generate", interrupt_second_batch)
+        with pytest.raises(KeyboardInterrupt):
+            journal.fill_answers(requests, backend=policy, usable=lambda r: r["finish_reason"] == "stop")
+    assert model.calls == [[3, 5], [3], [5]]
+    journal = JournalBackend(policy, path)
+    assert [journal.completed(req) for req in requests] == [outputs[0], None, outputs[2], None]
+    model.calls.clear()
+    policy.observed_lengths.clear()
+    journal.fill_answers(requests, backend=policy, usable=lambda r: r["finish_reason"] == "stop")
+    assert model.calls == [[4, 6]]
+    assert [journal.completed(req) for req in requests] == outputs
+    from secpo.crsecpo.evaluation import _compact_completions
+    _compact_completions(journal, requests, None, defer_grading=True)
     assert policy.observed_lengths == {"0": 2, "1": 2, "2": 2, "3": 2}
 
 

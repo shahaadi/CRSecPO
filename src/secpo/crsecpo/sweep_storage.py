@@ -24,6 +24,7 @@ from .artifact_versions import (VERSION_SUFFIX, _fingerprint, committed_version,
 from .collection_exports import collection_export_hashes, lock_data_paths
 from .eval_archive import (is_validation_results, validation_archive_inputs, validation_input_file,
                            verify_gzip_archive, verify_reference_archive, write_reference_archive)
+from .progress import watch
 from .json_io import copy_jsonl_bytes, sha256, stage_file
 from .journal_backup import (STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup, is_active_journal, journal_lock,
                              manifest_path, mirror_lock, publish_journal, retire_chunk_backup, separate_trees)
@@ -167,7 +168,7 @@ def archive_superseded_steps(arm, global_step, backup_arm=None):
         roots.append(Path(backup_arm))
     archive_name = None
     for root in roots:
-        for category in ("losses/microbatches", "losses/optimizer_steps", "validation"):
+        for category in ("losses/microbatches", "losses/optimizer_steps", "losses/validation_batches", "validation"):
             for path in (root / category).glob("step-*"):
                 match = re.fullmatch(r"step-([0-9]+)", path.stem)
                 if match is None or int(match[1]) <= global_step:
@@ -255,10 +256,10 @@ def archive_journals(root, backup=None, *, heldout_only=False, repack_validation
     paths = set()
     validation_rows = set()
     if repack_validation:
-        scopes = [_public_artifacts(root / "checkpoints", repack=True)]
+        scopes = [_public_artifacts(root / scope, repack=True) for scope in ("checkpoints", "eval")]
     elif heldout_only:
         scopes = []
-        for arm in ("base", "sft", "dpo", "crsecpo"):
+        for arm in ("base", "sft", "dpo", "crsecpo", "v0", "v1", "v3", "v4"):
             parent = root / "eval" / arm
             scopes.extend((parent.glob("*.json*"), (parent / STORE_NAME).glob("*/manifest.json")))
     else:
@@ -277,7 +278,7 @@ def archive_journals(root, backup=None, *, heldout_only=False, repack_validation
                 continue
             if repack_validation and not is_validation_results(path.with_name("results.jsonl")):
                 continue
-            if (not repack_validation and relative.parts[0] == "checkpoints" and path.name in ("results.jsonl", "results.jsonl.gz")
+            if (not repack_validation and path.name in ("results.jsonl", "results.jsonl.gz")
                     and is_validation_results(path.with_name("results.jsonl"))
                     and (path.parent / "summary.json").is_file()):
                 validation_rows.add(path.with_name("results.jsonl"))
@@ -1018,4 +1019,6 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The file tree must stay stable during archive and verified eviction.
+    with watch(f"checkpoint storage {sys.argv[1] if len(sys.argv) > 1 else ''}", persist=False):
+        raise SystemExit(main())

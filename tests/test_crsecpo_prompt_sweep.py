@@ -107,6 +107,11 @@ def test_runner_skips_used_seed_and_resumes_only_unfinished_variants(tmp_path, d
         '[ -f "$1/base_${SEED}/sweep_complete" ]\n'
         'for variant in v0 v1 v2 v3 v4; do [ -f "$1/${variant}_${SEED}/storage_finalized" ]; done\n'
         'printf "%s\n" "$WORK" >> "$CONTROLS_CALLS"\n')
+    (scripts / "07_validate_checkpoints.sh").write_text(
+        'set -eu\n'
+        '[ -f "$1/base_${SEED}/sweep_complete" ]\n'
+        '[ "$(tail -n 1 "$CONTROLS_CALLS")" = "$1/v2_controls_${SEED}" ]\n'
+        'printf "%s\n" "$WORK" >> "$VALIDATION_CALLS"\n')
     (scripts / "config.sh").write_text("""
 if [[ "$WORK" == */drive/* ]]; then
   DRIVE_BACKUP="$WORK"
@@ -158,9 +163,12 @@ backup_work() {
     local = tmp_path / "local" / "crsecpo_out" if drive_mode else root
     log = tmp_path / "calls"
     controls_calls = tmp_path / "controls-calls"
+    validation_calls = tmp_path / "validation-calls"
     (root / "v4_12").mkdir(parents=True)
     env = {**os.environ, "OPENAI_JUDGE_MODEL": "", "WORK": str(root),
            "CRSECPO_V2_CONTROLS": "1", "CONTROLS_CALLS": str(controls_calls),
+           "CRSECPO_KEEP_CHECKPOINTS": "0", "CRSECPO_DEFER_VALIDATION": "1",
+           "VALIDATION_CALLS": str(validation_calls),
            "SWEEP_LOCAL_ROOT": str(local), "CALLS": str(log), "CACHE_PATHS": str(tmp_path / "cache-paths"),
            "PYTHONPATH": os.pathsep.join((str(fake), str(original.parents[2] / "src"))),
            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
@@ -175,7 +183,7 @@ backup_work() {
     interrupted = subprocess.run(["bash", runner], env={**env, "FAIL_VARIANT": "v2"},
                                  capture_output=True, text=True, timeout=30)
     assert interrupted.returncode == 42, interrupted.stderr
-    assert not controls_calls.exists()
+    assert not controls_calls.exists() and not validation_calls.exists()
     before_resume = (tmp_path / "cache-paths").read_text().splitlines()
     assert len(set(before_resume)) == 1 and not Path(before_resume[0]).parent.exists()
     assert "Experiment seed: 34" in interrupted.stdout
@@ -204,6 +212,7 @@ backup_work() {
 
     subprocess.run(["bash", runner, "--resume", "34"], env=env, check=True, capture_output=True, timeout=30)
     assert controls_calls.read_text().splitlines() == [str(root / "v2_controls_34")]
+    assert validation_calls.read_text().splitlines() == [str(root / "checkpoint_validation_34")]
     after_resume = (tmp_path / "cache-paths").read_text().splitlines()[len(before_resume):]
     assert len(set(after_resume)) == 1 and after_resume[0] != before_resume[0]
     assert not Path(after_resume[0]).parent.exists()
@@ -214,6 +223,7 @@ backup_work() {
                                    env={**env, "OPENAI_API_KEY": ""}, capture_output=True, text=True, timeout=30)
         assert completed.returncode == 0 and "Checking the v2-pair controls" in completed.stdout
         assert len(controls_calls.read_text().splitlines()) == 2
+        assert len(validation_calls.read_text().splitlines()) == 2
     calls = [line.split() for line in log.read_text().splitlines()]
     assert not any(call[0] == "00_setup.sh" for call in calls)
     assert [call for call in calls if call[-1] == "--ordinary-only"] == [
@@ -300,9 +310,9 @@ if [ "$1" = - ]; then cat >> "$PY_LOG"; fi
     assert "Restart the Colab session" in result.stdout
     assert set(work.iterdir()) == {previous}
     calls = log.read_text()
-    deps = next(line for line in calls.splitlines() if line.startswith("-m pip install -q transformers"))
+    deps = next(line for line in calls.splitlines() if "-m pip install -q transformers" in line)
     assert {"vllm", "openai>=1.45.0", "peft>=0.19"} <= set(deps.split())
-    editable, = [line.split() for line in calls.splitlines() if line.startswith("-m pip install -q -e ")]
+    editable, = [line.split() for line in calls.splitlines() if "-m pip install -q -e " in line]
     assert {"--no-deps", "--no-build-isolation"} <= set(editable)
     assert "--upgrade pip" not in calls
     assert "-m pip uninstall -q -y torchao" in calls
@@ -629,6 +639,11 @@ def test_shared_exports_can_pin_different_successes_for_one_request(tmp_path):
     atomic_write_jsonl((dict(sample, status="ok", attempt=i) for i, sample in enumerate(samples, 1)), journal)
     stored = [compact_answer(record, journal, export) for record in (first, later)]
     assert expand_generations(stored, export) == [first, later]
+    from secpo.crsecpo.response_history import compact_attempts
+
+    attempts = [dict(sample, status="ok") for sample in samples]
+    atomic_write_jsonl([compact_attempts(attempts[-1], attempts)], journal)
+    assert expand_generations(stored, export) == [first, later]
 
 
 @pytest.mark.parametrize("backend,budget,context,reserve,expected", [
@@ -740,11 +755,15 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     (base / f"rejections_ready_{REJECTED_PROMPT_VERSION}").touch()
     (root / "v0_42/example").write_text("original")
     shutil.copytree(root / "v0_42", local / "v0_42")
+    checkpoint_dir = root / "v0_42/checkpoints/sft/checkpoint-2"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "retained").write_text("fixture checkpoint")
+    shutil.copytree(checkpoint_dir, local / "v0_42/checkpoints/sft/checkpoint-2")
     receipt = root / "v0_42/adapter_cleanup_complete"
     initial = receipt.stat().st_mtime_ns
     script = Path(__file__).resolve().parents[1] / "scripts/experiment/run_prompt_sweep.sh"
     env = {**os.environ, "WORK": str(root), "SWEEP_LOCAL_ROOT": str(local), "OPENAI_API_KEY": "",
-           "CRSECPO_V2_CONTROLS": "0",
+           "CRSECPO_V2_CONTROLS": "0", "CRSECPO_DEFER_VALIDATION": "0",
            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
 
     def resume():
@@ -763,6 +782,7 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     assert resume().returncode == 0
     assert not (local / "v0_42").exists()
     assert receipt.stat().st_mtime_ns == initial
+    assert (checkpoint_dir / "retained").read_text() == "fixture checkpoint"
 
 
 def test_hosted_eval_budgets_survive_interrupted_applied_config_and_warm_write(tmp_path):

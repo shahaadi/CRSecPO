@@ -10,6 +10,7 @@ import shutil
 import tempfile
 
 from .aggregate_results import checkpoint_result_rows, copy_result_bytes, fallback_result_rows
+from .eval_history import preserve_displaced
 from .evaluation import _hash, _valid_result_hash, _verify_protocol
 from .json_io import atomic_write_json, logical_jsonl_sha256
 
@@ -65,6 +66,7 @@ def prepare(out, config, *, fresh_grades=False, retry_unfinished_generations=Fal
         # The original is still authoritative. Only discard derived staging
         # after verifying it can be rebuilt and the source or config changed.
         _verified_results(out)
+        preserve_displaced(stage, out, out)
         shutil.rmtree(stage)
     atomic_write_json(receipt, identity)
     return retry_unfinished_generations
@@ -89,6 +91,7 @@ def recover(out, applied):
     if source is not None:
         _set_applied(applied, source["config"])
     if previous.is_dir():
+        preserve_displaced(previous, out, out)
         shutil.rmtree(previous)
     receipt.unlink(missing_ok=True)
 
@@ -110,7 +113,7 @@ def publish(out, applied):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "publish", "recover", "record"))
+    parser.add_argument("action", choices=("prepare", "publish", "recover", "record", "retain-mirror"))
     parser.add_argument("out", type=Path)
     parser.add_argument("config", type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -122,5 +125,8 @@ if __name__ == "__main__":
                         retry_unfinished_generations=args.retry_unfinished_generations)
         if args.retry_unfinished_generations:
             print(int(retry))
+    elif args.action == "retain-mirror":
+        # The remote staging tree can contain work from an interrupted runtime.
+        preserve_displaced(args.out, args.config, args.config)
     else:
         {"publish": publish, "recover": recover, "record": record}[args.action](args.out, args.config)

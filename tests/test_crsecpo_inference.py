@@ -284,6 +284,11 @@ def test_compacted_retry_preserves_successes_and_owns_new_response(tmp_path, ind
     assert journal.completed(requests[1]) == replay.completed(requests[1])
     assert replay.completed(requests[1])["generated_token_ids"] == [5]
     assert list(replay.attempt_counts.values()) == [1, 1]
+    from secpo.crsecpo.response_history import iter_response_attempts
+    history = list(iter_response_attempts(journal.path))
+    assert [(r["request"]["seed"], r["attempt"], r["response"]["text"]) for r in history] == [
+        (0, 1, "done"), (1, 1, "part"), (1, 2, "repaired"),
+    ]
 
 
 def test_indexed_journal_rejects_same_length_edit_during_replay(tmp_path):
@@ -836,3 +841,20 @@ def test_indexed_publication_reuses_reader_and_returns_independent_objects(tmp_p
                 assert journal(request)["generated_token_ids"] == [1]
             assert not opens
         verify()
+
+
+def test_identical_retries_share_payload_and_survive_archive(tmp_path):
+    import gzip
+    from secpo.crsecpo.response_history import iter_response_attempts
+
+    path = tmp_path / "generation_abcdef.jsonl"
+    response = {"text": "one distinct returned text", "finish_reason": "length"}
+    journal = JournalBackend(None, path, index_offsets=True)
+    journal.fill_answers([{"seed": 7}], backend=lambda _: response, usable=lambda _: False)
+    raw = path.read_bytes()
+    assert raw.count(response["text"].encode()) == 1
+    path.with_name(path.name + ".gz").write_bytes(gzip.compress(raw))
+    path.unlink()
+    attempts = list(iter_response_attempts(path))
+    assert [row["attempt"] for row in attempts] == [1, 2, 3]
+    assert all(row["response"] == response and row["elapsed_seconds"] >= 0 for row in attempts)

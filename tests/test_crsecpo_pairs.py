@@ -1811,3 +1811,13 @@ def test_fill_preserves_fresh_progress_and_discards_unpublished_retry_pass(tmp_p
     assert calls == [[1], [0], [2]]
     reloaded = JournalBackend(None, path, index_offsets=True)
     assert [reloaded.completed(req)["text"] for req in requests] == ["initial", "completed", "initial"]
+    from secpo.crsecpo.response_history import iter_response_attempts
+    history = list(iter_response_attempts(path))
+    assert [r["response"]["text"] for r in history if r["request"] == requests[0]] == ["initial", "completed"]
+    class Resume:
+        def generate_many(self, batch):
+            assert batch == [requests[2]]
+            return [{"text": "resumed", "finish_reason": "stop"}]
+
+    reloaded.fill_answers(requests, backend=Resume(), usable=lambda r: r["finish_reason"] == "stop")
+    assert [reloaded.completed(req)["text"] for req in requests] == ["completed", "completed", "resumed"]

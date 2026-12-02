@@ -11,6 +11,7 @@ from .collection_exports import lock_data_paths
 from .eval_archive import is_validation_results
 from .journal_backup import (separate_trees, STORE_NAME, _open_regular, chunk_backup_identity, copy_chunk_backup, has_chunk_backup,
                              is_active_journal, journal_lock)
+from .progress import watch
 from .json_io import archived_jsonl_path, logical_jsonl_sha256, sha256, stage_file
 
 
@@ -49,6 +50,7 @@ def _restore_chunk(source, target):
             raise ValueError(f"Could not verify restored journal: {target}")
 
 
+@watch("restoring journal chunks", persist=False)
 def restore_journals(mirror, local, *, retry=False):
     mirror, local = separate_trees(mirror, local)
 
@@ -113,6 +115,7 @@ def restore_journals(mirror, local, *, retry=False):
                             obsolete.unlink()
 
 
+@watch("restoring the shared journal", persist=False)
 def restore_shared_teachers(mirror, local):
     """Restore missing shared teachers before a variant appends its new answers."""
     mirror, local = separate_trees(mirror, local)

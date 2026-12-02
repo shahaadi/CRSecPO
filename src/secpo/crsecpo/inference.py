@@ -24,6 +24,8 @@ from .artifact_versions import _sync_directory, copy_version_member, logical_art
 from .collection_exports import (claim_journal_destination, is_claimed_journal, lock_data_paths,
                                  validate_data_path, validate_journal_destination)
 from .prompts import digest
+from .response_history import compact_attempts
+from .progress import enabled as progress_enabled, outcome as progress_outcome, report as report_progress
 
 MAX_BATCH_SUBMISSIONS = 32
 
@@ -329,6 +331,7 @@ class JournalBackend:
         self._project_loaded_response = project_loaded_response
         self.entries = _JournalOffsets(self.path) if index_offsets else {}
         self.attempt_counts = {}
+        self._pending_positions = {}
         self._content_hash = hashlib.sha256()
         # CLI collection holds this lock throughout startup, repair and writing.
         self._external_lock = lock_replacement is not None
@@ -593,6 +596,11 @@ class JournalBackend:
     def _remember(self, row, attempt, *, offset, raw, owned=False):
         request_id = row["request_id"]
         self.attempt_counts[request_id] = attempt
+        if row.get("retry_pending"):
+            if request_id not in self.entries:
+                raise JournalStateError("retry has no initial journal entry")
+            self._pending_positions.setdefault(request_id, []).append((offset, len(raw)))
+            return
         # Keep the first successful sample while retaining all attempts on disk.
         if isinstance(self.entries, _JournalOffsets):
             self.entries.remember(row, offset, raw)
@@ -666,69 +674,134 @@ class JournalBackend:
                 saved.save(digest(request), request)
             pending = saved.offsets.keys()
             batch_size = max(1, batch_size or len(pending))
-            if pending and start_backend is not None:
-                backend = start_backend()
-            for _ in range(MAX_ANSWER_ATTEMPTS):
+            if self._pending_positions:
+                # A disconnect can leave finished retry groups on disk before
+                # their pass publishes its selection. Recover these first.
+                self._replace_answers(set(self._pending_positions))
+            for attempt in range(1, MAX_ANSWER_ATTEMPTS + 1):
                 self._verify_snapshot()
                 with self._indexed_reads():
                     pending = [key for key in pending
                                if (response := self.entries.get(key, {}).get("response")) is None or not usable(response)]
                 if not pending:
                     break
-                # Failed retry passes are discarded as a unit. Fresh, successfully
-                # written batches stay in the journal when a later submission fails.
-                with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as retry_file:
-                    updates = _AnswerSpool(retry_file)
-                    def remember(row):
-                        updates.save(row["request_id"], row)
-
-                    for start in range(0, len(pending), batch_size):
-                        batch = pending[start:start + batch_size]
-                        fresh = [saved[key] for key in batch if key not in self.entries]
-                        retry = [saved[key] for key in batch if key in self.entries]
+                if start_backend is not None:
+                    backend = start_backend()
+                    start_backend = None
+                subbatches = getattr(backend, "generate_subbatches", None)
+                if progress_enabled():
+                    report_progress(self.path, f"generation pass {attempt}/{MAX_ANSWER_ATTEMPTS}, "
+                                    f"{len(pending)}/{len(saved.offsets)} prompts pending")
+                updated_keys = set()
+                for start in range(0, len(pending), batch_size):
+                    batch = pending[start:start + batch_size]
+                    fresh = [saved[key] for key in batch if key not in self.entries]
+                    retry = [saved[key] for key in batch if key in self.entries]
+                    if subbatches is not None:
+                        # The policy groups across this whole submission, including
+                        # length sorting and adaptive splits. Journal only groups it
+                        # has finished verifying, before it launches the next call.
                         if fresh:
-                            self.record_batch(fresh, generate_many, split_on_error=False)
+                            self._record_subbatches(fresh, subbatches, retry=False)
                         if retry:
-                            _, error = self._record_batch_attempt(retry, generate_many, save=remember)
-                            if isinstance(error, BatchEngineUnavailable):
-                                raise error
-                    if updates.offsets:
-                        self._replace_answers(updates)
+                            updated_keys.update(self._record_subbatches(retry, subbatches, retry=True))
+                        continue
+                    if fresh:
+                        self.record_batch(fresh, generate_many, split_on_error=False)
+                    if retry:
+                        rows = []
+                        _, error = self._record_batch_attempt(retry, generate_many, save=rows.append)
+                        # Persist every returned batch before another model call. Selection
+                        # changes only when the entire pass finishes, including after restart.
+                        for row in rows:
+                            row["retry_pending"] = True
+                            updated_keys.add(row["request_id"])
+                        self._append_many(rows)
+                        if isinstance(error, BatchEngineUnavailable):
+                            raise error
+                if updated_keys:
+                    self._replace_answers(updated_keys)
 
-    def _replace_answers(self, updates):
+    def _record_subbatches(self, requests, generate, *, retry):
+        started = time.perf_counter()
+        remaining = set(range(len(requests)))
+        updated = set()
+
+        def commit(items):
+            nonlocal started
+            now = time.perf_counter()
+            rows = []
+            for index, result in items:
+                if type(index) is not int or index not in remaining:
+                    raise JournalStateError("subbatch contains an unknown or repeated request")
+                remaining.remove(index)
+                row, _ = self._result_row(requests[index], result, batch_size=len(items),
+                                          elapsed_seconds=(now - started) / len(items))
+                if retry:
+                    row["retry_pending"] = True
+                    updated.add(row["request_id"])
+                rows.append(row)
+            self._append_many(rows)
+            started = time.perf_counter()
+
+        generate(deepcopy(requests), commit)
+        if remaining:
+            raise JournalStateError("subbatch backend returned before completing its requests")
+        return updated
+
+    def _replace_answers(self, updated_keys):
         with self._path_lock() as (pin, _):
             self._verify_content()
-            replace = set()
+            # New retry records already have offsets. Only legacy multi-attempt
+            # rows need a sequential index pass to recover their full history.
+            duplicates = {key for key, n in self.attempt_counts.items() if n > 1}
+            legacy = {key: [] for key in duplicates
+                      if self.attempt_counts[key] != 1 + len(self._pending_positions.get(key, ()))}
+            changed = {}
+            with self.path.open("rb") as journal:
+                if legacy:
+                    offset = 0
+                    for line in journal:
+                        if line.strip():
+                            key = json.loads(line)["request_id"]
+                            if key in legacy:
+                                legacy[key].append((offset, len(line)))
+                        offset += len(line)
 
-            def compacted_rows():
-                for key, previous in self.entries.items():
-                    row = previous
-                    if key in updates.offsets:
-                        updated = updates[key]
-                        before = previous.get("response")
-                        after = updated.get("response")
-                        if not (before and _has_answer_text(before) and not (after and _has_answer_text(after))):
-                            row = updated
-                            replace.add(key)
-                    yield dict(row, attempt=1)
+                def compacted_rows():
+                    for key, previous in self.entries.items():
+                        if key not in duplicates:
+                            yield previous
+                            continue
+                        records = [] if key in legacy else [previous]
+                        positions = legacy[key] if key in legacy else self._pending_positions[key]
+                        records.extend(json.loads(os.pread(journal.fileno(), size, pos)) for pos, size in positions)
+                        selected = previous
+                        if key in updated_keys:
+                            updated = records[-1]
+                            before, after = previous.get("response"), updated.get("response")
+                            if not (before and _has_answer_text(before) and not (after and _has_answer_text(after))):
+                                selected = updated
+                        row = compact_attempts(selected, records)
+                        if not isinstance(self.entries, _JournalOffsets):
+                            changed[key] = row
+                        yield row
 
-            with temporary_artifacts(self.path.parent, members={"answers.jsonl"}) as stage:
-                staged = stage / "answers.jsonl"
-                atomic_write_jsonl(compacted_rows(), staged)
-                (self._lock_replacement or pin)(staged)
-                content_hash, snapshot, entries = self._staged_state(staged)
-                self._verify_snapshot()
-                os.replace(staged, self.path)
-                self._snapshot, self._content_hash = snapshot, content_hash
-                if entries is not None:
-                    self.entries = entries
-                else:
-                    for key in replace:
-                        self.entries[key] = updates[key]
-                    for row in self.entries.values():
-                        row["attempt"] = 1
-                self.attempt_counts.update((key, 1) for key in self.entries)
-                _sync_directory(self.path.parent)
+                with temporary_artifacts(self.path.parent, members={"answers.jsonl"}) as stage:
+                    staged = stage / "answers.jsonl"
+                    atomic_write_jsonl(compacted_rows(), staged)
+                    (self._lock_replacement or pin)(staged)
+                    content_hash, snapshot, entries = self._staged_state(staged)
+                    self._verify_snapshot()
+                    os.replace(staged, self.path)
+                    self._snapshot, self._content_hash = snapshot, content_hash
+                    if entries is not None:
+                        self.entries = entries
+                    else:
+                        self.entries.update(changed)
+                    self.attempt_counts.update((key, 1) for key in duplicates)
+                    self._pending_positions.clear()
+                    _sync_directory(self.path.parent)
 
     def _prepare_requests(self, requests, mode, *, normalized=False):
         # Snapshot caller-owned objects and normalize JSON keys before computing
@@ -787,6 +860,10 @@ class JournalBackend:
         buffered, seen = [], set()
         started = last_flush = time.perf_counter()
         stream = iter(iter_completed(deepcopy(requests)))
+        reporting = progress_enabled()
+        last_report = started
+        if reporting:
+            report_progress(self.path, f"starting {len(requests)} concurrent replies")
         try:
             for index, result in stream:
                 if type(index) is not int or not 0 <= index < len(requests) or index in seen:
@@ -799,6 +876,11 @@ class JournalBackend:
                     rows, buffered = buffered, []
                     self._append_many(rows)
                     last_flush = now
+                if reporting and (len(seen) in (1, len(requests)) or len(seen) % 25 == 0
+                                  or now - last_report >= 10 or row["status"] == "error"):
+                    status = progress_outcome(row["response"]) if row["status"] == "ok" else "error"
+                    report_progress(self.path, f"reply {len(seen)}/{len(requests)} {status} ({now - started:.1f}s elapsed)")
+                    last_report = now
             if len(seen) != len(requests):
                 raise ValueError("streamed backend returned fewer results than requested")
         finally:
@@ -827,6 +909,9 @@ class JournalBackend:
         rows = []
         save = rows.append if write_batch else save
         started = time.perf_counter()
+        reporting = progress_enabled()
+        if reporting:
+            report_progress(self.path, f"submitting batch of {len(requests)} prompts")
         batch_error = None
         try:
             results = list(generate_many(deepcopy(requests)))
@@ -846,6 +931,10 @@ class JournalBackend:
             save(row)
         if write_batch:
             self._append_many(rows)
+        if reporting:
+            action = "saved" if write_batch else "received"
+            report_progress(self.path, f"{action} {len(requests)} replies ({len(failures)} errors) "
+                            f"in {time.perf_counter() - started:.1f}s")
         return failures, batch_error
 
     def __call__(self, request):
@@ -855,16 +944,24 @@ class JournalBackend:
         if previous is not None:
             return previous
         started = time.perf_counter()
+        reporting = progress_enabled()
+        if reporting:
+            report_progress(self.path, f"submitting request {request_id[:12]}")
         try:
             response = validate_response(self.backend(deepcopy(request)))
         except Exception as error:
             self._append({"request_id": request_id, "request": request,
                           "status": "error", "error": format_error(error),
                           "elapsed_seconds": time.perf_counter() - started})
+            if reporting:
+                report_progress(self.path, f"saved error for request {request_id[:12]}")
             raise
         self._append({"request_id": request_id, "request": request,
                       "status": "ok", "response": response,
                       "elapsed_seconds": time.perf_counter() - started})
+        if reporting:
+            report_progress(self.path, f"saved request {request_id[:12]} ({progress_outcome(response)}) "
+                            f"in {time.perf_counter() - started:.1f}s")
         return dict(response)
 
 
@@ -874,7 +971,7 @@ class HFBackend:
     Local snapshots must retain their Hub commit identity via ``ModelSpec``.
     Importing this module does not import torch/transformers or load weights.
     """
-    def __init__(self, spec: ModelSpec, *, device: str = "cpu", dtype: str = "auto"):
+    def __init__(self, spec: ModelSpec, *, device: str = "cpu", dtype: str = "auto", attn_implementation=None):
         from transformers import AutoModelForCausalLM
         self.spec = spec
         # Reject a local adapter directory before AutoModel can auto-discover PEFT.
@@ -882,9 +979,10 @@ class HFBackend:
         self.tokenizer = load_pinned_tokenizer(spec)
         # Reject a missing/incompatible native template before allocating weights.
         render_messages(self.tokenizer, [{"role": "user", "content": "Ready?"}])
+        model_options = {"attn_implementation": attn_implementation} if attn_implementation else {}
         self.model = AutoModelForCausalLM.from_pretrained(
             spec.model_id, revision=spec.model_revision, local_files_only=True,
-            trust_remote_code=False, dtype=dtype).to(device)
+            trust_remote_code=False, dtype=dtype, **model_options).to(device)
         if getattr(self.model, "peft_config", None):
             raise ValueError("pair inference forbids adapters")
         actual_commit = getattr(getattr(self.model, "config", None), "_commit_hash", None)

@@ -8,6 +8,7 @@ import subprocess
 
 from .collection_exports import collection_export_sha256
 from .json_io import atomic_write_json, sha256
+from .progress import report, watch
 from .prompts import prompt_variant
 
 VARIANTS = ("v0", "v1", "v3", "v4")
@@ -25,6 +26,7 @@ def verify_originals(root, seed, split_dir):
     manifests = {}
     for name in ("base", "v0", "v1", "v2", "v3", "v4"):
         run = root / f"{name}_{seed}"
+        report(run, "verifying saved training and evaluation for v2-pair controls")
         if not all((run / marker).is_file() for marker in ("run_complete", "storage_finalized")):
             raise ValueError(f"Missing original completion or archival receipt: {run}")
         if json.loads((run / "split_identity.json").read_bytes()) != {
@@ -137,6 +139,7 @@ def load_eval_template(path, seed):
     return config
 
 
+@watch("verifying the original sweep for v2-pair controls")
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")

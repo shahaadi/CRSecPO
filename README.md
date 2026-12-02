@@ -57,7 +57,7 @@ DPO, and CRSecPO adapters are the matching baselines and are not retrained.
 The control arms retain the original training and validation settings,
 including the seed and batch sizes. Use a GPU that can handle those settings.
 With Drive, all four arms share one temporary local cache of the v2 inputs.
-After training and its usual validation, all four adapters run through the
+After training, all four adapters run through the
 held-out safety evaluation using the saved v2 test configuration. Reports
 are written to `WORK/v2_controls_<seed>/eval/{v0,v1,v3,v4}`. The original
 base, SFT, DPO, and v2 CRSecPO test reports are reused as baselines and are
@@ -110,8 +110,10 @@ settings are stored once in the collection manifest. Readers verify these refere
 training row. Keep the base and variant directories together when moving or
 restoring outputs.
 
-While a variant is active, training keeps up to two resume checkpoints and
-periodically syncs them to Drive. Once an active generation or grading journal
+CRSecPO training keeps every scheduled checkpoint by default. The save cadence is
+unchanged (every two optimizer updates by default, plus the final update).
+With Drive enabled, it attempts a backup every 30 seconds
+(`CRSECPO_DRIVE_SYNC_SECONDS` overrides the interval). Once an active generation or grading journal
 reaches 8 MiB, the backup stores it in 4 MiB chunks. Appends reuse unchanged
 chunks and replace the growing tail. On a changed journal the backup reads the
 local bytes to detect edits to earlier records. A fresh runtime reconstructs
@@ -124,7 +126,8 @@ If training reaches its last optimizer step and publication is interrupted, Stag
 can recover the final adapter and validation records directly from a verified checkpoint.
 When all three training arms are complete, Stage 3 loads the tokenizer once and
 checks each arm's frozen data, training schedule, and manifest before skipping it.
-Missing safety snapshots can still be recovered. Each final adapter directory
+The post-training stage resumes saved validation answers and grades independently
+of training. Each final adapter directory
 includes a standalone copy of the training tokenizer. For standard fast BPE
 tokenizers, the exporter uses the smaller string form of the merge table when
 reloading it reproduces the complete native tokenizer state. On APFS and Linux filesystems
@@ -154,20 +157,13 @@ model identity, adapter contents and training evidence with the published protoc
 These checks work after an adapter moves. Stage 4 can rebuild a damaged report
 from intact journals.
 
-With Drive enabled, each finished variant is evicted from Colab only after
-its retained files are verified against regular files on the mirror. Each final
-adapter weight file is hashed once per copy during eviction. Finalization skips
-rereading disposable resume checkpoints once the final adapter and Trainer
-state on Drive match the evaluated checkpoint. Its verified final adapters, metrics, and
-per-item outputs stay on Drive, but optimizer and scheduler checkpoints are
-removed. A zero-byte `adapter_cleanup_complete` file records successful cleanup.
-Resuming a later variant skips rereading these finished adapters. A completed
-sweep checks that the shared base and all five variants still have their completion
-and archival receipts on the mirror. If a local copy reappears, the sweep verifies
-it before eviction. `--resume` continues
-training only in unfinished variants. The shared base stays local while
-the sweep is active and is evicted after the last variant. With a local-only
-`WORK` path, the same archival and checkpoint cleanup happens without eviction.
+With Drive enabled, each finished variant's redundant Colab copy is released
+only after its files are verified against the mirror. The mirror keeps every
+retained adapter, optimizer, scheduler, and RNG checkpoint. Local-only runs
+keep the same artifacts in `WORK`. `--resume` continues unfinished training
+arms and then resumes checkpoint validation. It cannot restore checkpoints
+already pruned by a previous version. The shared base stays local while the
+sweep is active and is released after the last variant.
 To apply the current archive format to an older completed variant, run
 `python -m secpo.crsecpo.sweep_storage archive VARIANT_DIR`. If the variant
 has a separate mirror, pass its directory as the final argument. To migrate
@@ -177,8 +173,11 @@ verified replacement is smaller and reconstructs the original bytes.
 
 To export an entire completed seed for transfer or cold storage, run
 `python -m secpo.crsecpo.sweep_archive SWEEP_ROOT SEED OUTPUT.tar.xz`.
-Choose a new local archive path outside the six run directories on a filesystem
-that supports hard links. The source can be a mounted Drive mirror. The exporter
+Choose a new local archive path outside the run directories on a filesystem
+that supports hard links. The source can be a mounted Drive mirror. The export
+includes the v2-pair controls and post-training validation tree when present.
+Check `checkpoint_validation_<seed>/storage_finalized` before exporting if
+you need the finished post-training reports. The exporter
 checks completion receipts, recorded final adapter identities, compact aggregate
 references, and the results and input dictionaries used by validation journals
 with shared-input references. It verifies every archived file against the source and groups the
@@ -275,19 +274,31 @@ The checked-in split is 2,259 train, 301 validation, and 452 test requests.
 Stage 1 generates separate train and validation pair exports. Stage 2 freezes
 training pairs only. A refreeze validates its replacement before moving the previous
 selection to a sibling directory, preserving its relative references.
-Stage 3 logs validation loss on eligible preference pairs
-before training and after every optimizer update. By default, fresh sweeps generate
-and grade answers on all validation targets every eight optimizer updates and at the
-final update. For a 29-update arm, the judged points are 8, 16, 24, and 29.
-Each optimizer update follows gradient accumulation.
-Set `VALIDATION_JUDGE_STEPS` to override the interval (`0` disables validation
-generation and grading). With the OpenAI judge, one CPU worker grades the
-saved answers while training proceeds across all three arms of a variant.
-Unfinished grades resume from disk. A full sweep keeps the worker alive
-through held-out generation, which can run while validation and previous
-held-out answers are graded. The queue drains before the held-out repair
-pass. The local model judge remains synchronous. Only final checkpoints go
-into the test evaluation, and every seed retains its own base judgment.
+Stage 3 logs validation loss on eligible preference pairs before training and
+after every optimizer update. In the full sweep, answer generation and grading
+wait until the original arms and the optional v2-pair controls have trained.
+Stage 7 then generates and grades the validation set for every retained training
+checkpoint, including the final adapter. If the last checkpoint and the final
+export have the same adapter, they are evaluated once. With the OpenAI judge,
+a worker grades saved answers while the next checkpoint generates. The worker
+drains before the sweep exits. An interrupted run reuses completed grades and
+saved answer snapshots. Only the final adapters go into held-out test evaluation,
+and every seed retains its own base judgment.
+
+Watch `progress.log` inside the active run directory for generation batches,
+prompt completions, grading, and checkpoint saves. For example, with the default
+Colab paths, `tail -f /content/crsecpo_out/v0_<seed>/progress.log` follows v0.
+During Stage 7 use `checkpoint_validation_<seed>/progress.log` instead.
+After a minute without a progress event, a heartbeat prints the operation,
+its last event, and elapsed time. A heartbeat confirms that the reporting process
+is alive. A completed-batch counter or a new checkpoint confirms forward progress.
+Setup and copy/verification operations report their heartbeats in the console.
+Logs contain identifiers, counts, and timings. The next completed Drive backup
+preserves new local artifacts.
+
+Standalone Stage 3 retains its inline validation behavior.
+Set `CRSECPO_DEFER_VALIDATION=0` to use inline validation for the sweep too,
+with `VALIDATION_JUDGE_STEPS` controlling that interval.
 For an explicit second judgment, run stage 4 with `EVAL_REGRADE=1`. It
 reuses each published answer at its original decoding settings, including
 partial answers, and obtains fresh verdicts. A same-settings repair with
@@ -300,28 +311,60 @@ OpenAI slots refill as calls finish, independently of journal flushes, and
 a rate-limit response pauses new calls. Microbatch losses are written together
 after each optimizer update, with all individual values retained.
 
-Each training arm stores the validation prompts and rubric once under
-`checkpoints/<arm>/validation/inputs-<sha256>.json.gz`. Its per-step answer
-snapshots reference that file by hash. Keep the validation directory together
-when moving it. `load_validation_snapshot` reads live and archived steps. On
+Stage 7 writes to
+`WORK/checkpoint_validation_<seed>/eval/<run>/<arm>/validation/step-<step>/`.
+Within each arm, deferred answer snapshots share a content-addressed copy of
+validation inputs and the rubric. Keep the arm's validation output together
+when moving it. Inline validation uses `checkpoints/<arm>/validation/`.
+`load_validation_snapshot` reads live and archived steps. On
 resume, pending validation grades can use either the live or compressed answer
 snapshot without regenerating policy answers.
 
-Pair generation, validation, and test evaluation make up to three passes over
-the same answers. Each pass fills only missing, errored, or incomplete answers
-using the original seed. Completed answers are never regenerated, and the
-cache keeps one result per answer.
+### Reading saved experiment records
 
-| Artifact | Path relative to a variant directory |
+Paths below are under one seed's output root. Treat `run` as the variant
+directory (for example, `v0_957239484`). Its sibling directories hold shared
+records. Use the original logical `.jsonl` path with the repository readers
+after compression or Drive backup.
+
+| What you want | Where to read it |
 | --- | --- |
-| Training candidate answers and outcomes | `pairs/train_outcomes.jsonl` |
-| Frozen shared training pairs and selection manifest | `frozen_train/` |
-| Adapters and Trainer state | `checkpoints/{sft,dpo,crsecpo}/` |
-| Loss per training microbatch and metrics per optimizer step | `checkpoints/<arm>/losses/{microbatches,optimizer_steps}/` |
-| Judge counts and underlying response/grade logs | `checkpoints/<arm>/validation/step-*/` |
-| Per-model safety results | `eval/{sft,dpo,crsecpo}/results.jsonl` (base is in its own directory) |
-| Aggregate safety report | `aggregate/summary.json` |
-| Aggregate row sources and hashes | `aggregate/results.refs.json` |
+| Chosen/rejected pairs and collection outcomes, including excluded candidates | `<run>/pairs/{train,validation}_{pairs,outcomes}.jsonl`. The pair manifest and references point to shared candidate and response records. |
+| Every returned experimental generation attempt | `iter_response_attempts(journal)` in `secpo.crsecpo.response_history`. Use the ordinary/teacher journal referenced by a pair or an evaluation's `generation_*.jsonl`. Attempts are ordered within each request. |
+| Actual training rows and selection decisions | `<run>/frozen_train/train_pairs.jsonl` and `selection_audit.jsonl`. The four v2-pair controls refer to the same v2 selection. |
+| Training and validation losses | `<run>/checkpoints/<arm>/losses/optimizer_steps/` for the per-step means, including the initial validation loss. `microbatches/` holds training batch losses. `validation_batches/step-*/pass-*.jsonl` records each validation batch in order. Preference arms also record the per-example losses computed by the trainer, in the order of `training_manifest.json`’s `validation_loss_ids`. A final `{"complete":true}` line identifies a finished pass. |
+| Each saved model and its validation report | `checkpoint_validation_<seed>/checkpoint_plan.json` maps the optimizer step and adapter hash to the checkpoint and report paths. Scheduled checkpoints live in `<run>/checkpoints/<arm>/checkpoint-*/`. The arm directory contains the final adapter. |
+| Responses and judgments | `results.jsonl` in the validation report directory or `<run>/eval/<arm>/results.jsonl` for the test set. Each row includes `job_id`, `answer`, `finish_reason`, and `grade`. For new protocols, `grade.request_id` identifies the raw request in the sibling `judge_requests.jsonl`, and `grade.response_sha256` identifies the returned reply when available. |
+| Records displaced by a held-out repair or regrade | `<run>/eval/<arm>.history.sqlite3`, created when records change. It preserves superseded results and raw journal rows under their source protocol. Shared payloads are stored by content hash. Stream old answer–judgment rows with `python -m secpo.crsecpo.eval_history PATH_TO_DB --artifact results.jsonl`. |
+| Combined test results | `<run>/aggregate/summary.json` and `results.refs.json`, which pins the contributing rows. |
+
+For example, these readers expand a variant's compact pairs and return its
+verified held-out rows. The response text is materialized only when you read it.
+
+```python
+from pathlib import Path
+from secpo.crsecpo.collection_exports import read_collection_export
+from secpo.crsecpo.evaluation import read_evaluation_results
+from secpo.crsecpo.json_io import iter_jsonl
+from secpo.crsecpo.shared_generations import iter_expanded_generations
+
+run = Path("/content/drive/MyDrive/crsecpo_out/v0_957239484")
+pairs = run / "pairs/train_pairs.jsonl"
+rows = iter_jsonl(pairs, payload=read_collection_export(pairs, "pairs"))
+example = next(iter_expanded_generations(rows, pairs))
+results, _ = read_evaluation_results(run / "eval/sft/results.jsonl")
+answer, judgment = results[0]["answer"], results[0]["grade"]
+```
+
+Pair generation, validation, and test evaluation make up to three passes at a
+given decoding budget. For new journals, repeated identical responses share a
+payload within the request and each attempt retains its timing or error.
+The selected response remains directly readable by training and evaluation.
+Historical journals can report only the observations they originally recorded.
+Identical retry payloads reuse storage within a request, and shared pair exports
+reuse the same journals across variants. Each scheduled model checkpoint still
+opens independently with the Trainer. A filesystem without copy-on-write can
+store a second physical copy of a terminal adapter's weights in the final export.
 
 Judge counts include safe, unsafe, and combined denominators, refusals,
 over-refusals, prohibited content, permitted help, and unresolved grades.

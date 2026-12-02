@@ -5,8 +5,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 export CRSECPO_REFERENCE_AGGREGATE="${CRSECPO_REFERENCE_AGGREGATE:-1}"
+export CRSECPO_PROGRESS="${CRSECPO_PROGRESS:-1}"
 export MAX_CANDIDATES="${MAX_CANDIDATES:-all}"
 export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL-gpt-5-mini}"
+export CRSECPO_KEEP_CHECKPOINTS="${CRSECPO_KEEP_CHECKPOINTS:-1}"
+export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-1}"
 
 usage() { echo "Usage: bash $0 [--resume SEED]" >&2; }
 if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--resume" ] || [ -z "$2" ]; }; then
@@ -99,6 +102,7 @@ run_timed() {
     01_generate_pairs) if [ "${1:-}" = --ordinary-only ]; then CRSECPO_BACKUP_ON_MARK=1; fi ;;
   esac
   started="$(date +%s)"
+  printf '[%s] %s starting %s%s\n' "$(date -u '+%H:%M:%SZ')" "${LOCAL_WORK##*/}" "$stage" "${1:+ $1}" >&2
   bash "${SCRIPT_DIR}/${stage}.sh" "$@" || status=$?
   finished="$(date +%s)"
   if [ -d "$LOCAL_WORK" ]; then
@@ -131,7 +135,7 @@ run_variant_models() {
   export CRSECPO_VARIANT_GRADE_QUEUE
   local -a parent=()
   if [ -n "${BASHPID:-}" ]; then parent=(--parent "$BASHPID"); fi
-  python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VARIANT_GRADE_QUEUE" ${parent[@]+"${parent[@]}"} &
+  WORK="$LOCAL_WORK" python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VARIANT_GRADE_QUEUE" ${parent[@]+"${parent[@]}"} &
   export CRSECPO_VARIANT_GRADE_PID=$!
   local status=0
   run_timed 03_train && run_timed 04_eval_safety trained || status=$?
@@ -180,6 +184,11 @@ finalize_storage() {
 
 cleanup_variant() {
   local name="$1" receipt="${ROOT}/$1/adapter_cleanup_complete"
+  if [ "$CRSECPO_KEEP_CHECKPOINTS" = 1 ]; then
+    # Only release the redundant local tree after verifying all of it on Drive.
+    if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "$LOCAL_ROOT/$name" ]; then evict_run "$name" || return; fi
+    return 0
+  fi
   if [ ! -f "$receipt" ] || { [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$name" ]; }; then
     evict_run "$name" --adapter-only || return
     if [ ! -f "$receipt" ]; then touch "$receipt"; fi
@@ -191,6 +200,13 @@ run_v2_controls() (
   export WORK="${ROOT}/v2_controls_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/v2_controls_${SEED}" DRIVE_BACKUP=""
   unset CRSECPO_BASE_SPLIT_IDENTITY
   bash "${SCRIPT_DIR}/06_train_v2_controls.sh" "$ROOT"
+)
+
+validate_saved_checkpoints() (
+  [ "$CRSECPO_DEFER_VALIDATION" = 1 ] || exit 0
+  export WORK="${ROOT}/checkpoint_validation_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/checkpoint_validation_${SEED}" DRIVE_BACKUP=""
+  unset CRSECPO_BASE_SPLIT_IDENTITY
+  bash "${SCRIPT_DIR}/07_validate_checkpoints.sh" "$ROOT"
 )
 
 rejected_version="$(PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python -c 'from secpo.crsecpo.prompts import REJECTED_PROMPT_VERSION; print(REJECTED_PROMPT_VERSION)')"
@@ -212,11 +228,13 @@ if has_marker "$BASE_NAME" sweep_complete; then
   if [ "${CRSECPO_V2_CONTROLS:-1}" != 0 ]; then
     echo "Original sweep ${SEED} is complete. Checking the v2-pair controls."
     run_v2_controls
+    validate_saved_checkpoints
     exit 0
   fi
   for variant in v0 v1 v2 v3 v4; do cleanup_variant "${variant}_${SEED}"; done
   if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
   echo "Sweep ${SEED} is already complete."
+  validate_saved_checkpoints
   exit 0
 fi
 if [ "$#" != 0 ]; then require_judge_key; fi
@@ -282,3 +300,4 @@ in_run "$BASE_NAME" v2 mark_complete sweep_complete
 evict_run "$BASE_NAME"
 echo "Finished seed ${SEED}: ${ROOT}/${BASE_NAME} and ${ROOT}/v{0,1,2,3,4}_${SEED}"
 run_v2_controls
+validate_saved_checkpoints

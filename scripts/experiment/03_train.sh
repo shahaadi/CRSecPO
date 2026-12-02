@@ -7,8 +7,8 @@
 #
 # All three use the SAME config (only --method differs) so they stay comparable.
 # Full-epoch training: each arm trains one epoch and keeps the end-of-epoch model
-# (there is no validation-based checkpoint selection; step checkpoints exist only
-# so an interrupted run can resume). An arm with a final adapter is skipped.
+# (there is no validation-based checkpoint selection). Step checkpoints support
+# resume and post-training validation. An arm with a final adapter is skipped.
 set -euo pipefail
 # Capture the script dir before config.sh changes the working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +18,7 @@ echo "== Stage 3: train sft / dpo / crsecpo =="
 python "${SCRIPT_DIR}/_make_train_config.py"
 judge_steps="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["validation_judge_steps"])' \
   "${CFG_DIR}/train_experiment.json")"
+if [ "${CRSECPO_DEFER_VALIDATION:-0}" = 1 ]; then judge_steps=0; fi
 if [ "$judge_steps" != 0 ] && [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
   echo "Set OPENAI_API_KEY before training so periodic validation can use ${OPENAI_JUDGE_MODEL}." >&2
   exit 1
@@ -58,6 +59,7 @@ fi
 
 backup_training() {
   backup_work || return
+  if [ "${CRSECPO_KEEP_CHECKPOINTS:-1}" = 1 ]; then return 0; fi
   local arm
   for arm in sft dpo crsecpo; do
     python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$arm" "$DRIVE_BACKUP/checkpoints/$arm" --live-training \
@@ -80,6 +82,7 @@ train_method () {  # $1 = method; remaining args passed through (e.g. resume)
 prune_checkpoints() {
   local method="$1" backup=""
   backup_work
+  if [ "${CRSECPO_KEEP_CHECKPOINTS:-1}" = 1 ]; then return 0; fi
   if [ -n "${DRIVE_BACKUP:-}" ]; then
     backup="$DRIVE_BACKUP/checkpoints/$method"
   fi

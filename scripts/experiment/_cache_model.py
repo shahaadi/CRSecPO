@@ -87,5 +87,8 @@ def cache_model(repository, revision, tokenizer_id=None, tokenizer_revision=None
 
 if __name__ == "__main__":
     model_id, revision = os.environ["MODEL_ID"], os.environ["MODEL_REVISION"]
-    print(f"Caching {model_id}@{revision} for offline inference...")
-    print("cached at:", cache_model(model_id, revision, os.environ["TOKENIZER_ID"], os.environ["TOKENIZER_REVISION"]))
+    from secpo.crsecpo.progress import watch
+
+    print(f"Caching {model_id}@{revision} for offline inference...", flush=True)
+    with watch("caching pinned model and tokenizer", persist=False):
+        print("cached at:", cache_model(model_id, revision, os.environ["TOKENIZER_ID"], os.environ["TOKENIZER_REVISION"]))
