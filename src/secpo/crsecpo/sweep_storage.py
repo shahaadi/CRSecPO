@@ -26,8 +26,9 @@ from .eval_archive import (is_validation_results, validation_archive_inputs, val
                            verify_gzip_archive, verify_reference_archive, write_reference_archive)
 from .progress import watch
 from .json_io import copy_jsonl_bytes, sha256, stage_file
-from .journal_backup import (STORE_NAME, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup, is_active_journal, journal_lock,
-                             manifest_path, mirror_lock, publish_journal, retire_chunk_backup, separate_trees)
+from .journal_backup import (STORE_NAME, _open_regular, chunk_backup_sha256, copy_chunk_backup, has_chunk_backup,
+                             is_active_journal, journal_lock, manifest_path, mirror_lock, publish_journal,
+                             retire_chunk_backup, separate_trees)
 
 
 _CHECKPOINT = re.compile(r"checkpoint-(\d+)")
@@ -843,26 +844,59 @@ def _idle_writers(root):
         yield guards
 
 
+def _recheck_drive_files(verified, final_steps):
+    # Drive can refresh metadata or replace a file with an identical copy after
+    # its first read. Rehash only affected files, then check the whole set again.
+    for attempt in range(3):
+        changed = [path for path, (version, _) in verified.items() if _file_version(path) != version]
+        if not changed:
+            return
+        print(f"Drive metadata changed for {len(changed)} verified file(s), first: {changed[0]}",
+              file=sys.stderr, flush=True)
+        for path in changed:
+            kind = "adapter" if any(parent in final_steps for parent in path.parents) else "artifact"
+            error = f"Drive {kind} changed during eviction: {path}"
+            if attempt == 2:
+                raise ValueError(f"{error} (file metadata did not stabilize; local copy retained)")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or path.parent.resolve() != path.parent:
+                raise ValueError(f"{error} (file was redirected or replaced)")
+            with _open_regular(path) as handle:
+                initial = os.fstat(handle.fileno())
+                digest = hashlib.file_digest(handle, "sha256").digest()
+                final = os.fstat(handle.fileno())
+                current = path.lstat()
+            if digest != verified[path][1]:
+                raise ValueError(f"{error} (SHA-256 mismatch; local copy retained)")
+            version = _stat_version(current)
+            if (not os.path.samestat(final, current) or _stat_version(initial) != _stat_version(final)
+                    or _stat_version(info) != version or path.parent.resolve() != path.parent):
+                version = None  # Require a stable reread even if the old metadata reappears.
+            verified[path] = (version, digest)
+
+
 def _evict_locked(local, backup, adapter_only, guards):
     if not all((root / "storage_finalized").is_file() for root in (local, backup)):
         raise ValueError(f"Cannot evict a run before archival and backup complete: {local}")
     # Final adapter and Trainer evidence on Drive must match evaluation. Every
     # retained local file (including that evidence) must still match Drive.
-    mirror_hashes = {}
-    mirror_versions = {}
+    verified = {}
     local_versions = {local: _file_version(local)}
 
     def record_result(path, digest, stamp):
-        mirror_hashes[path] = digest
-        mirror_versions[path] = _stat_version(stamp)
+        verified[path] = (_stat_version(stamp), digest)
 
     verify_aggregate_for_eviction(local, backup, on_source_verified=record_result)
 
     def hash_adapter_file(path):
-        mirror_versions[path] = _file_version(path)
+        version = _file_version(path)
         checksum = _digest(path)
-        mirror_hashes[path] = checksum
+        verified[path] = (version, checksum)
         return checksum.hex()
+
+    def record_chunk(path, version):
+        # copy_chunk_backup has authenticated each chunk against its SHA-256 filename.
+        verified.setdefault(path, (version, bytes.fromhex(path.stem)))
 
     final_steps = _verified_final_steps(backup, hash_adapter_file=hash_adapter_file) if adapter_only else {}
 
@@ -900,8 +934,8 @@ def _evict_locked(local, backup, adapter_only, guards):
                 # Verify the whole manifest and every chunk before local eviction.
                 with journal_lock(destination):
                     manifest = manifest_path(destination)
-                    mirror_versions[manifest] = _file_version(manifest)
-                    if _digest(source) != copy_chunk_backup(destination, on_verified_chunk=mirror_versions.setdefault):
+                    verified[manifest] = (_file_version(manifest), _digest(manifest))
+                    if _digest(source) != copy_chunk_backup(destination, on_verified_chunk=record_chunk):
                         raise ValueError(f"Cannot evict before the Drive copy is verified: {destination}")
                 continue
             try:
@@ -909,19 +943,15 @@ def _evict_locked(local, backup, adapter_only, guards):
             except FileNotFoundError:
                 info = None
             if info is not None and stat.S_ISREG(info.st_mode):
-                mirror_versions.setdefault(destination, _stat_version(info))
-                expected = mirror_hashes.get(destination)
-                if expected is None:
-                    expected = _digest(destination)
+                if destination not in verified:
+                    verified[destination] = (_stat_version(info), _digest(destination))
+                _, expected = verified[destination]
                 if _digest(source) == expected:
                     continue
             raise ValueError(f"Cannot evict before the Drive copy is verified: {destination}")
     # Only reuse hashes within this eviction. Detect replacement or modification
     # of an authenticated mirror file before discarding the recoverable local run.
-    for path, version in mirror_versions.items():
-        if _file_version(path) != version:
-            kind = "adapter" if any(parent in final_steps for parent in path.parents) else "artifact"
-            raise ValueError(f"Drive {kind} changed during eviction: {path}")
+    _recheck_drive_files(verified, final_steps)
     # A journal writer or manual recovery can change ordinary files even while
     # the training/evaluation stage locks are idle. Directory identities also
     # protect newly added files that were absent from the first traversal.

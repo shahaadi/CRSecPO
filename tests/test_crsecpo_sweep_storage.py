@@ -1539,6 +1539,74 @@ def test_eviction_keeps_local_tree_if_ordinary_files_change_after_hash(tmp_path,
     assert item.exists()
 
 
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_eviction_keeps_local_log_if_drive_entry_becomes_nonregular(tmp_path, monkeypatch, replacement):
+    from secpo.crsecpo import sweep_storage as storage
+
+    local, drive = tmp_path / "work", tmp_path / "drive"
+    local.mkdir()
+    (local / "storage_finalized").touch()
+    log = local / "progress.log"
+    log.write_text("v0 complete")
+    shutil.copytree(local, drive)
+    remote = drive / log.name
+    digest = storage._digest
+
+    def replace_after_hash(path, *args):
+        checksum = digest(path, *args)
+        if path == log:
+            remote.unlink()
+            if replacement == "symlink":
+                remote.symlink_to(log)
+            else:
+                remote.mkdir()
+        return checksum
+
+    monkeypatch.setattr(storage, "_digest", replace_after_hash)
+    with pytest.raises((OSError, ValueError)):
+        storage.evict_verified(local, drive)
+    assert log.read_text() == "v0 complete"
+
+
+@pytest.mark.parametrize("stabilizes", [True, False])
+def test_eviction_retries_a_changing_drive_log_with_a_bounded_number_of_reads(tmp_path, monkeypatch, stabilizes):
+    import hashlib
+    import os
+    from pathlib import Path
+    from secpo.crsecpo.sweep_storage import evict_verified
+
+    local, drive = tmp_path / "work", tmp_path / "drive"
+    local.mkdir()
+    (local / "storage_finalized").touch()
+    (local / "progress.log").write_text("v0 complete")
+    shutil.copytree(local, drive)
+    remote = drive / "progress.log"
+    file_digest = hashlib.file_digest
+    reads = 0
+
+    def refresh_on_read(handle, *args):
+        nonlocal reads
+        digest = file_digest(handle, *args)
+        if Path(handle.name) == remote:
+            reads += 1
+            assert reads <= 3, "Drive log rechecks must stop while the file keeps changing"
+            if reads < 3 or not stabilizes:
+                stamp = reads * 1_000_000_000
+                os.utime(remote, ns=(stamp, stamp))
+        return digest
+
+    monkeypatch.setattr(hashlib, "file_digest", refresh_on_read)
+    if stabilizes:
+        evict_verified(local, drive)
+        assert not local.exists()
+    else:
+        with pytest.raises(ValueError, match="did not stabilize"):
+            evict_verified(local, drive)
+        assert (local / "progress.log").read_text() == "v0 complete"
+    assert reads == 3
+    assert remote.read_text() == "v0 complete"
+
+
 def test_eviction_keeps_local_copy_if_verified_remote_chunk_changes(tmp_path, monkeypatch):
     from secpo.crsecpo import sweep_storage as storage
     from secpo.crsecpo.journal_backup import publish_journal, manifest_path

@@ -26,11 +26,11 @@ def publish(directory, members):
     return committed_version(anchor)
 
 
-def compact_run(root):
+def compact_run(root, method="dpo"):
     run = root / "v1_42"
     directory = run / "aggregate"
     payload = b'{"id":1}\n'
-    components = [root / "base_42/eval/base/results.jsonl", run / "eval/dpo/results.jsonl"]
+    components = [root / "base_42/eval/base/results.jsonl", run / f"eval/{method}/results.jsonl"]
     for path in components:
         path.parent.mkdir(parents=True)
         path.write_bytes(payload)
@@ -157,6 +157,35 @@ def test_eviction_reuses_verified_checkpoint_hash_and_rechecks_external_base(tmp
     with pytest.raises(ValueError, match="Drive artifact changed"):
         evict_verified(run, backup)
     assert run.is_dir()
+
+
+@pytest.mark.parametrize("relative", ["eval/crsecpo/results.jsonl", "progress.log"])
+def test_eviction_accepts_identical_drive_file_after_metadata_changes(tmp_path, monkeypatch, relative):
+    from secpo.crsecpo import sweep_storage
+
+    run, _, _ = compact_run(tmp_path / "work", method="crsecpo")
+    (run / "progress.log").write_bytes(b"v0 complete\n")
+    backup = flatten(run, tmp_path / "drive")
+    source, remote = run / relative, backup / relative
+    expected = source.read_bytes()
+    original_digest = sweep_storage._digest
+
+    def change_mirror_metadata(path, *args):
+        checksum = original_digest(path, *args)
+        if path == source:
+            if remote.name == "progress.log":
+                os.utime(remote, ns=(1_000_000_000, 1_000_000_000))
+            else:
+                # Aggregate verification previously recorded the result's original inode.
+                replacement = remote.with_suffix(".new")
+                replacement.write_bytes(expected)
+                replacement.replace(remote)
+        return checksum
+
+    monkeypatch.setattr(sweep_storage, "_digest", change_mirror_metadata)
+    evict_verified(run, backup)
+    assert not run.exists()
+    assert remote.read_bytes() == expected
 
 
 def test_torn_report_is_skipped_when_choosing_readable_fallback(tmp_path):
