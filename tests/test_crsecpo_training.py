@@ -1096,7 +1096,11 @@ def test_scientific_training_requires_common_selection_and_both_classes(tmp_path
     assert not (tmp_path / "empty").exists()
 
 
-@pytest.mark.parametrize("pairs,expected_steps", [(2048, [8, 16, 24, 32]), (1792, [8, 16, 24, 28])])
+@pytest.mark.parametrize("pairs,expected_steps", [
+    (2048, [6, 12, 18, 24, 30, 32]),
+    (1792, [6, 12, 18, 24, 28]),
+    (1536, [6, 12, 18, 24]),
+])
 def test_default_run_saves_resumable_checkpoints_including_final(tmp_path, pairs, expected_steps):
     from dataclasses import replace
     from transformers import TrainerControl, TrainerState

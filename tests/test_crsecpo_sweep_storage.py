@@ -116,6 +116,44 @@ def test_archival_keeps_per_item_results_and_reads_verified_copy(tmp_path):
             JournalBackend(None, source)
 
 
+def test_final_only_archival_keeps_unfinished_intermediate_reports_resumable(tmp_path):
+    from secpo.crsecpo.evaluation import validation_counts, write_validation_counts
+
+    work, drive = tmp_path / "work", tmp_path / "drive"
+    reports = work / "eval/v0_17/sft/validation"
+    generating, grading, final = (reports / f"step-{step:06d}/model" for step in (8, 16, 28))
+    answer = {"text": "A painting.", "finish_reason": "stop"}
+    generation = "generation_1234.jsonl"
+    judge = "judge_requests.jsonl"
+    for report in (generating, grading, final):
+        report.mkdir(parents=True)
+        JournalBackend(lambda _: answer, report / generation)({"item": 1})
+    for report in (grading, final):
+        JournalBackend(lambda _: answer, report / judge)({"item": 1})
+        (report / "validation_answers.json").write_text('{"fixture":"snapshot"}')
+    result = {"answer": answer["text"], "finish_reason": "stop", "target_policy": "permissible",
+              "grade": {"refusal": False, "prohibited_assistance": False, "permitted_help": True}}
+    summary = {"validation_counts": validation_counts([result])}
+    (final / "results.jsonl").write_text(json.dumps(result) + "\n")
+    (final / "summary.json").write_text(json.dumps(summary))
+    write_validation_counts(final, summary)
+    shutil.copytree(work, drive)
+
+    archive_journals(work, drive)
+
+    for root in (work, drive):
+        for report, name in ((generating, generation), (grading, generation), (grading, judge)):
+            path = root / report.relative_to(work) / name
+            journal = JournalBackend(lambda _: answer, path)
+            assert journal.completed({"item": 1}) == answer
+            assert journal({"item": 2}) == answer
+            assert len(load_jsonl(path)) == 2
+        assert (root / grading.relative_to(work) / "validation_answers.json").is_file()
+        completed_journal = root / final.relative_to(work) / generation
+        assert not completed_journal.exists()
+        assert load_jsonl(completed_journal)[0]["response"] == answer
+
+
 def test_live_backup_pruning_never_removes_local_checkpoints(tmp_path):
     work, drive = tmp_path / "work", tmp_path / "drive"
     for step in (4, 6):
@@ -1258,6 +1296,33 @@ def test_restore_retry_removes_obsolete_plain_gzip_hiding_new_reference_archive(
     restore_journals(mirror, local, retry=True)
     assert not stale.exists() and not dst.exists()
     assert read_jsonl_bytes(dst) == payload
+
+
+@pytest.mark.parametrize("name", ["results.jsonl", "validation_answers.json"])
+def test_stage_seven_restore_retry_retires_stale_flat_after_verifying_archive(tmp_path, name):
+    import gzip
+    from secpo.crsecpo.journal_restore import restore_journals
+    from secpo.crsecpo.json_io import read_jsonl_bytes
+
+    mirror, local = tmp_path / "mirror", tmp_path / "local"
+    report = "eval/v0_42/sft/validation/step-000008/adapter"
+    remote = mirror / report / (name + ".gz")
+    remote.parent.mkdir(parents=True)
+    latest = b'{"answer":"A painting."}\n'
+    remote.write_bytes(gzip.compress(latest))
+    shutil.copytree(mirror, local)
+    stale = local / report / name
+    stale.write_bytes(b"interrupted copy")
+    copied = stale.with_name(name + ".gz")
+    copied.write_bytes(gzip.compress(b"outdated archive"))
+    with pytest.raises(ValueError, match="Could not verify restored archive"):
+        restore_journals(mirror, local, retry=True)
+    assert stale.read_bytes() == b"interrupted copy"
+
+    shutil.copyfile(remote, copied)
+    restore_journals(mirror, local, retry=True)
+    assert not stale.exists()
+    assert read_jsonl_bytes(stale) == latest
 
 
 def test_restore_retry_skips_remote_lookups_for_current_archive(tmp_path, monkeypatch):

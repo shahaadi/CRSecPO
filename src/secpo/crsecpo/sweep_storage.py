@@ -232,6 +232,13 @@ def _public_artifacts(scope, *, publications=False, repack=False):
 
     for directory, dirs, names in os.walk(scope, onerror=fail):
         parent = Path(directory)
+        if scope.name == "eval" and is_validation_results(parent / "results.jsonl"):
+            from .evaluation import completed_validation_report
+            # A final-only sweep may finish while an earlier full sweep still
+            # has resumable generation or grading journals at another step.
+            if not completed_validation_report(parent):
+                dirs.clear()
+                continue
         if publications:
             version_root = "results.jsonl" + VERSION_SUFFIX
             if version_root in dirs:

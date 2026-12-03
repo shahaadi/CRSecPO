@@ -93,6 +93,75 @@ def test_freeze_resume_rejects_changed_default_model_pin(tmp_path):
     assert not list(work.glob("frozen_train.interrupted.*"))
 
 
+def test_skipping_stage_seven_leaves_validation_outputs_alone(tmp_path):
+    scripts = Path(__file__).resolve().parents[1] / "scripts" / "experiment"
+    work = tmp_path / "checkpoint_validation_42"
+    env = {**os.environ, "WORK": str(work), "CRSECPO_VALIDATION_FINAL_ONLY": "2"}
+    command = ["bash", str(scripts / "07_validate_checkpoints.sh"), str(tmp_path)]
+    skipped = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+    assert "Skipping Stage 7" in skipped.stdout
+    assert not work.exists()
+
+
+@pytest.mark.parametrize("mode", ["-1", "3"])
+def test_invalid_validation_mode_fails_before_writing(tmp_path, mode):
+    scripts = Path(__file__).resolve().parents[1] / "scripts" / "experiment"
+    work = tmp_path / "work"
+    env = {**os.environ, "WORK": str(work), "CRSECPO_VALIDATION_FINAL_ONLY": mode}
+    for script, args in (("07_validate_checkpoints.sh", []), ("run_prompt_sweep.sh", []),
+                         ("03_train.sh", []), ("06_train_v2_controls.sh", [str(tmp_path)])):
+        invalid = subprocess.run(["bash", str(scripts / script), *args], capture_output=True, text=True,
+                                 env=env)
+        assert invalid.returncode == 2 and "must be 0, 1, or 2" in invalid.stderr
+        assert not work.exists()
+
+
+@pytest.mark.parametrize(("mode", "deferred"), [("0", "0"), ("1", "1"), ("2", "1")])
+def test_standalone_training_validation_mode(tmp_path, mode, deferred):
+    repo = Path(__file__).resolve().parents[1]
+    env = {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+           "WORK": str(tmp_path / "work"), "CRSECPO_VALIDATION_FINAL_ONLY": mode}
+    subprocess.run(["bash", "-c", 'source "$1" && test "$CRSECPO_DEFER_VALIDATION" = "$2"',
+                    "bash", str(repo / "scripts/experiment/config.sh"), deferred],
+                   env=env, check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("mode", ["1", "2"])
+@pytest.mark.parametrize("conflict", ["CRSECPO_KEEP_CHECKPOINTS", "CRSECPO_DEFER_VALIDATION"])
+def test_standalone_validation_mode_conflicts_fail_before_restore(tmp_path, mode, conflict):
+    scripts = Path(__file__).resolve().parents[1] / "scripts/experiment"
+    work, backup = tmp_path / "work", tmp_path / "backup"
+    backup.mkdir()
+    env = {"PATH": os.environ["PATH"], "WORK": str(work), "DRIVE_BACKUP": str(backup),
+           "CRSECPO_VALIDATION_FINAL_ONLY": mode, conflict: "0"}
+    for command in (["bash", scripts / "03_train.sh"], ["bash", scripts / "06_train_v2_controls.sh", tmp_path]):
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        assert result.returncode == 2 and conflict in result.stderr
+        assert not work.exists()
+
+
+@pytest.mark.parametrize("mode", ["1", "2"])
+def test_printed_resume_command_keeps_mode_and_output_root(tmp_path, mode):
+    repo = Path(__file__).resolve().parents[1]
+    checkout = tmp_path / "checkout copy"
+    checkout.symlink_to(repo, target_is_directory=True)
+    runner = checkout / "scripts/experiment/run_prompt_sweep.sh"
+    root = tmp_path / "run outputs"
+    (root / "base_42").mkdir(parents=True)
+    (root / "base_42/sweep_complete").touch()
+    env = {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    invocation = subprocess.run(["bash", runner, "--resume", "42"], text=True, capture_output=True,
+                                env={**env, "WORK": str(root), "CRSECPO_VALIDATION_FINAL_ONLY": mode})
+    # An incomplete saved seed stops before any training or evaluation.
+    assert "different rejected-prompt version" in invocation.stderr
+    prefix = "Resume after an interruption with: "
+    command, = [line.removeprefix(prefix) for line in invocation.stdout.splitlines() if line.startswith(prefix)]
+    assert f"CRSECPO_VALIDATION_FINAL_ONLY={mode} " in command
+    resumed = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
+    assert (resumed.returncode, resumed.stdout, resumed.stderr) == (
+        invocation.returncode, invocation.stdout, invocation.stderr)
+
+
 @pytest.mark.parametrize(("drive_mode", "api_mode"), [(False, False), (True, False), (False, True)])
 def test_runner_skips_used_seed_and_resumes_only_unfinished_variants(tmp_path, drive_mode, api_mode):
     if drive_mode and not shutil.which("rsync"):
@@ -265,7 +334,7 @@ def test_drive_backup_materializes_pair_exports_and_restores(tmp_path):
     env.pop("VALIDATION_JUDGE_STEPS", None)
     env.pop("VALIDATION_JUDGE_STEPS_EXPLICIT", None)
     env.pop("SAVE_STEPS", None)
-    subprocess.run(["bash", "-c", 'source "$1"; [[ "$SAVE_STEPS" = 8 && "$VALIDATION_JUDGE_STEPS" = 8 ]]', "--", config],
+    subprocess.run(["bash", "-c", 'source "$1"; [[ "$SAVE_STEPS" = 6 && "$VALIDATION_JUDGE_STEPS" = 6 ]]', "--", config],
                    env=env, check=True, capture_output=True)
     pairs = local / "pairs" / "train_pairs.jsonl"
     outcomes = local / "pairs" / "train_outcomes.jsonl"

@@ -27,7 +27,7 @@
   ],
   "logging_steps": 1,
   "save_strategy": "steps",
-  "save_steps": 8,
+  "save_steps": 6,
   "report_to": "none",
   "seed": 42,
   "data_seed": 42,

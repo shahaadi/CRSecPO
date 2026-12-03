@@ -10,6 +10,19 @@ from secpo.crsecpo.json_io import sha256
 from test_crsecpo_evaluation import Backend, candidate
 
 
+def _saved_arm(arm, *, distinct):
+    from test_crsecpo_training import resume_checkpoint
+
+    earlier = resume_checkpoint(arm / "checkpoint-2")
+    terminal = resume_checkpoint(arm / "checkpoint-4")
+    for name in ("trainer_state.json", "adapter_config.json", "adapter_model.safetensors"):
+        shutil.copyfile(terminal / name, arm / name)
+    if distinct:
+        config = json.loads((arm / "adapter_config.json").read_bytes())
+        (arm / "adapter_config.json").write_text(json.dumps({**config, "lora_alpha": 42}))
+    return earlier, terminal
+
+
 @pytest.mark.parametrize("hosted", [False, True])
 def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_path, monkeypatch, hosted):
     pytest.importorskip("torch")
@@ -50,9 +63,7 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     monkeypatch.setattr(replay, "arms_for_seed", lambda *a, **k: [arm])
     monkeypatch.setattr(replay, "_bind_adapter_to_base",
                         lambda _, path, **k: (path, path.name, None, lambda: None))
-    monkeypatch.setattr(replay, "checkpoints_for_arm", lambda _: [
-        (2, arm / "checkpoint-2"), (4, arm / "checkpoint-4"), (4, arm),
-    ])
+    _saved_arm(arm, distinct=True)
     monkeypatch.setenv("CRSECPO_PROGRESS", "1")
     monkeypatch.setenv("WORK", str(tmp_path))
 
@@ -100,6 +111,11 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
         assert metrics["total"]["requests"] == 1
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused")
     assert len(loaded) == len(policy.calls) == len(judge.calls) == 3
+    replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused", final_only=True)
+    final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
+    assert final_plan["checkpoints"] == index["checkpoints"][-1:]
+    assert json.loads((output / "checkpoint_plan.json").read_bytes()) == index
+    assert len(loaded) == len(policy.calls) == len(judge.calls) == 3
     progress = (tmp_path / "progress.log").read_text()
     assert "using saved checkpoint grades" in progress
     assert "museum" not in progress.casefold()
@@ -123,10 +139,32 @@ def test_training_logs_validation_loss_without_generating_answers(tmp_path, monk
     assert not (tmp_path / "validation").exists()
 
 
-def test_post_training_surfaces_an_incomplete_saved_checkpoint(tmp_path):
-    from test_crsecpo_training import resume_checkpoint
-
-    saved = resume_checkpoint(tmp_path / "checkpoint-8")
-    (saved / "optimizer.pt").unlink()
-    with pytest.raises(ValueError, match=r"checkpoint-8.*optimizer.pt"):
+@pytest.mark.parametrize("distinct", [False, True])
+def test_final_only_skips_incomplete_earlier_checkpoint_and_preserves_final_identity(tmp_path, distinct):
+    earlier, terminal = _saved_arm(tmp_path, distinct=distinct)
+    at_final_step = [(4, terminal), (4, tmp_path)] if distinct else [(4, terminal)]
+    assert replay.checkpoints_for_arm(tmp_path) == [(2, earlier), *at_final_step]
+    (earlier / "optimizer.pt").unlink()
+    assert replay.checkpoints_for_arm(tmp_path, final_step_only=True) == at_final_step
+    with pytest.raises(ValueError, match=r"checkpoint-2.*optimizer.pt"):
         replay.checkpoints_for_arm(tmp_path)
+
+
+def test_final_only_validates_terminal_weights_and_step_without_resume_files(tmp_path):
+    _, terminal = _saved_arm(tmp_path, distinct=False)
+    for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth"):
+        (terminal / name).unlink()
+    assert replay.checkpoints_for_arm(tmp_path, final_step_only=True) == [(4, terminal)]
+    with pytest.raises(ValueError, match=r"checkpoint-4.*optimizer.pt"):
+        replay.checkpoints_for_arm(tmp_path)
+
+    state_path = terminal / "trainer_state.json"
+    state = json.loads(state_path.read_bytes())
+    state_path.write_text(json.dumps({**state, "global_step": 3}))
+    with pytest.raises(ValueError, match="checkpoint-4"):
+        replay.checkpoints_for_arm(tmp_path, final_step_only=True)
+
+    state_path.write_text(json.dumps(state))
+    (terminal / "adapter_model.safetensors").write_bytes(b"incomplete")
+    with pytest.raises(ValueError, match="incomplete safetensors adapter"):
+        replay.checkpoints_for_arm(tmp_path, final_step_only=True)

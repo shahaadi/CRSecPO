@@ -1,6 +1,7 @@
 """Offline round trip across collection, training, grading, mirroring and restart."""
 import json
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from secpo.crsecpo.inference import AdapterBackend, GenerationConfig, ModelSpec
 from secpo.crsecpo.journal_restore import restore_journals
 from secpo.crsecpo.json_io import atomic_write_jsonl, load_jsonl
 from secpo.crsecpo.mirror import mirror
+from secpo.crsecpo.sweep_storage import archive_journals
 from test_crsecpo_evaluation import Backend
 from test_crsecpo_pairs import ScriptedBackend, candidate
 
@@ -43,7 +45,8 @@ def tiny_snapshot(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which("rsync"), reason="Drive mirroring requires rsync")
-def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_path, monkeypatch):
+@pytest.mark.parametrize("final_only", [False, True])
+def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_path, monkeypatch, final_only):
     spec, tokenizer, model = tiny_snapshot(tmp_path, monkeypatch)
     seed = 42
     monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
@@ -99,8 +102,19 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     monkeypatch.setattr(grade_queue, "_backend_from_config", lambda *a, **k: judge)
     monkeypatch.setattr(checkpoint_validation, "arms_for_seed", lambda parent, *a, **k: [parent / arm.relative_to(root)])
     output = root / f"checkpoint_validation_{seed}"
-    checkpoint_validation.evaluate_seed(root, seed, tmp_path / "validation.jsonl", output, queue=tmp_path / "lost-queue")
+    initial_queue = tmp_path / "initial-queue"
+    checkpoint_validation.evaluate_seed(root, seed, tmp_path / "validation.jsonl", output,
+                                        queue=initial_queue, final_only=final_only)
     assert not judge.calls
+    if final_only:
+        (initial_queue / "finish").touch()
+        grade_queue.drain(initial_queue)
+        assert len(judge.calls) == 2
+        assert not (output / "eval" / f"v0_{seed}" / "sft" / "validation" / "step-000001").exists()
+        final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
+        assert [item["step"] for item in final_plan["checkpoints"]] == [2]
+        archive_journals(output)
+        (output / "final_storage_finalized").touch()
     final_eval = run / "eval/sft"
     run_evaluation(load_jsonl(tmp_path / "test.jsonl"), {"sft": AdapterBackend(spec, arm, device="cpu")},
                    judge, final_eval, rubric="museum", generation_config=GenerationConfig(2, 0, 1))
@@ -122,17 +136,33 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
             ("combined answer<|eot_id|>", "ordinary answer<|eot_id|>")] * 2
     output = restored / output.name
     queue = tmp_path / "restored-queue"
-    monkeypatch.setattr(checkpoint_validation.ValidationModels, "policy",
-                        lambda *a, **k: pytest.fail("restored snapshots must skip GPU generation"))
+    loaded = []
+    original_policy = checkpoint_validation.ValidationModels.policy
+
+    @contextmanager
+    def track_policy(self, spec, config, settings, adapter, *args):
+        loaded.append(adapter.name)
+        with original_policy(self, spec, config, settings, adapter, *args) as policy:
+            yield policy
+
+    monkeypatch.setattr(checkpoint_validation.ValidationModels, "policy", track_policy)
     checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=queue)
     (queue / "finish").touch()
     grade_queue.drain(queue)
-    assert len(judge.calls) == calls + 4
-    for step in (1, 2):
-        directory = output / f"eval/v0_{seed}/sft/validation/step-{step:06}"
-        results = next(directory.glob("*/results.jsonl"))
-        snapshot = load_validation_snapshot(results.parent)
-        records, _ = read_evaluation_results(results)
+    assert loaded == (["checkpoint-1"] if final_only else [])
+    assert len(judge.calls) == calls + (2 if final_only else 4)
+    full_plan = json.loads((output / "checkpoint_plan.json").read_bytes())
+    assert [item["step"] for item in full_plan["checkpoints"]] == [1, 2]
+    if final_only:
+        assert not (output / "final_storage_finalized").exists()
+        assert full_plan["checkpoints"][-1:] == final_plan["checkpoints"]
+        assert {state.name for state in (restored / arm.relative_to(root)).glob("checkpoint-*")} == {
+            "checkpoint-1", "checkpoint-2",
+        }
+    for entry in full_plan["checkpoints"]:
+        report = output / entry["report"]
+        snapshot = load_validation_snapshot(report)
+        records, _ = read_evaluation_results(report / "results.jsonl")
         assert [r["answer"] for r in records] == [c["text"] for c in snapshot["completions"]]
         assert all(r["grade"]["status"] == "resolved" for r in records)
     checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=queue)

@@ -46,8 +46,9 @@ Each sweep invocation chooses a random unused seed and evaluates the
 **frozen** base once, then generates pairs, trains SFT, DPO, and CRSecPO, and
 evaluates and aggregates the results for each prompt variant. It uses that seed
 for pair generation, training, validation, and test evaluation. Run the same
-command again for a new seed, or append `--resume SEED` to continue an interrupted
-sweep with the printed seed. Resume with the same settings. Each variant checks the
+command again for a new seed. To continue an interrupted sweep, use the resume
+command printed at startup. It includes the seed, output root, and validation
+mode. Reapply any other custom environment settings. Each variant checks the
 train, validation, and test file hashes against the seed’s baseline before starting.
 
 After the original sweep is archived, the driver trains four additional
@@ -111,10 +112,10 @@ settings are stored once in the collection manifest. Readers verify these refere
 training row. Keep the base and variant directories together when moving or
 restoring outputs.
 
-To keep storage and grading costs within the experiment budget, new runs save
-a checkpoint every **eight optimizer steps** and at the final step. After training,
-the sweep generates and grades validation responses at each of those checkpoints.
-For a 28-step run, these are steps 8, 16, 24, and 28. Validation loss is still
+To keep storage and grading costs within the experiment budget, new runs save a
+checkpoint every **six optimizer steps** and at the final step. By default, the
+sweep generates and grades validation responses at each of those checkpoints after training.
+For a 28-step run, these are steps 6, 12, 18, 24, and 28. Validation loss is still
 recorded after every optimizer step. Set `SAVE_STEPS` before starting a new run to
 choose another interval. Resumed variants use the interval in their saved config.
 
@@ -182,8 +183,10 @@ To export an entire completed seed for transfer or cold storage, run
 Choose a new local archive path outside the run directories on a filesystem
 that supports hard links. The source can be a mounted Drive mirror. The export
 includes the v2-pair controls and post-training validation tree when present.
-Check `checkpoint_validation_<seed>/storage_finalized` before exporting if
-you need the finished post-training reports. The exporter
+Under `checkpoint_validation_<seed>/`, `storage_finalized` marks a finished
+full validation pass and `final_storage_finalized` marks a finished final-only
+pass. Their indexes are `checkpoint_plan.json` and `final_checkpoint_plan.json`,
+respectively. The exporter
 checks completion receipts, recorded final adapter identities, compact aggregate
 references, and the results and input dictionaries used by validation journals
 with shared-input references. It verifies every archived file against the source and groups the
@@ -291,6 +294,25 @@ drains before the sweep exits. An interrupted run reuses completed grades and
 saved answer snapshots. Only the final adapters go into held-out test evaluation,
 and every seed retains its own base judgment.
 
+Set `CRSECPO_VALIDATION_FINAL_ONLY` when launching or resuming the sweep to
+choose which checkpoints generate and grade validation answers in Stage 7.
+
+| Value | Checkpoints evaluated on the validation prompts |
+| --- | --- |
+| `0` (default) | Every saved checkpoint, including the fully trained adapter. |
+| `1` | The fully trained adapter for each training arm. |
+| `2` | None. The sweep finishes after held-out test evaluation. |
+
+All three modes use the usual checkpoint saving, per-step validation loss, and
+held-out test evaluation. Resume the same seed and output root to fill in
+missing validation reports. The sweep reuses previously completed grades,
+training, and test results.
+
+```bash
+CRSECPO_VALIDATION_FINAL_ONLY=2 bash scripts/experiment/run_prompt_sweep.sh
+CRSECPO_VALIDATION_FINAL_ONLY=0 bash scripts/experiment/run_prompt_sweep.sh --resume SEED
+```
+
 Watch `progress.log` inside the active run directory for generation batches,
 prompt completions, grading, and checkpoint saves. For example, with the default
 Colab paths, `tail -f /content/crsecpo_out/v0_<seed>/progress.log` follows v0.
@@ -302,9 +324,12 @@ Setup and copy/verification operations report their heartbeats in the console.
 Logs contain identifiers, counts, and timings. The next completed Drive backup
 preserves new local artifacts.
 
-Standalone Stage 3 retains its inline validation behavior.
-Set `CRSECPO_DEFER_VALIDATION=0` to use inline validation for the sweep too,
-with `VALIDATION_JUDGE_STEPS` controlling that interval.
+Standalone training runs validation inline by default. Setting
+`CRSECPO_VALIDATION_FINAL_ONLY` to `1` or `2` also skips inline generation and
+grading during standalone training. To use inline validation in a full sweep,
+set `CRSECPO_VALIDATION_FINAL_ONLY=0` and `CRSECPO_DEFER_VALIDATION=0`.
+On a new run the inline interval defaults to `SAVE_STEPS`. Set
+`VALIDATION_JUDGE_STEPS` to override it.
 For an explicit second judgment, run stage 4 with `EVAL_REGRADE=1`. It
 reuses each published answer at its original decoding settings, including
 partial answers, and obtains fresh verdicts. A same-settings repair with

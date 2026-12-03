@@ -79,13 +79,15 @@ def restore_journals(mirror, local, *, retry=False):
             # hide the newer verified archive after rsync.
             mirrored_names = set(files)
             journals = {name.removesuffix(".gz").removesuffix(".refs") for name in files
-                        if name.endswith((".jsonl.gz", ".jsonl.refs.gz"))}
+                        if name.endswith((".jsonl.gz", ".jsonl.refs.gz")) or name == "validation_answers.json.gz"}
             # Reference journals use the sibling result rows as their dictionary.
             for name in sorted(journals, key=lambda name: name != "results.jsonl"):
                 source = parent / name
                 relative = source.relative_to(mirror)
-                if not (is_active_journal(relative) or (relative.parts[0] == "checkpoints"
-                                                        and is_validation_results(relative))):
+                validation_file = (name in ("results.jsonl", "validation_answers.json")
+                                   and relative.parts[0] in ("checkpoints", "eval")
+                                   and is_validation_results(relative.with_name("results.jsonl")))
+                if not (is_active_journal(relative) or validation_file):
                     continue
                 target = _safe_local(local, relative)
                 if not target.is_file():

@@ -25,6 +25,20 @@ if [ "${CRSECPO_SETUP_ONLY:-0}" = 1 ]; then
   return 0
 fi
 
+# Standalone training defaults to inline validation. Both partial validation
+# modes need deferred generation and retained checkpoints for later backfill.
+export CRSECPO_KEEP_CHECKPOINTS="${CRSECPO_KEEP_CHECKPOINTS:-1}"
+case "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" in
+  1|2)
+    export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-1}"
+    if [ "$CRSECPO_DEFER_VALIDATION" != 1 ] || [ "$CRSECPO_KEEP_CHECKPOINTS" != 1 ]; then
+      echo "Partial or skipped checkpoint validation requires CRSECPO_DEFER_VALIDATION=1 and CRSECPO_KEEP_CHECKPOINTS=1 (both defaults)." >&2
+      exit 2
+    fi ;;
+  0) export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-0}" ;;
+  *) echo "CRSECPO_VALIDATION_FINAL_ONLY must be 0, 1, or 2." >&2; exit 2 ;;
+esac
+
 # ---- data (the 75/10/15 preview splits already in the repo) ----
 export SPLIT_DIR="${SPLIT_DIR:-${REPO_ROOT}/data/crsecpo_preview}"
 export TRAIN_CANDIDATES="${SPLIT_DIR}/train.jsonl"
@@ -117,8 +131,6 @@ stop_periodic_backup() {
 }
 export -f backup_work 2>/dev/null || true
 export WORK DRIVE_BACKUP
-export CRSECPO_KEEP_CHECKPOINTS="${CRSECPO_KEEP_CHECKPOINTS:-1}"
-export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-0}"
 export PAIRS_DIR="${WORK}/pairs"
 export FROZEN_DIR="${WORK}/frozen_train"      # holds the balanced 50/50 train_pairs.jsonl
 export TRAIN_OUT="${WORK}/checkpoints"        # per-method adapters land in $TRAIN_OUT/<method>
@@ -168,9 +180,9 @@ if [ -z "${VALIDATION_JUDGE_STEPS_EXPLICIT:-}" ]; then
   if [ -n "${VALIDATION_JUDGE_STEPS:-}" ]; then VALIDATION_JUDGE_STEPS_EXPLICIT=1; fi
 fi
 export VALIDATION_JUDGE_STEPS_EXPLICIT
-export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-8}"
+export SAVE_STEPS="${SAVE_STEPS:-6}"
+export VALIDATION_JUDGE_STEPS="${VALIDATION_JUDGE_STEPS:-$SAVE_STEPS}"
 export VALIDATION_JUDGE_BATCH_SIZE="${VALIDATION_JUDGE_BATCH_SIZE:-32}"
-export SAVE_STEPS="${SAVE_STEPS:-8}"
 export POLICY_PAIR_BATCHING="${POLICY_PAIR_BATCHING:-0}"
 export POLICY_PAIR_BENCHMARK="${POLICY_PAIR_BENCHMARK:-0}"
 export POLICY_PAIR_MAX_TOKENS="${POLICY_PAIR_MAX_TOKENS:-4096}"

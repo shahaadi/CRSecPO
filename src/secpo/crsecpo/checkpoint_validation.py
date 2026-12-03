@@ -18,26 +18,32 @@ from .progress import report, watch
 from .prompts import RUBRIC, digest
 
 
-def checkpoints_for_arm(arm):
-    """Use every usable scheduled checkpoint and, if distinct, the final export."""
+def checkpoints_for_arm(arm, *, final_step_only=False):
+    """Find scheduled checkpoints in scope and include the final export if distinct."""
+    final = checkpoint_state(arm, resume=False)
+    final_step = final["global_step"]
+    if final_step != final["max_steps"]:
+        raise ValueError(f"Training has not finished: {arm}")
     checkpoints = []
     for path in arm.glob("checkpoint-*"):
         suffix = path.name.removeprefix("checkpoint-")
         if not suffix.isascii() or not suffix.isdecimal():
             continue
+        step = int(suffix)
+        if final_step_only and step != final_step:
+            continue
         if path.is_symlink():
             raise ValueError(f"Unexpected checkpoint symlink: {path}")
-        # A completed arm should have complete resume state in every numbered
-        # directory. Surface a damaged copy instead of silently omitting a step.
-        checkpoint_state(path)
-        checkpoints.append((int(suffix), path))
+        # Final-only needs this adapter to identify the final report. Full
+        # validation also verifies that every numbered checkpoint can resume.
+        state = checkpoint_state(path, resume=not final_step_only)
+        if state["global_step"] != step:
+            raise ValueError(f"Checkpoint number differs from Trainer global_step: {path}")
+        checkpoints.append((step, path))
     checkpoints.sort()
-    final = checkpoint_state(arm, resume=False)
-    if final["global_step"] != final["max_steps"]:
-        raise ValueError(f"Training has not finished: {arm}")
-    if (not checkpoints or checkpoints[-1][0] != final["global_step"]
+    if (not checkpoints or checkpoints[-1][0] != final_step
             or adapter_content_sha256(arm) != adapter_content_sha256(checkpoints[-1][1])):
-        checkpoints.append((final["global_step"], arm))
+        checkpoints.append((final_step, arm))
     return checkpoints
 
 
@@ -94,7 +100,7 @@ class ValidationModels:
 
 
 @watch("saved-checkpoint validation")
-def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=None):
+def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=None, final_only=False):
     from ..training_cli import parse_training_config
     from .grade_queue import submit
     from .validation import FrozenValidationJudge, _previous_validation_lengths, _validation_judge
@@ -121,9 +127,10 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
         base = output / "eval" / arm.parent.parent.name / arm.name
         hosted = judge_config["judge_model"].get("provider") == "openai"
         standalone_judge = None
-        saved = checkpoints_for_arm(arm)
-        report(arm, f"checking {len(saved)} saved checkpoints")
-        for step, checkpoint in saved:
+        saved = checkpoints_for_arm(arm, final_step_only=final_only)
+        selected = saved[-1:] if final_only else saved
+        report(arm, "checking the final adapter only" if final_only else f"checking {len(saved)} saved checkpoints")
+        for step, checkpoint in selected:
             adapter, checksum, _, verify = _bind_adapter_to_base(spec, checkpoint, expected_adapter_sha256=None)
             key = digest("saved-checkpoint-validation-v1", checksum, candidate_sha,
                          spec.to_dict(), judge_config, settings)
@@ -140,10 +147,13 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
             # archival receipt before publishing any new outputs, including remotely.
             if not archive_pending:
                 archive_pending = True
-                (output / "storage_finalized").unlink(missing_ok=True)
+                receipt_dirs = [output]
                 if (os.environ.get("DRIVE_BACKUP") and os.environ.get("WORK")
                         and Path(os.environ["WORK"]).resolve() == output.resolve()):
-                    (Path(os.environ["DRIVE_BACKUP"]) / "storage_finalized").unlink(missing_ok=True)
+                    receipt_dirs.append(Path(os.environ["DRIVE_BACKUP"]))
+                for directory in receipt_dirs:
+                    for receipt in ("storage_finalized", "final_storage_finalized"):
+                        (directory / receipt).unlink(missing_ok=True)
             if hosted and not queue:
                 raise ValueError("API checkpoint validation needs its background grade queue")
             if hosted and has_stored_jsonl(destination / "validation_answers.json"):
@@ -183,7 +193,7 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
                 write_validation_counts(destination, result)
                 report(step_dir, "checkpoint validation and grading saved")
 
-    index = output / "checkpoint_plan.json"
+    index = output / ("final_checkpoint_plan.json" if final_only else "checkpoint_plan.json")
     plan = {"seed": seed, "validation_candidates_sha256": candidate_sha, "checkpoints": plan}
     if not index.is_file() or json.loads(index.read_bytes()) != plan:
         atomic_write_json(index, plan)
@@ -196,10 +206,11 @@ def main():
     parser.add_argument("validation", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--no-controls", action="store_true")
+    parser.add_argument("--final-only", action="store_true", help="Validate only the finished adapter for each arm")
     parser.add_argument("--queue", default=os.environ.get("CRSECPO_CHECKPOINT_GRADE_QUEUE"))
     args = parser.parse_args()
     evaluate_seed(args.root, args.seed, args.validation, args.output,
-                  controls=not args.no_controls, queue=args.queue)
+                  controls=not args.no_controls, queue=args.queue, final_only=args.final_only)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,15 @@ if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--resume" ] || [ -z "$2" ]; 
   usage
   exit 2
 fi
+case "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" in
+  0) ;;
+  1|2)
+    if [ "$CRSECPO_DEFER_VALIDATION" != 1 ] || [ "$CRSECPO_KEEP_CHECKPOINTS" != 1 ]; then
+      echo "Partial or skipped checkpoint validation requires CRSECPO_DEFER_VALIDATION=1 and CRSECPO_KEEP_CHECKPOINTS=1 (both defaults)." >&2
+      exit 2
+    fi ;;
+  *) echo "CRSECPO_VALIDATION_FINAL_ONLY must be 0, 1, or 2." >&2; exit 2 ;;
+esac
 require_judge_key() {
   if [ -n "$OPENAI_JUDGE_MODEL" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
     echo "Set OPENAI_API_KEY for ${OPENAI_JUDGE_MODEL}, or set OPENAI_JUDGE_MODEL='' for the local judge." >&2
@@ -71,7 +80,8 @@ PY
 export SEED
 echo "Experiment seed: ${SEED}"
 echo "Experiment output root: ${ROOT}"
-echo "Resume after an interruption with: bash ${SCRIPT_DIR}/run_prompt_sweep.sh --resume ${SEED}"
+printf 'Resume after an interruption with: CRSECPO_VALIDATION_FINAL_ONLY=%s WORK=%q bash %q --resume %s\n' \
+  "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" "$ROOT" "$SCRIPT_DIR/run_prompt_sweep.sh" "$SEED"
 
 BASE_NAME="base_${SEED}"
 export BASE_EVAL_DIR="${LOCAL_ROOT}/${BASE_NAME}/eval/base"

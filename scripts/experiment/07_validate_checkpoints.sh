@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+case "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" in
+  2) echo "Skipping Stage 7 validation generation and grading."; exit 0 ;;
+  0|1) ;;
+  *) echo "CRSECPO_VALIDATION_FINAL_ONLY must be 0, 1, or 2." >&2; exit 2 ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORIGINAL_ROOT="$1"
 source "${SCRIPT_DIR}/config.sh"
@@ -27,6 +32,11 @@ if [ -n "${DRIVE_BACKUP:-}" ]; then
 fi
 args=(--queue "$QUEUE")
 if [ "${CRSECPO_V2_CONTROLS:-1}" = 0 ]; then args+=(--no-controls); fi
+receipt=storage_finalized
+if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
+  args+=(--final-only)
+  receipt=final_storage_finalized
+fi
 python -m secpo.crsecpo.checkpoint_validation "$ORIGINAL_ROOT" "$SEED" "$VAL_CANDIDATES" "$WORK" "${args[@]}"
 touch "$QUEUE/finish"
 wait "$GRADE_PID"
@@ -34,10 +44,10 @@ GRADE_PID=""
 if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; SYNC_PID=""; fi
 # Publish the latest result dictionaries before referencing them from archived journals.
 backup_work
-if [ ! -f "$WORK/storage_finalized" ]; then
+if [ ! -f "$WORK/$receipt" ]; then
   echo "Archiving checkpoint validation answers, grades, and result rows."
   python -m secpo.crsecpo.sweep_storage archive "$WORK" "${DRIVE_BACKUP:-}"
-  touch "$WORK/storage_finalized"
+  touch "$WORK/$receipt"
   backup_work
 fi
 BACKUP_DONE=1
