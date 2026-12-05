@@ -50,10 +50,10 @@ out = Path(os.environ["OUT"])
 mode = os.environ.get("MODE", "normal")
 
 if control_template:
-    # Use the already-applied v2 protocol, changing only the evaluated adapter.
+    # Use the already-applied v0 protocol, changing only the evaluated adapter.
     config = json.loads(Path(control_template).read_bytes())
     if config["seed"] != int(os.environ["SEED"]) or ck != "crsecpo" or not os.environ.get("ADAPTER"):
-        raise ValueError("The shared-pair evaluation needs a CRSecPO control from the saved v2 seed")
+        raise ValueError("The shared-pair evaluation needs a CRSecPO control from the saved v0 seed")
     config["adapter_path"] = os.environ["ADAPTER"]
     write_generated_config(out, config)
     print(str(out))

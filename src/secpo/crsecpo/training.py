@@ -275,19 +275,20 @@ def _training_config_snapshot(config):
 
 
 def _reference_control_row(row, config, tokenizer, collator):
-    """Change only the reference after replay has verified the original v2 pair."""
+    """Change only the scoring reference after replay has verified the original pair."""
     from .inference import render_messages
     from .prompts import answer_messages, prompt_variant
 
-    if prompt_variant(row["pair_metadata"]["prompt_version"]) != "v2":
-        raise PreferenceSchemaError("Reference controls require original v2 pairs")
+    pair_variant = config.reference_control.get("pair_variant", "v2")
+    if prompt_variant(row["pair_metadata"]["prompt_version"]) != pair_variant:
+        raise PreferenceSchemaError(f"Reference controls require original {pair_variant} pairs")
     variant = config.reference_control["variant"]
     clean = render_messages(tokenizer, answer_messages(row, "combined", prompt_version=variant))
     length = collator.checked_prompt_length("clean_prompt", clean)
     if ((config.max_prompt_length is not None and length > config.max_prompt_length)
             or any(length + len(collator._cached_tokens(row[key])) > config.max_length
                    for key in ("chosen", "rejected"))):
-        raise PairLengthError(f"{row['id']}: {variant} reference exceeds the v2 control token budget")
+        raise PairLengthError(f"{row['id']}: {variant} reference exceeds the {pair_variant} control token budget")
     return {**row, "clean_prompt": clean}
 
 
@@ -337,7 +338,7 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
     errors = []
     with _read_pair_rows(path) as (stored_rows, input_hash):
         if control and input_hash != control["train_sha256"]:
-            raise PreferenceSchemaError("Reference control training pairs differ from the saved v2 manifest")
+            raise PreferenceSchemaError("Reference control training pairs differ from the saved donor manifest")
         for row in stored_rows.expanded():
             if not isinstance(row, dict):
                 raise PreferenceSchemaError("each pair must be an object")
@@ -674,7 +675,7 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
     reference_hash = hashlib.sha256() if control else None
     with _read_pair_rows(path) as (stored_rows, input_hash):
         if control and input_hash != control["validation_sha256"]:
-            raise PreferenceSchemaError("Reference control validation pairs differ from the saved v2 manifest")
+            raise PreferenceSchemaError("Reference control validation pairs differ from the saved donor manifest")
         for row in stored_rows.expanded():
             if not isinstance(row, dict):
                 raise PreferenceSchemaError("each pair must be an object")

@@ -16,6 +16,7 @@ from .inference import GenerationConfig, HFBackend, ModelSpec, _bind_adapter_to_
 from .json_io import atomic_write_json, has_stored_jsonl, load_json_records, sha256
 from .progress import report, watch
 from .prompts import RUBRIC, digest
+from .v0_controls import VARIANTS as CONTROL_VARIANTS
 
 
 def checkpoints_for_arm(arm, *, final_step_only=False):
@@ -52,8 +53,8 @@ def arms_for_seed(root, seed, *, controls):
         for method in ("sft", "dpo", "crsecpo"):
             yield root / f"{variant}_{seed}" / "checkpoints" / method
     if controls:
-        for variant in ("v0", "v1", "v3", "v4"):
-            yield root / f"v2_controls_{seed}" / "checkpoints" / variant
+        for variant in CONTROL_VARIANTS:
+            yield root / f"v0_controls_{seed}" / "checkpoints" / variant
 
 
 class ValidationModels:
@@ -195,7 +196,11 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
 
     index = output / ("final_checkpoint_plan.json" if final_only else "checkpoint_plan.json")
     plan = {"seed": seed, "validation_candidates_sha256": candidate_sha, "checkpoints": plan}
-    if not index.is_file() or json.loads(index.read_bytes()) != plan:
+    previous = json.loads(index.read_bytes()) if index.is_file() else None
+    if previous != plan:
+        if previous and any(entry["checkpoint"].startswith(f"v2_controls_{seed}/")
+                            for entry in previous["checkpoints"]):
+            atomic_write_json(index.with_name("v2_controls_" + index.name), previous)
         atomic_write_json(index, plan)
 
 

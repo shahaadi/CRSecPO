@@ -38,7 +38,7 @@ def tiny_snapshot(tmp_path, monkeypatch):
     model = LlamaForCausalLM(LlamaConfig(vocab_size=len(words), hidden_size=16, intermediate_size=24,
         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2, bos_token_id=1, eos_token_id=2))
     # Ensure the genuine HF decoder returns one visible answer token plus a terminator.
-    model.generation_config.forced_bos_token_id = words.index("museum")
+    model.generation_config.begin_suppress_tokens = [i for i, word in enumerate(words) if word != "museum"]
     model.generation_config.forced_eos_token_id = words.index("<|eot_id|>")
     model.save_pretrained(snapshot)
     return ModelSpec(name, revision, name, revision), tokenizer, model

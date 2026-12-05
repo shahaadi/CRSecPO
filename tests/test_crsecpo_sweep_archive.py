@@ -257,13 +257,14 @@ def test_pack_checks_deferred_inputs_without_any_reference_journal(seed, tmp_pat
 
 
 def test_export_includes_optional_seed_outputs_and_rolls_back_if_a_run_appears(seed, tmp_path, monkeypatch):
-    model = _put(seed / "v2_controls_42/checkpoints/v1/checkpoint-2/optimizer.pt", b"retained")
+    model = _put(seed / "v0_controls_42/checkpoints/v1/checkpoint-2/optimizer.pt", b"current")
+    historical = _put(seed / "v2_controls_42/checkpoints/v1/checkpoint-2/optimizer.pt", b"retained")
     report = _put(seed / "checkpoint_validation_42/eval/v0_42/sft/validation/step-000002/metrics.json")
     unrelated = _put(seed / "checkpoint_validation_99/item")
     output = tmp_path / "seed.tar.xz"
     sweep_archive.pack_sweep(seed, 42, output)
     with tarfile.open(output, "r:xz") as archive:
-        for path in (model, report):
+        for path in (model, historical, report):
             assert archive.extractfile(path.relative_to(seed).as_posix()).read() == path.read_bytes()
         assert unrelated.relative_to(seed).as_posix() not in archive.getnames()
 

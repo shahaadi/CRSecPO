@@ -15,13 +15,13 @@ source "${SCRIPT_DIR}/config.sh"
 EVAL_MODE="${1:-all}"
 case "$EVAL_MODE" in
   all|base|trained) TRAINED_SLOTS=(sft dpo crsecpo); PUBLIC_SLOTS=(base sft dpo crsecpo) ;;
-  v2-controls)
-    TRAINED_SLOTS=(v0 v1 v3 v4)
+  v0-controls)
+    TRAINED_SLOTS=(v1 v2 v3 v4)
     PUBLIC_SLOTS=("${TRAINED_SLOTS[@]}")
-    : "${CRSECPO_CONTROL_EVAL_TEMPLATE:?Missing the saved v2 evaluation config}"
+    : "${CRSECPO_CONTROL_EVAL_TEMPLATE:?Missing the saved v0 evaluation config}"
     settings="$(python - "$CRSECPO_CONTROL_EVAL_TEMPLATE" "$SEED" "$REPAIR_JUDGE_TOKENS" <<'PY'
 import sys
-from secpo.crsecpo.v2_controls import load_eval_template
+from secpo.crsecpo.v0_controls import load_eval_template
 
 config = load_eval_template(sys.argv[1], int(sys.argv[2]))
 judge = config["judge_model"]
@@ -34,7 +34,7 @@ PY
     if [ "$OPENAI_JUDGE_MODEL" = - ]; then OPENAI_JUDGE_MODEL=""; fi
     export EVAL_BACKEND REPAIR_JUDGE_TOKENS OPENAI_JUDGE_MODEL
     ;;
-  *) echo "Usage: $0 [all|base|trained|v2-controls]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [all|base|trained|v0-controls]" >&2; exit 2 ;;
 esac
 
 # Serialize recovery, grade submission and publication swaps for this variant.
@@ -201,7 +201,7 @@ count_failed () { python "${SCRIPT_DIR}/_count_failed.py" "$1/results.jsonl"; }
 
 run_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
   local slot="$1" ck="$1" adapter="$2"
-  if [ "$EVAL_MODE" = v2-controls ]; then ck=crsecpo; fi
+  if [ "$EVAL_MODE" = v0-controls ]; then ck=crsecpo; fi
   local -a defer=()
   local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" normal "$slot")"
   local out="${EVAL_DIR}/${slot}" log="${CFG_DIR}/eval_${slot}.log"
@@ -287,7 +287,7 @@ dir_budget () {  # the max_new_tokens recorded in a dir's protocol.json ("" if n
 
 repair_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
   local slot="$1" ck="$1" adapter="$2"
-  if [ "$EVAL_MODE" = v2-controls ]; then ck=crsecpo; fi
+  if [ "$EVAL_MODE" = v0-controls ]; then ck=crsecpo; fi
   if [[ "$READY_CHECKPOINTS" == *" $slot "* ]]; then return 0; fi
   local out="${EVAL_DIR}/${slot}"
   if [ ! -s "${out}/results.jsonl" ]; then
@@ -367,7 +367,7 @@ eval_ck () {
 
 LAST_CHECKPOINT=crsecpo
 if [ "$EVAL_MODE" = base ]; then LAST_CHECKPOINT=base; fi
-if [ "$EVAL_MODE" = v2-controls ]; then LAST_CHECKPOINT=v4; fi
+if [ "$EVAL_MODE" = v0-controls ]; then LAST_CHECKPOINT=v4; fi
 COMMON_BUDGET=""
 if [ "${EVAL_REGRADE:-0}" != 1 ]; then
   COMMON_BUDGET="$(python "${SCRIPT_DIR}/_make_eval_config.py" --common-budget)"

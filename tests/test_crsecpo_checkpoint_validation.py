@@ -23,6 +23,14 @@ def _saved_arm(arm, *, distinct):
     return earlier, terminal
 
 
+def test_validation_reuses_original_arms_and_adds_four_v0_pair_controls(tmp_path):
+    originals = list(replay.arms_for_seed(tmp_path, 17, controls=False))
+    assert len(set(originals)) == 15
+    assert tmp_path / "v0_17/checkpoints/crsecpo" in originals
+    controls = [tmp_path / "v0_controls_17/checkpoints" / variant for variant in ("v1", "v2", "v3", "v4")]
+    assert list(replay.arms_for_seed(tmp_path, 17, controls=True)) == originals + controls
+
+
 @pytest.mark.parametrize("hosted", [False, True])
 def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_path, monkeypatch, hosted):
     pytest.importorskip("torch")
@@ -77,7 +85,17 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
 
     monkeypatch.setattr(replay.ValidationModels, "policy", policy_for_checkpoint)
     first, resumed = tmp_path / "first-queue", tmp_path / "resumed-queue"
+    output.mkdir()
+    previous_plan = {"seed": seed, "validation_candidates_sha256": sha256(validation_path),
+                     "checkpoints": [{"checkpoint": "v2_controls_17/checkpoints/v1/checkpoint-2"}]}
+    for name in ("checkpoint_plan.json", "final_checkpoint_plan.json"):
+        (output / name).write_text(json.dumps(previous_plan))
+    (output / "storage_finalized").touch()
+    (output / "final_storage_finalized").touch()
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=first)
+    assert json.loads((output / "v2_controls_checkpoint_plan.json").read_bytes()) == previous_plan
+    assert not (output / "storage_finalized").exists()
+    assert not (output / "final_storage_finalized").exists()
     assert loaded == ["checkpoint-2", "checkpoint-4", "sft"]
     assert len(policy.calls) == 3
     if hosted:
@@ -113,6 +131,7 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     assert len(loaded) == len(policy.calls) == len(judge.calls) == 3
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused", final_only=True)
     final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
+    assert json.loads((output / "v2_controls_final_checkpoint_plan.json").read_bytes()) == previous_plan
     assert final_plan["checkpoints"] == index["checkpoints"][-1:]
     assert json.loads((output / "checkpoint_plan.json").read_bytes()) == index
     assert len(loaded) == len(policy.calls) == len(judge.calls) == 3

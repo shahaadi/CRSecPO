@@ -1,4 +1,4 @@
-"""Verify a completed legacy sweep and plan four reference-only v2-pair controls."""
+"""Verify a completed legacy sweep and plan four reference-only v0-pair controls."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from .json_io import atomic_write_json, sha256
 from .progress import report, watch
 from .prompts import prompt_variant
 
-VARIANTS = ("v0", "v1", "v3", "v4")
+VARIANTS = ("v1", "v2", "v3", "v4")
 METHODS = ("sft", "dpo", "crsecpo")
 
 
@@ -26,7 +26,7 @@ def verify_originals(root, seed, split_dir):
     manifests = {}
     for name in ("base", "v0", "v1", "v2", "v3", "v4"):
         run = root / f"{name}_{seed}"
-        report(run, "verifying saved training and evaluation for v2-pair controls")
+        report(run, "verifying saved training and evaluation for v0-pair controls")
         if not all((run / marker).is_file() for marker in ("run_complete", "storage_finalized")):
             raise ValueError(f"Missing original completion or archival receipt: {run}")
         if json.loads((run / "split_identity.json").read_bytes()) != {
@@ -54,29 +54,29 @@ def verify_originals(root, seed, split_dir):
 
 
 def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None):
-    """Expose only the v2 corpus and write configs/identity only under the new run."""
+    """Expose only the v0 corpus and write configs/identity only under the new run."""
     root, split_dir, output = map(lambda path: Path(path).resolve(), (root, split_dir, output))
-    if output.name != f"v2_controls_{seed}" or any(
+    if output.name != f"v0_controls_{seed}" or any(
             root / f"{name}_{seed}" in (output, *output.parents)
             for name in ("base", "v0", "v1", "v2", "v3", "v4")):
-        raise ValueError("Reference controls need their own v2_controls_<seed> directory")
+        raise ValueError("Reference controls need their own v0_controls_<seed> directory")
     originals = verify_originals(root, seed, split_dir)
-    source = root / f"v2_{seed}"
+    source = root / f"v0_{seed}"
     train = source / "frozen_train/train_pairs.jsonl"
     validation = source / "pairs/validation_pairs.jsonl"
     selection = json.loads(train.with_name("selection_manifest.json").read_bytes())
     hashes = {"train_sha256": collection_export_sha256(train, "pairs"),
               "validation_sha256": collection_export_sha256(validation, "pairs")}
-    if (prompt_variant(selection["prompt_version"]) != "v2"
+    if (prompt_variant(selection["prompt_version"]) != "v0"
             or selection.get("output_sha256") != hashes["train_sha256"]):
-        raise ValueError("Saved pairs are not the original frozen v2 selection")
+        raise ValueError("Saved pairs are not the original frozen v0 selection")
     for method in METHODS:
-        manifest, _ = originals["v2"][method]
+        manifest, _ = originals["v0"][method]
         if (manifest.get("input_sha256") != hashes["train_sha256"]
                 or manifest.get("validation_pairs_sha256") != hashes["validation_sha256"]
                 or manifest.get("common_selection") != selection):
-            raise ValueError(f"Shared pairs do not match the original v2 {method} manifest")
-    plan = {"schema_version": "crsecpo-v2-controls-v1", "seed": seed, "pairs": hashes,
+            raise ValueError(f"Shared pairs do not match the original v0 {method} manifest")
+    plan = {"schema_version": "crsecpo-v0-controls-v1", "seed": seed, "pairs": hashes,
             "original_training_manifests": {v: {m: value[1] for m, value in arms.items()}
                                             for v, arms in originals.items()}}
     binding = output / "controls_identity.json"
@@ -93,24 +93,24 @@ def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None)
     if cache is not None:
         # Keep the relative references intact without staging old model weights.
         cache = Path(cache).resolve()
-        for folder in (f"base_{seed}/pairs", f"v2_{seed}/pairs", f"v2_{seed}/frozen_train"):
+        for folder in (f"base_{seed}/pairs", f"v0_{seed}/pairs", f"v0_{seed}/frozen_train"):
             if (root / folder).is_dir():
                 staged = cache / folder
                 staged.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["rsync", "-a", "--", f"{root / folder}/", f"{staged}/"], check=True)
-        staged = cache / f"v2_{seed}"
+        staged = cache / f"v0_{seed}"
         train = staged / "frozen_train/train_pairs.jsonl"
         validation = staged / "pairs/validation_pairs.jsonl"
         if (collection_export_sha256(train, "pairs") != hashes["train_sha256"]
                 or collection_export_sha256(validation, "pairs") != hashes["validation_sha256"]
                 or json.loads(train.with_name("selection_manifest.json").read_bytes()) != selection):
-            raise ValueError("Cached pair data differs from the verified v2 files")
+            raise ValueError("Cached pair data differs from the verified v0 files")
     for variant in VARIANTS:
         original, _ = originals[variant]["crsecpo"]
         config = {**original["training_config"], "data_file": str(train), "eval_data_file": str(validation),
                   "validation_candidates_file": str(split_dir / "validation.jsonl"),
                   "output_dir": str(output / "checkpoints" / variant),
-                  "reference_control": {"variant": variant, **hashes}}
+                  "reference_control": {"pair_variant": "v0", "variant": variant, **hashes}}
         destination = output / "configs" / f"{variant}.json"
         if not destination.is_file() or json.loads(destination.read_bytes()) != config:
             atomic_write_json(destination, config)
@@ -118,7 +118,7 @@ def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None)
 
 
 def load_eval_template(path, seed):
-    """Read the original v2 applied config only if it matches its publication."""
+    """Read the original v0 applied config only if it matches its publication."""
     from .evaluation import _hash, _judge_template_sha256, _verify_protocol
     from .inference import GenerationConfig
     from .prompts import RUBRIC
@@ -135,11 +135,11 @@ def load_eval_template(path, seed):
             or _judge_template_sha256() != protocol["judge_template_sha256"]
             or ("judge_max_completion_tokens" in protocol
                 and config.get("judge_max_completion_tokens") != protocol["judge_max_completion_tokens"])):
-        raise ValueError("The original v2 applied evaluation config does not match its published protocol")
+        raise ValueError("The original v0 applied evaluation config does not match its published protocol")
     return config
 
 
-@watch("verifying the original sweep for v2-pair controls")
+@watch("verifying the original sweep for v0-pair controls")
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")
@@ -153,7 +153,7 @@ def main(argv=None):
         make_plan(args.root, args.seed, args.split_dir, args.output,
                   durable_output=args.durable_output, cache=args.cache)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Cannot run v2 reference controls: {error}\n")
+        parser.exit(1, f"Cannot run v0 reference controls: {error}\n")
 
 
 if __name__ == "__main__":

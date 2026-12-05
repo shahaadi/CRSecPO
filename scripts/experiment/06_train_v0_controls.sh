@@ -32,15 +32,15 @@ cleanup_controls() {
 trap cleanup_controls EXIT
 plan=(--durable-output "${DRIVE_BACKUP:-$WORK}")
 if [ -n "${DRIVE_BACKUP:-}" ]; then
-  PAIR_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-v2-pairs.XXXXXX")"
+  PAIR_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-v0-pairs.XXXXXX")"
   plan+=(--cache "$PAIR_CACHE_DIR")
 fi
-python -m secpo.crsecpo.v2_controls "$ORIGINAL_ROOT" "$SEED" "$SPLIT_DIR" "$WORK" "${plan[@]}"
+python -m secpo.crsecpo.v0_controls "$ORIGINAL_ROOT" "$SEED" "$SPLIT_DIR" "$WORK" "${plan[@]}"
 
 backup_controls_live() {
   backup_work || return
   if [ "${CRSECPO_KEEP_CHECKPOINTS:-1}" = 1 ]; then return 0; fi
-  for variant in v0 v1 v3 v4; do
+  for variant in v1 v2 v3 v4; do
     python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$variant" \
       "$DRIVE_BACKUP/checkpoints/$variant" --live-training || return
   done
@@ -62,13 +62,13 @@ sys.exit(not any(config.get("validation_judge_steps") and
 PY
 }
 if [ "${CRSECPO_DEFER_VALIDATION:-0}" != 1 ] &&
-   uses_api_judge "$CFG_DIR/v0.json" "$CFG_DIR/v1.json" "$CFG_DIR/v3.json" "$CFG_DIR/v4.json"; then
+   uses_api_judge "$CFG_DIR/v1.json" "$CFG_DIR/v2.json" "$CFG_DIR/v3.json" "$CFG_DIR/v4.json"; then
   export CRSECPO_VALIDATION_GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-controls-grade.XXXXXX")"
   python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VALIDATION_GRADE_QUEUE" --parent "$$" &
   GRADE_PID=$!
 fi
 
-for variant in v0 v1 v3 v4; do
+for variant in v1 v2 v3 v4; do
   arm="$TRAIN_OUT/$variant"
   cfg="$CFG_DIR/$variant.json"
   latest="$(python -m secpo.crsecpo.sweep_storage resume-source "$arm")"
@@ -78,14 +78,14 @@ for variant in v0 v1 v3 v4; do
     if [ -n "$GRADE_PID" ] && uses_api_judge "$cfg"; then
       python -m secpo.crsecpo.grade_queue validation-arm "$CRSECPO_VALIDATION_GRADE_QUEUE" "$arm" "$cfg"
     fi
-    echo "=== $variant reference on v2 pairs already complete ==="
+    echo "=== $variant reference on v0 pairs already complete ==="
     continue
   fi
   if [ "${CRSECPO_DEFER_VALIDATION:-0}" != 1 ] && [ -z "${OPENAI_API_KEY:-}" ] && uses_api_judge "$cfg"; then
     echo "Set OPENAI_API_KEY to resume the saved validation judge settings." >&2
     exit 1
   fi
-  echo "=== $variant reference on v2 pairs ==="
+  echo "=== $variant reference on v0 pairs ==="
   if [ -n "$latest" ]; then
     args+=(--resume-from-checkpoint "$latest")
   elif [ -d "$arm" ]; then
@@ -117,21 +117,21 @@ for variant in v0 v1 v3 v4; do
 done
 
 if [ -n "$GRADE_PID" ]; then
-  echo "Waiting for remaining v2 control validation grades."
+  echo "Waiting for remaining v0 control validation grades."
   touch "$CRSECPO_VALIDATION_GRADE_QUEUE/finish"
   wait "$GRADE_PID"
   GRADE_PID=""
 fi
-echo "Finished v2-pair reference controls: ${DRIVE_BACKUP:-$WORK}/checkpoints/{v0,v1,v3,v4}"
+echo "Finished v0-pair reference controls: ${DRIVE_BACKUP:-$WORK}/checkpoints/{v1,v2,v3,v4}"
 
 if [ -n "$SYNC_PID" ]; then
   stop_periodic_backup "$SYNC_PID"
   SYNC_PID=""
 fi
-export CRSECPO_CONTROL_EVAL_TEMPLATE="$ORIGINAL_ROOT/v2_${SEED}/configs/eval_crsecpo.applied.json"
-EVAL_REGRADE=0 EVAL_FORCE_FRESH=0 bash "${SCRIPT_DIR}/04_eval_safety.sh" v2-controls
+export CRSECPO_CONTROL_EVAL_TEMPLATE="$ORIGINAL_ROOT/v0_${SEED}/configs/eval_crsecpo.applied.json"
+EVAL_REGRADE=0 EVAL_FORCE_FRESH=0 bash "${SCRIPT_DIR}/04_eval_safety.sh" v0-controls
 if [ ! -f "$WORK/storage_finalized" ]; then
-  echo "Archiving v2 control response and grading journals."
+  echo "Archiving v0 control response and grading journals."
   python -m secpo.crsecpo.sweep_storage archive "$WORK" "${DRIVE_BACKUP:-}"
   touch "$WORK/storage_finalized"
 fi

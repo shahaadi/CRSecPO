@@ -10,6 +10,7 @@ export MAX_CANDIDATES="${MAX_CANDIDATES:-all}"
 export OPENAI_JUDGE_MODEL="${OPENAI_JUDGE_MODEL-gpt-5-mini}"
 export CRSECPO_KEEP_CHECKPOINTS="${CRSECPO_KEEP_CHECKPOINTS:-1}"
 export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-1}"
+export CRSECPO_V0_CONTROLS="${CRSECPO_V0_CONTROLS:-${CRSECPO_V2_CONTROLS:-1}}"
 
 usage() { echo "Usage: bash $0 [--resume SEED]" >&2; }
 if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--resume" ] || [ -z "$2" ]; }; then
@@ -205,11 +206,11 @@ cleanup_variant() {
   fi
 }
 
-run_v2_controls() (
-  [ "${CRSECPO_V2_CONTROLS:-1}" != 0 ] || exit 0
-  export WORK="${ROOT}/v2_controls_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/v2_controls_${SEED}" DRIVE_BACKUP=""
+run_v0_controls() (
+  [ "$CRSECPO_V0_CONTROLS" != 0 ] || exit 0
+  export WORK="${ROOT}/v0_controls_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/v0_controls_${SEED}" DRIVE_BACKUP=""
   unset CRSECPO_BASE_SPLIT_IDENTITY
-  bash "${SCRIPT_DIR}/06_train_v2_controls.sh" "$ROOT"
+  bash "${SCRIPT_DIR}/06_train_v0_controls.sh" "$ROOT"
 )
 
 validate_saved_checkpoints() (
@@ -235,9 +236,9 @@ if has_marker "$BASE_NAME" sweep_complete; then
       exit 1
     fi
   done
-  if [ "${CRSECPO_V2_CONTROLS:-1}" != 0 ]; then
-    echo "Original sweep ${SEED} is complete. Checking the v2-pair controls."
-    run_v2_controls
+  if [ "$CRSECPO_V0_CONTROLS" != 0 ]; then
+    echo "Original sweep ${SEED} is complete. Checking the v0-pair controls."
+    run_v0_controls
     validate_saved_checkpoints
     exit 0
   fi
@@ -309,5 +310,5 @@ finalize_storage "$BASE_NAME" v2
 in_run "$BASE_NAME" v2 mark_complete sweep_complete
 evict_run "$BASE_NAME"
 echo "Finished seed ${SEED}: ${ROOT}/${BASE_NAME} and ${ROOT}/v{0,1,2,3,4}_${SEED}"
-run_v2_controls
+run_v0_controls
 validate_saved_checkpoints

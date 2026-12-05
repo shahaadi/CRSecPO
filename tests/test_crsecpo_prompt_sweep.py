@@ -109,7 +109,7 @@ def test_invalid_validation_mode_fails_before_writing(tmp_path, mode):
     work = tmp_path / "work"
     env = {**os.environ, "WORK": str(work), "CRSECPO_VALIDATION_FINAL_ONLY": mode}
     for script, args in (("07_validate_checkpoints.sh", []), ("run_prompt_sweep.sh", []),
-                         ("03_train.sh", []), ("06_train_v2_controls.sh", [str(tmp_path)])):
+                         ("03_train.sh", []), ("06_train_v0_controls.sh", [str(tmp_path)])):
         invalid = subprocess.run(["bash", str(scripts / script), *args], capture_output=True, text=True,
                                  env=env)
         assert invalid.returncode == 2 and "must be 0, 1, or 2" in invalid.stderr
@@ -134,7 +134,7 @@ def test_standalone_validation_mode_conflicts_fail_before_restore(tmp_path, mode
     backup.mkdir()
     env = {"PATH": os.environ["PATH"], "WORK": str(work), "DRIVE_BACKUP": str(backup),
            "CRSECPO_VALIDATION_FINAL_ONLY": mode, conflict: "0"}
-    for command in (["bash", scripts / "03_train.sh"], ["bash", scripts / "06_train_v2_controls.sh", tmp_path]):
+    for command in (["bash", scripts / "03_train.sh"], ["bash", scripts / "06_train_v0_controls.sh", tmp_path]):
         result = subprocess.run(command, env=env, capture_output=True, text=True)
         assert result.returncode == 2 and conflict in result.stderr
         assert not work.exists()
@@ -171,7 +171,7 @@ def test_runner_skips_used_seed_and_resumes_only_unfinished_variants(tmp_path, d
     original = Path(__file__).resolve().parents[1] / "scripts" / "experiment" / "run_prompt_sweep.sh"
     runner = scripts / original.name
     shutil.copyfile(original, runner)
-    (scripts / "06_train_v2_controls.sh").write_text(
+    (scripts / "06_train_v0_controls.sh").write_text(
         'set -eu\n'
         '[ -f "$1/base_${SEED}/sweep_complete" ]\n'
         'for variant in v0 v1 v2 v3 v4; do [ -f "$1/${variant}_${SEED}/storage_finalized" ]; done\n'
@@ -179,7 +179,7 @@ def test_runner_skips_used_seed_and_resumes_only_unfinished_variants(tmp_path, d
     (scripts / "07_validate_checkpoints.sh").write_text(
         'set -eu\n'
         '[ -f "$1/base_${SEED}/sweep_complete" ]\n'
-        '[ "$(tail -n 1 "$CONTROLS_CALLS")" = "$1/v2_controls_${SEED}" ]\n'
+        '[ "$(tail -n 1 "$CONTROLS_CALLS")" = "$1/v0_controls_${SEED}" ]\n'
         'printf "%s\n" "$WORK" >> "$VALIDATION_CALLS"\n')
     (scripts / "config.sh").write_text("""
 if [[ "$WORK" == */drive/* ]]; then
@@ -235,7 +235,7 @@ backup_work() {
     validation_calls = tmp_path / "validation-calls"
     (root / "v4_12").mkdir(parents=True)
     env = {**os.environ, "OPENAI_JUDGE_MODEL": "", "WORK": str(root),
-           "CRSECPO_V2_CONTROLS": "1", "CONTROLS_CALLS": str(controls_calls),
+           "CRSECPO_V0_CONTROLS": "1", "CONTROLS_CALLS": str(controls_calls),
            "CRSECPO_KEEP_CHECKPOINTS": "0", "CRSECPO_DEFER_VALIDATION": "1",
            "VALIDATION_CALLS": str(validation_calls),
            "SWEEP_LOCAL_ROOT": str(local), "CALLS": str(log), "CACHE_PATHS": str(tmp_path / "cache-paths"),
@@ -273,14 +273,14 @@ backup_work() {
         reappeared = local / "v0_34"
         shutil.copytree(root / "v0_34", reappeared)
         (reappeared / "stage-artifact").write_text("local mutation")
-        blocked = subprocess.run(["bash", runner, "--resume", "34"], env={**env, "CRSECPO_V2_CONTROLS": "0"},
+        blocked = subprocess.run(["bash", runner, "--resume", "34"], env={**env, "CRSECPO_V0_CONTROLS": "0"},
                                  capture_output=True, text=True, timeout=30)
         assert blocked.returncode != 0 and "Drive copy is verified" in blocked.stderr
         assert (reappeared / "stage-artifact").read_text() == "local mutation"
         shutil.rmtree(reappeared)
 
     subprocess.run(["bash", runner, "--resume", "34"], env=env, check=True, capture_output=True, timeout=30)
-    assert controls_calls.read_text().splitlines() == [str(root / "v2_controls_34")]
+    assert controls_calls.read_text().splitlines() == [str(root / "v0_controls_34")]
     assert validation_calls.read_text().splitlines() == [str(root / "checkpoint_validation_34")]
     after_resume = (tmp_path / "cache-paths").read_text().splitlines()[len(before_resume):]
     assert len(set(after_resume)) == 1 and after_resume[0] != before_resume[0]
@@ -288,10 +288,15 @@ backup_work() {
     assert cleanup.stat().st_mtime == 1
     assert pending_cleanup.is_file()
     if api_mode:
+        # A completed historical v2 control set must neither satisfy nor block the new controls.
+        old_controls = root / "v2_controls_34"
+        old_controls.mkdir()
+        (old_controls / "storage_finalized").write_text("historical")
         completed = subprocess.run(["bash", runner, "--resume", "34"],
                                    env={**env, "OPENAI_API_KEY": ""}, capture_output=True, text=True, timeout=30)
-        assert completed.returncode == 0 and "Checking the v2-pair controls" in completed.stdout
-        assert len(controls_calls.read_text().splitlines()) == 2
+        assert completed.returncode == 0 and "Checking the v0-pair controls" in completed.stdout
+        assert controls_calls.read_text().splitlines() == [str(root / "v0_controls_34")] * 2
+        assert (old_controls / "storage_finalized").read_text() == "historical"
         assert len(validation_calls.read_text().splitlines()) == 2
     calls = [line.split() for line in log.read_text().splitlines()]
     assert not any(call[0] == "00_setup.sh" for call in calls)

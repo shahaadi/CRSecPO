@@ -295,8 +295,12 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
     if candidates is not None and (not isinstance(candidates, str) or not candidates.strip()):
         raise ValueError("validation_candidates_file must be a nonempty path")
     if (control := values.get("reference_control")) is not None:
-        if (not isinstance(control, dict) or control.keys() != {"variant", "train_sha256", "validation_sha256"}
-                or control["variant"] not in ("v0", "v1", "v3", "v4")
+        # Historical controls predate the explicit corpus field and always used v2.
+        if (not isinstance(control, dict)
+                or control.keys() - {"pair_variant"} != {"variant", "train_sha256", "validation_sha256"}
+                or control.get("pair_variant", "v2") not in ("v0", "v2")
+                or control["variant"] not in ("v0", "v1", "v2", "v3", "v4")
+                or control["variant"] == control.get("pair_variant", "v2")
                 or any(not isinstance(control[key], str) or len(control[key]) != 64
                        or any(c not in "0123456789abcdef" for c in control[key])
                        for key in ("train_sha256", "validation_sha256"))

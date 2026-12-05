@@ -283,7 +283,7 @@ def pack_sweep(root, seed, output):
     original_runs = [root / f"{label}_{seed}" for label in ("base", "v0", "v1", "v2", "v3", "v4")]
 
     def selected_runs():
-        optional = (root / f"{name}_{seed}" for name in ("v2_controls", "checkpoint_validation"))
+        optional = (root / f"{name}_{seed}" for name in ("v0_controls", "v2_controls", "checkpoint_validation"))
         return original_runs + [path for path in optional if os.path.lexists(path)]
 
     runs = selected_runs()

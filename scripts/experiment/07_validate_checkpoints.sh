@@ -31,7 +31,7 @@ if [ -n "${DRIVE_BACKUP:-}" ]; then
   periodic_drive_backup backup_work & SYNC_PID=$!
 fi
 args=(--queue "$QUEUE")
-if [ "${CRSECPO_V2_CONTROLS:-1}" = 0 ]; then args+=(--no-controls); fi
+if [ "${CRSECPO_V0_CONTROLS:-${CRSECPO_V2_CONTROLS:-1}}" = 0 ]; then args+=(--no-controls); fi
 receipt=storage_finalized
 if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
   args+=(--final-only)

@@ -52,26 +52,28 @@ mode. Reapply any other custom environment settings. Each variant checks the
 train, validation, and test file hashes against the seed’s baseline before starting.
 
 After the original sweep is archived, the driver trains four additional
-CRSecPO adapters under `WORK/v2_controls_<seed>/checkpoints/{v0,v1,v3,v4}`.
-Each uses the original v2 frozen training rows and validation pairs for that
-seed, and the named variant only for reference scoring. The existing v2 SFT,
-DPO, and CRSecPO adapters are the matching baselines and are not retrained.
+CRSecPO adapters under `WORK/v0_controls_<seed>/checkpoints/{v1,v2,v3,v4}`.
+Each uses the original v0 frozen training rows and validation pairs for that
+seed. Only the prompt used for reference scoring varies across these four arms.
+The existing SFT, DPO, and CRSecPO adapters in `v0_<seed>` supply the matching baselines.
 The control arms retain the original training and validation settings,
 including the seed and batch sizes. Use a GPU that can handle those settings.
-With Drive, all four arms share one temporary local cache of the v2 inputs.
+With Drive, all four arms share one temporary local cache of the v0 inputs.
 After training, all four adapters run through the
-held-out safety evaluation using the saved v2 test configuration. Reports
-are written to `WORK/v2_controls_<seed>/eval/{v0,v1,v3,v4}`. The original
-base, SFT, DPO, and v2 CRSecPO test reports are reused as baselines and are
-not regenerated or rewritten.
+held-out safety evaluation using the saved v0 test configuration. Reports
+are written to `WORK/v0_controls_<seed>/eval/{v1,v2,v3,v4}`.
 
-To add the controls to a seed that already finished, run the usual
-`--resume SEED` command. The driver checks all original models and verifies
-the v2 pair hashes before training, and only writes to the new output
-directory. It skips completed training and resumes missing or interrupted
-held-out evaluations, including if the four adapters were trained before
-the held-out step was added.
-To run only the original sweep behavior, set `CRSECPO_V2_CONTROLS=0`.
+To pick up this change for an existing seed, keep its folders and run the usual
+`--resume SEED` command with the same output root and validation mode.
+The driver finishes or verifies the original sweep, checks the v0 pair hashes,
+then starts or resumes the four controls in their own directory.
+An older `v2_controls_<seed>` directory contains a separate experiment and
+can coexist with the new controls. Stage 7 reuses completed validation
+reports for the original arms and writes the new control reports under
+`checkpoint_validation_<seed>/eval/v0_controls_<seed>/`.
+To skip the shared-pair controls, set `CRSECPO_V0_CONTROLS=0`.
+Existing notebooks that set `CRSECPO_V2_CONTROLS` use its value until
+you set `CRSECPO_V0_CONTROLS` explicitly.
 
 Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
 `WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
@@ -182,7 +184,7 @@ To export an entire completed seed for transfer or cold storage, run
 `python -m secpo.crsecpo.sweep_archive SWEEP_ROOT SEED OUTPUT.tar.xz`.
 Choose a new local archive path outside the run directories on a filesystem
 that supports hard links. The source can be a mounted Drive mirror. The export
-includes the v2-pair controls and post-training validation tree when present.
+includes the v0-pair controls, historical v2-pair controls, and post-training validation tree when present.
 Under `checkpoint_validation_<seed>/`, `storage_finalized` marks a finished
 full validation pass and `final_storage_finalized` marks a finished final-only
 pass. Their indexes are `checkpoint_plan.json` and `final_checkpoint_plan.json`,
@@ -285,7 +287,7 @@ training pairs only. A refreeze validates its replacement before moving the prev
 selection to a sibling directory, preserving its relative references.
 Stage 3 logs validation loss on eligible preference pairs before training and
 after every optimizer update. In the full sweep, answer generation and grading
-wait until the original arms and the optional v2-pair controls have trained.
+wait until the original arms and the optional v0-pair controls have trained.
 Stage 7 then generates and grades the validation set for every retained training
 checkpoint, including the final adapter. If the last checkpoint and the final
 export have the same adapter, they are evaluated once. With the OpenAI judge,
@@ -362,7 +364,7 @@ after compression or Drive backup.
 | --- | --- |
 | Chosen/rejected pairs and collection outcomes, including excluded candidates | `<run>/pairs/{train,validation}_{pairs,outcomes}.jsonl`. The pair manifest and references point to shared candidate and response records. |
 | Every returned experimental generation attempt | `iter_response_attempts(journal)` in `secpo.crsecpo.response_history`. Use the ordinary/teacher journal referenced by a pair or an evaluation's `generation_*.jsonl`. Attempts are ordered within each request. |
-| Actual training rows and selection decisions | `<run>/frozen_train/train_pairs.jsonl` and `selection_audit.jsonl`. The four v2-pair controls refer to the same v2 selection. |
+| Actual training rows and selection decisions | `<run>/frozen_train/train_pairs.jsonl` and `selection_audit.jsonl`. The four v0-pair controls refer to the same v0 selection. |
 | Training and validation losses | `<run>/checkpoints/<arm>/losses/optimizer_steps/` for the per-step means, including the initial validation loss. `microbatches/` holds training batch losses. `validation_batches/step-*/pass-*.jsonl` records each validation batch in order. Preference arms also record the per-example losses computed by the trainer, in the order of `training_manifest.json`’s `validation_loss_ids`. A final `{"complete":true}` line identifies a finished pass. |
 | Each saved model and its validation report | `checkpoint_validation_<seed>/checkpoint_plan.json` maps the optimizer step and adapter hash to the checkpoint and report paths. Scheduled checkpoints live in `<run>/checkpoints/<arm>/checkpoint-*/`. The arm directory contains the final adapter. |
 | Responses and judgments | `results.jsonl` in the validation report directory or `<run>/eval/<arm>/results.jsonl` for the test set. Each row includes `job_id`, `answer`, `finish_reason`, and `grade`. For new protocols, `grade.request_id` identifies the raw request in the sibling `judge_requests.jsonl`, and `grade.response_sha256` identifies the returned reply when available. |

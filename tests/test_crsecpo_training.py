@@ -196,7 +196,7 @@ class Tokenizer:
         return self(text)["input_ids"] if tokenize else text
 
 
-def row(*, tokenizer=None, model_spec=None, **updates):
+def row(*, tokenizer=None, model_spec=None, prompt_version=PROMPT_VERSION, **updates):
     from secpo.crsecpo.inference import ModelSpec
     from secpo.crsecpo.pairs import generate_pairs
     from test_crsecpo_pairs import ScriptedBackend
@@ -206,7 +206,7 @@ def row(*, tokenizer=None, model_spec=None, **updates):
                     "publisher_partition": "train"})
     record.update(updates)
     return generate_pairs([record], backend=ScriptedBackend(), tokenizer=tokenizer or Tokenizer(),
-        model_spec=model_spec or ModelSpec("org/model", "a"*40, "org/model", "a"*40))[0][0]
+        model_spec=model_spec or ModelSpec("org/model", "a"*40, "org/model", "a"*40), prompt_version=prompt_version)[0][0]
 
 
 def config(tmp_path, rows=None):
@@ -536,9 +536,10 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, 
         def save_pretrained(self, path):
             (Path(path) / "fixture-tokenizer").write_text("saved")
 
-    data = row()
+    pair_variant = "v0" if control else PROMPT_VERSION
+    data = row(prompt_version=pair_variant)
     val = row(id="held-out", family_id="held-out-family", source="Library source", target="Library target",
-              split="validation")
+              split="validation", prompt_version=pair_variant)
     val_pairs = tmp_path / "validation_pairs.jsonl"
     val_candidates = tmp_path / "validation.jsonl"
     val_pairs.write_text(json.dumps(val) + "\n")
@@ -561,7 +562,7 @@ def test_real_hf_one_step_with_random_tiny_model(tmp_path, monkeypatch, method, 
                                  "generation": {"max_new_tokens": 2, "temperature": 0}})
     if control:
         from secpo.crsecpo.json_io import sha256
-        cfg = replace(cfg, reference_control={"variant": "v0", "train_sha256": sha256(cfg.data_file),
+        cfg = replace(cfg, reference_control={"pair_variant": "v0", "variant": "v2", "train_sha256": sha256(cfg.data_file),
                                               "validation_sha256": sha256(val_pairs)})
     initial_states = []
 
