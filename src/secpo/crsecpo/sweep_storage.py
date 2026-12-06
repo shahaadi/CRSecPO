@@ -267,7 +267,7 @@ def archive_journals(root, backup=None, *, heldout_only=False, repack_validation
         scopes = [_public_artifacts(root / scope, repack=True) for scope in ("checkpoints", "eval")]
     elif heldout_only:
         scopes = []
-        for arm in ("base", "sft", "dpo", "crsecpo", "v0", "v1", "v3", "v4"):
+        for arm in ("base", "sft", "dpo", "crsecpo", "v0", "v1", "v2", "v3", "v4"):
             parent = root / "eval" / arm
             scopes.extend((parent.glob("*.json*"), (parent / STORE_NAME).glob("*/manifest.json")))
     else:

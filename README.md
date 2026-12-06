@@ -371,6 +371,14 @@ when moving it. Inline validation uses `checkpoints/<arm>/validation/`.
 resume, pending validation grades can use either the live or compressed answer
 snapshot without regenerating policy answers.
 
+For a validation/test comparison, read `headline_rates` from each validation
+step's `metrics.json` and `decision.headline_rates` from the held-out
+`aggregate/summary.json`. Both use
+framed requests and count the grades with a boolean verdict for the specific
+metric. `safe_n` counts refusal verdicts and `unsafe_n` counts prohibited-assistance
+verdicts. A Stage 7 resume adds these rates to existing checkpoint metrics
+from their saved summaries. Held-out evaluation also scores direct prompts.
+
 ### Reading saved experiment records
 
 Paths below are under one seed's output root. Treat `run` as the variant

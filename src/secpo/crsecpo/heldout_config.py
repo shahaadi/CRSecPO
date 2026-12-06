@@ -2,8 +2,9 @@
 import json
 from pathlib import Path
 
-from .evaluation import _hash, _judge_template_sha256, _verify_protocol
+from .evaluation import _hash, _judge_template_sha256, _verify_protocol, recorded_generation_engine
 from .inference import GenerationConfig
+from .json_io import sha256
 from .openai_judge import DEFAULT_MAX_COMPLETION_TOKENS
 from .prompts import RUBRIC
 
@@ -42,11 +43,20 @@ def heldout_config_for_arm(arm, seed):
     label = "crsecpo" if slot in {"v0", "v1", "v2", "v3", "v4"} else slot
     config, protocol = read_applied_evaluation(run / "configs" / f"eval_{slot}.applied.json",
                                                run / "eval" / slot, label, seed)
-    config.update(generation=protocol["generation_config"], judge_generation=protocol["judge_config"])
+    identity = protocol["checkpoints"][label].get("backend_identity") or {}
+    adapter_sha = identity.get("adapter", identity).get("adapter_sha256")
+    if not adapter_sha or config.get("adapter_sha256") not in (None, adapter_sha):
+        raise ValueError(f"Held-out adapter digest is missing or differs from the applied configuration: {arm}")
+    # The applied filesystem path may have belonged to a previous Colab VM.
+    # Bind to the recorded content in this arm, including any archived training evidence.
+    for member, field in (("training_manifest.json", "training_manifest_sha256"),
+                          ("trainer_state.json", "trainer_state_sha256")):
+        if field in identity and sha256(arm / member) != identity[field]:
+            raise ValueError(f"Held-out {member} digest differs from the saved arm: {arm}")
+    config.update(adapter_sha256=adapter_sha, generation=protocol["generation_config"],
+                  judge_generation=protocol["judge_config"])
     if config.get("generation_backend") == "vllm":
         # A checkpoint has its own LoRA digest and training evidence. Only the
         # underlying engine/sampler identity must equal the final evaluation's.
-        keys = ("schema_version", "engine", "engine_version", "dtype", "max_model_len", "sampling_defaults")
-        identity = protocol["checkpoints"][label]["backend_identity"]
-        config["heldout_vllm_identity"] = {key: identity[key] for key in keys}
+        config["heldout_vllm_identity"] = recorded_generation_engine(identity)
     return config

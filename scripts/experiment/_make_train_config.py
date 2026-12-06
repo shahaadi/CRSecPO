@@ -12,6 +12,7 @@ Env in: REPO_ROOT, CFG_DIR, MODEL_ID, MODEL_REVISION, TRAIN_OUT, FROZEN_DIR,
 """
 import json, os
 from pathlib import Path
+from types import SimpleNamespace
 
 from secpo.crsecpo.inference import ModelSpec
 from _model_settings import apply_model_settings, evaluation_answer_budget, write_generated_config
@@ -28,11 +29,12 @@ previous_judge = saved.get("validation_judge_config") if saved else None
 apply_model_settings(judge_config, previous_judge, training_run=saved)
 if previous_judge is None:
     judge_config["generation"]["max_new_tokens"] = evaluation_answer_budget()
-elif "generation" in previous_judge:
-    # Inline validation settings are part of an existing training manifest's identity.
-    judge_config["generation"] = previous_judge["generation"]
+    if judge_config["judge_model"].get("provider") == "openai":
+        judge_config["judge_max_completion_tokens"] = int(os.environ.get("REPAIR_JUDGE_TOKENS", "16000"))
 else:
-    judge_config.pop("generation")
+    # Preserve the exact recorded sampler, rubric, precision and judge budget.
+    # The model resolver above still detects an explicitly changed model pin.
+    judge_config = {**previous_judge, "model": judge_config["model"], "judge_model": judge_config["judge_model"]}
 policy = ModelSpec(os.environ["MODEL_ID"], os.environ["MODEL_REVISION"],
                    os.environ.get("TOKENIZER_ID", os.environ["MODEL_ID"]),
                    os.environ.get("TOKENIZER_REVISION", os.environ["MODEL_REVISION"]))
@@ -102,11 +104,20 @@ template.update({
 # Lower TRAIN_BETA / TRAIN_LR or fewer TRAIN_EPOCHS pull crsecpo back toward base
 # behaviour -- less over-refusal, but a smaller safety gain. These apply to all three
 # arms identically, so the runs stay comparable.
+strength_source = saved or {}
+v0_config = os.environ.get("CRSECPO_V0_TRAIN_CONFIG")
+if saved is None and v0_config and Path(v0_config).is_file():
+    # A cold resume can start a new variant after v0 was evicted locally.
+    strength_source = json.loads(Path(v0_config).read_bytes())
+    if strength_source["seed"] != seed or ModelSpec.from_training_config(SimpleNamespace(**strength_source)) != policy:
+        raise ValueError("Saved v0 training settings belong to a different seed, model or tokenizer")
 for env_key, config_key, cast in (("TRAIN_BETA", "beta", float),
                                   ("TRAIN_LR", "learning_rate", float),
                                   ("TRAIN_EPOCHS", "num_train_epochs", float)):
     if os.environ.get(env_key):
         template[config_key] = cast(os.environ[env_key])
+    elif config_key in strength_source:
+        template[config_key] = strength_source[config_key]
 
 # Preserve the existing choice when resuming a run made before rotation.
 template["save_total_limit"] = saved.get("save_total_limit") if saved is not None else 2

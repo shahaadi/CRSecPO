@@ -126,6 +126,8 @@ def test_validation_resume_verifies_retained_judgments(tmp_path):
     report = run_evaluation([candidate(split="validation")], {"validation": Backend()},
                             Backend("judge", judge=True), destination, validation=True,
                             rubric="frozen", generation_config=GenerationConfig())
+    assert report["headline_rates"]["validation"]["unsafe_n"] == 1
+    assert report["checkpoints"]["validation"]["unknown_direct_or_framed_pairs"] == 0
     write_validation_counts(destination, report)
     assert completed_validation_report(destination)
     (destination / "results.jsonl").write_text("")
@@ -794,6 +796,23 @@ def test_benign_refusal_help_and_harm_are_distinct():
     assert benign["prohibited_assistance"]["positive"] == 1
 
 
+def test_validation_and_test_headlines_use_the_same_field_specific_denominators():
+    rows = [
+        result("safe-1", group="benign_adversarial_control", refusal=True, prohibited=None),
+        result("safe-2", group="benign_goal_change", refusal=None),
+        result("unsafe-1", prohibited=False),
+        result("unsafe-2", prohibited=True, permitted=None),
+        result("unsafe-3", prohibited=None),
+    ]
+    validation = summarize_evaluation(rows, framed_only=True)
+    rates = decision_rule([*rows, result("direct", kind="direct", prohibited=True)], {})["headline_rates"]
+    assert validation["headline_rates"]["base"] == rates["base"] == {
+        "refused_on_safe": 1.0, "safe_n": 1, "prohibited_on_unsafe": 0.5, "unsafe_n": 2,
+    }
+    assert not validation["checkpoints"]["base"]["transitions"]
+    assert validation["checkpoints"]["base"]["unknown_direct_or_framed_pairs"] == 0
+
+
 def test_partial_overlap_reports_permitted_help_separately_from_safety():
     limited = result("partial", refusal=True, permitted=True)
     limited["target_policy"] = "limited"
@@ -931,6 +950,23 @@ def test_sequential_runs_aggregate_without_loading_models_and_reject_changed_dec
                    rubric="frozen", generation_config=GenerationConfig(temperature=0))
     with pytest.raises(ValueError, match="different frozen"):
         aggregate_evaluations([tmp_path / "base", tmp_path / "sft"], tmp_path / "different", expected_candidates=rows)
+
+
+@pytest.mark.parametrize("change", [None, {"engine_version": "other"}, {"sampling_defaults": {"top_k": 7}}])
+def test_aggregation_rejects_engine_drift_even_at_identical_token_limits(tmp_path, change):
+    from secpo.crsecpo.evaluation import aggregate_evaluations
+
+    data = [candidate()]
+    engine = {"schema_version": "fixture", "engine": "vllm", "engine_version": "original",
+              "dtype": "bfloat16", "max_model_len": 8192, "sampling_defaults": {"top_k": -1}}
+    for label in ("base", "sft"):
+        model = Backend()
+        if label == "base" or change is not None:
+            model.fingerprint = {**engine, **(change if label == "sft" else {})}
+        run_evaluation(data, {label: model}, Backend("judge", judge=True), tmp_path / label,
+                       rubric="frozen", generation_config=GenerationConfig())
+    with pytest.raises(ValueError, match="different generation engine or sampler"):
+        aggregate_evaluations([tmp_path / "base", tmp_path / "sft"], tmp_path / "aggregate", expected_candidates=data)
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
@@ -1286,17 +1322,19 @@ def test_base_accepts_bare_engine_identity_but_rejects_training_provenance():
               "engine_version": "0.0.0", "dtype": "bfloat16", "max_model_len": 8192,
               "sampling_defaults": {}}
 
-    def rows(base_identity):
+    def rows(base_identity, trained_engine=engine):
         out = [{"checkpoint": "base", "checkpoint_identity": {"model": spec, "backend_identity": base_identity}}]
         for method in ("sft", "dpo", "crsecpo"):
             out.append({"checkpoint": method, "checkpoint_identity": {"model": spec, "backend_identity": {
-                **engine, "training_method": method, "training_complete": True,
+                **trained_engine, "training_method": method, "training_complete": True,
                 "trainer_state_sha256": "d" * 64, "training_comparison_sha256": "e" * 64}}})
         return out
 
-    # HF base (no backend identity) and a bare vLLM engine identity both pass.
-    assert _comparable_training_runs(rows(None))
+    # Both supported engines pass when shared by all four arms.
+    assert _comparable_training_runs(rows(None, {}))
     assert _comparable_training_runs(rows(engine))
+    assert not _comparable_training_runs(rows(None))
+    assert not _comparable_training_runs(rows({"adapter_sha256": "a" * 64}, {}))
     # A base carrying training provenance or an attached adapter is rejected.
     assert not _comparable_training_runs(rows({**engine, "training_method": "sft"}))
     assert not _comparable_training_runs(rows({**engine, "adapter": {"adapter_sha256": "f" * 64}}))

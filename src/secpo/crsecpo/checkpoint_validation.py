@@ -21,12 +21,15 @@ from .prompts import RUBRIC, digest
 from .v0_controls import VARIANTS as CONTROL_VARIANTS
 
 
-def checkpoints_for_arm(arm, *, final_step_only=False):
+def checkpoints_for_arm(arm, *, final_step_only=False, expected_final_sha256=None):
     """Find scheduled checkpoints in scope and include the final export if distinct."""
     final = checkpoint_state(arm, resume=False)
     final_step = final["global_step"]
     if final_step != final["max_steps"]:
         raise ValueError(f"Training has not finished: {arm}")
+    final_sha = adapter_content_sha256(arm)
+    if expected_final_sha256 is not None and expected_final_sha256 != final_sha:
+        raise ValueError(f"Final adapter differs from the published held-out checkpoint: {arm}")
     checkpoints = []
     for path in arm.glob("checkpoint-*"):
         suffix = path.name.removeprefix("checkpoint-")
@@ -35,6 +38,8 @@ def checkpoints_for_arm(arm, *, final_step_only=False):
         step = int(suffix)
         if final_step_only and step != final_step:
             continue
+        if step > final_step:
+            raise ValueError(f"Checkpoint step exceeds the final training step {final_step}: {path}")
         if path.is_symlink():
             raise ValueError(f"Unexpected checkpoint symlink: {path}")
         # Final-only needs this adapter to identify the final report. Full
@@ -45,7 +50,7 @@ def checkpoints_for_arm(arm, *, final_step_only=False):
         checkpoints.append((step, path))
     checkpoints.sort()
     if (not checkpoints or checkpoints[-1][0] != final_step
-            or adapter_content_sha256(arm) != adapter_content_sha256(checkpoints[-1][1])):
+            or final_sha != adapter_content_sha256(checkpoints[-1][1])):
         checkpoints.append((final_step, arm))
     return checkpoints
 
@@ -123,7 +128,7 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
         hosted = settings["judge_model"].get("provider") == "openai"
         grade_queue = queue if hosted else local_queue
         base = output / "eval" / arm.parent.parent.name / arm.name
-        saved = checkpoints_for_arm(arm, final_step_only=final_only)
+        saved = checkpoints_for_arm(arm, final_step_only=final_only, expected_final_sha256=applied.get("adapter_sha256"))
         selected = saved[-1:] if final_only else saved
         report(arm, f"checking {len(selected)} saved checkpoint(s) with held-out {backend_name} generation, "
                     f"max_new_tokens={decoding.max_new_tokens}")
@@ -135,10 +140,16 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
             destination = step_dir / key
             plan.append({"step": step, "checkpoint": checkpoint.relative_to(root).as_posix(),
                          "adapter_sha256": checksum, "report": destination.relative_to(output).as_posix()})
-            if completed_validation_report(destination):
+            if completed_validation_report(destination, refresh_receipt=True):
                 _verify_protocol(destination)
                 report(step_dir, "using saved checkpoint grades")
                 continue
+            if hosted and (worker := os.environ.get("CRSECPO_CHECKPOINT_GRADE_PID")):
+                try:
+                    os.kill(int(worker), 0)
+                except ProcessLookupError as error:
+                    raise RuntimeError("Validation grade worker exited. Check its error above and resume "
+                                       "to reuse the saved answers.") from error
             # Invalidate receipts before publishing new outputs, including on Drive.
             if not archive_pending:
                 archive_pending = True

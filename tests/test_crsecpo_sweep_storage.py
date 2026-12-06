@@ -165,9 +165,10 @@ def test_live_backup_pruning_never_removes_local_checkpoints(tmp_path):
     assert [p.name for p in complete_checkpoints(work)] == ["checkpoint-6", "checkpoint-4"]
 
 
-def test_regrading_finalized_run_rearchives_only_published_heldout_journals(tmp_path):
+@pytest.mark.parametrize("slot", ["sft", "v0", "v1", "v2", "v3", "v4"])
+def test_regrading_finalized_run_rearchives_only_published_heldout_journals(tmp_path, slot):
     work, drive = tmp_path / "work", tmp_path / "drive"
-    relative = "eval/sft/judge_requests.jsonl"
+    relative = f"eval/{slot}/judge_requests.jsonl"
     for root in (work, drive):
         journal = root / relative
         journal.parent.mkdir(parents=True)

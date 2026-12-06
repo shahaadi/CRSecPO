@@ -38,7 +38,8 @@ if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
   args+=(--final-only)
   receipt=final_storage_finalized
 fi
-python -m secpo.crsecpo.checkpoint_validation "$ORIGINAL_ROOT" "$SEED" "$VAL_CANDIDATES" "$WORK" "${args[@]}"
+CRSECPO_CHECKPOINT_GRADE_PID="$GRADE_PID" python -m secpo.crsecpo.checkpoint_validation \
+  "$ORIGINAL_ROOT" "$SEED" "$VAL_CANDIDATES" "$WORK" "${args[@]}"
 touch "$QUEUE/finish"
 wait "$GRADE_PID"
 GRADE_PID=""

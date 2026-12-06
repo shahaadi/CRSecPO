@@ -20,6 +20,10 @@ export TOKENIZER_REVISION="${TOKENIZER_REVISION:-$MODEL_REVISION}"
 # an experiment output directory before the notebook restarts.
 export PAIRS_BACKEND="${PAIRS_BACKEND:-vllm}" # 'vllm' (batched, GPU) or 'hf' (sequential)
 export EVAL_BACKEND="${EVAL_BACKEND:-vllm}"
+case "$EVAL_BACKEND" in
+  hf|vllm) ;;
+  *) echo "EVAL_BACKEND must be hf or vllm (received '$EVAL_BACKEND')." >&2; exit 2 ;;
+esac
 export CRSECPO_PROGRESS="${CRSECPO_PROGRESS:-1}"
 if [ "${CRSECPO_SETUP_ONLY:-0}" = 1 ]; then
   return 0

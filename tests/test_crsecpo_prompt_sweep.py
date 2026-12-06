@@ -845,7 +845,9 @@ def test_generated_configs_use_selected_device_and_respect_the_local_judge(tmp_p
             assert cfg["model"] == selected and cfg["judge_model"] == {"provider": "openai", "model": "different-api-judge"}
 
 
-def test_completed_resume_checks_durable_variants_and_releases_only_verified_local_copies(tmp_path):
+@pytest.mark.parametrize(("controls", "keep_checkpoints"), [("0", "1"), ("1", "1"), ("1", "0")])
+def test_completed_resume_checks_durable_variants_and_releases_only_verified_local_copies(
+        tmp_path, controls, keep_checkpoints):
     root, local = tmp_path / "drive/MyDrive/results", tmp_path / "local"
     for label in ("base", "v0", "v1", "v2", "v3", "v4"):
         run = root / f"{label}_42"
@@ -857,6 +859,8 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     base = root / "base_42"
     (base / "sweep_complete").touch()
     (base / f"rejections_ready_{REJECTED_PROMPT_VERSION}").touch()
+    # The completion marker can be synced just before the local base is evicted.
+    shutil.copytree(base, local / "base_42")
     (root / "v0_42/example").write_text("original")
     shutil.copytree(root / "v0_42", local / "v0_42")
     checkpoint_dir = root / "v0_42/checkpoints/sft/checkpoint-2"
@@ -865,9 +869,14 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     shutil.copytree(checkpoint_dir, local / "v0_42/checkpoints/sft/checkpoint-2")
     receipt = root / "v0_42/adapter_cleanup_complete"
     initial = receipt.stat().st_mtime_ns
-    script = Path(__file__).resolve().parents[1] / "scripts/experiment/run_prompt_sweep.sh"
+    repo = Path(__file__).resolve().parents[1]
+    script = tmp_path / "scripts/experiment/run_prompt_sweep.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(repo / "scripts/experiment/run_prompt_sweep.sh", script)
+    (script.parent / "06_train_v0_controls.sh").write_text('test -f "$1/base_42/sweep_complete"\n')
     env = {**os.environ, "WORK": str(root), "SWEEP_LOCAL_ROOT": str(local), "OPENAI_API_KEY": "",
-           "CRSECPO_V2_CONTROLS": "0", "CRSECPO_DEFER_VALIDATION": "0",
+           "CRSECPO_V0_CONTROLS": controls, "CRSECPO_KEEP_CHECKPOINTS": keep_checkpoints,
+           "CRSECPO_DEFER_VALIDATION": "0", "PYTHONPATH": str(repo / "src"),
            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
 
     def resume():
@@ -884,6 +893,8 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     assert (local / "v0_42/example").read_text() == "changed"
     (local / "v0_42/example").write_text("original")
     assert resume().returncode == 0
+    assert not (local / "base_42").exists()
+    assert (base / "sweep_complete").is_file()
     assert not (local / "v0_42").exists()
     assert receipt.stat().st_mtime_ns == initial
     assert (checkpoint_dir / "retained").read_text() == "fixture checkpoint"

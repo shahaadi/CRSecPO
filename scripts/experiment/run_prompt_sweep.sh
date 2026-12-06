@@ -87,6 +87,7 @@ printf 'Resume after an interruption with: CRSECPO_VALIDATION_FINAL_ONLY=%s WORK
 BASE_NAME="base_${SEED}"
 export BASE_EVAL_DIR="${LOCAL_ROOT}/${BASE_NAME}/eval/base"
 export CRSECPO_BASE_SPLIT_IDENTITY="${LOCAL_ROOT}/${BASE_NAME}/split_identity.json"
+export CRSECPO_V0_TRAIN_CONFIG="${ROOT}/v0_${SEED}/configs/train_experiment.json"
 
 has_marker() {
   [ -f "${LOCAL_ROOT}/$1/$2" ] || [ -f "${ROOT}/$1/$2" ]
@@ -236,15 +237,22 @@ if has_marker "$BASE_NAME" sweep_complete; then
       exit 1
     fi
   done
+  for variant in v0 v1 v2 v3 v4; do
+    name="${variant}_${SEED}"
+    if [ "$CRSECPO_V0_CONTROLS" = 0 ]; then
+      cleanup_variant "$name"
+    elif [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "$LOCAL_ROOT/$name" ]; then
+      # A controls-only resume can release a verified mirror while preserving all original Drive artifacts.
+      evict_run "$name"
+    fi
+  done
+  if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
   if [ "$CRSECPO_V0_CONTROLS" != 0 ]; then
     echo "Original sweep ${SEED} is complete. Checking the v0-pair controls."
     run_v0_controls
-    validate_saved_checkpoints
-    exit 0
+  else
+    echo "Sweep ${SEED} is already complete."
   fi
-  for variant in v0 v1 v2 v3 v4; do cleanup_variant "${variant}_${SEED}"; done
-  if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
-  echo "Sweep ${SEED} is already complete."
   validate_saved_checkpoints
   exit 0
 fi

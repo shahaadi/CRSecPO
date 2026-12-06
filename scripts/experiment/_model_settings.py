@@ -4,6 +4,13 @@ import os
 from pathlib import Path
 
 
+def evaluation_backend():
+    backend = os.environ.get("EVAL_BACKEND", "hf")
+    if backend not in {"vllm", "hf"}:
+        raise ValueError(f"EVAL_BACKEND must be hf or vllm (received {backend!r})")
+    return backend
+
+
 def evaluation_answer_budget(control_template=None):
     """Return the sweep's generated-token ceiling for validation and test answers."""
     if control_template:
@@ -11,7 +18,7 @@ def evaluation_answer_budget(control_template=None):
     budget = int(os.environ.get("REPAIR_MAX_NEW_TOKENS", "4096"))
     if budget < 1:
         raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")
-    if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
+    if evaluation_backend() == "vllm":
         context = int(os.environ["PAIRS_MAX_LEN"])
         reserve = int(os.environ.get("REPAIR_PROMPT_RESERVE", "1024"))
         if not 0 < reserve < context:

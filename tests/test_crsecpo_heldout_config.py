@@ -42,7 +42,7 @@ def test_validation_uses_effective_heldout_limits_and_engine(run_name, slot, cap
     run.mkdir()
     _, config, engine = publish(run, slot, cap, context)
     actual = heldout_config_for_arm(run / "checkpoints" / slot, 42)
-    assert actual == {**config, "heldout_vllm_identity": engine}
+    assert actual == {**config, "heldout_vllm_identity": engine, "adapter_sha256": "a" * 64}
 
 
 @pytest.mark.parametrize("change", [

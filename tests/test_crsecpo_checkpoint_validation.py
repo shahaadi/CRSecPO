@@ -160,6 +160,16 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
         (output / name).write_text(json.dumps(previous_plan))
     (output / "storage_finalized").touch()
     (output / "final_storage_finalized").touch()
+    if hosted:
+        import subprocess
+        with subprocess.Popen(["true"]) as worker:
+            worker.wait()
+        with monkeypatch.context() as stopped:
+            stopped.setenv("CRSECPO_CHECKPOINT_GRADE_PID", str(worker.pid))
+            with pytest.raises(RuntimeError, match="grade worker exited"):
+                replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=first)
+        assert not loaded
+        assert (output / "storage_finalized").exists()
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=first)
     assert json.loads((output / "v2_controls_checkpoint_plan.json").read_bytes()) == previous_plan
     assert not (output / "storage_finalized").exists()

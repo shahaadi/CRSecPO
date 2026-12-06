@@ -19,7 +19,7 @@ import os
 import sys
 from pathlib import Path
 
-from _model_settings import apply_model_settings, evaluation_answer_budget, write_generated_config
+from _model_settings import apply_model_settings, evaluation_answer_budget, evaluation_backend, write_generated_config
 
 control_template = os.environ.get("CRSECPO_CONTROL_EVAL_TEMPLATE")
 
@@ -39,6 +39,9 @@ if control_template:
     if config["seed"] != int(os.environ["SEED"]) or ck != "crsecpo" or not os.environ.get("ADAPTER"):
         raise ValueError("The shared-pair evaluation needs a CRSecPO control from the saved v0 seed")
     config["adapter_path"] = os.environ["ADAPTER"]
+    if config.get("adapter_sha256") is not None:
+        from secpo.crsecpo.inference import adapter_content_sha256
+        config["adapter_sha256"] = adapter_content_sha256(config["adapter_path"])
     write_generated_config(out, config)
     print(str(out))
     sys.exit(0)
@@ -59,11 +62,26 @@ if previous is None and protocol is not None:
 apply_model_settings(config, previous)
 if os.environ.get("ADAPTER"):
     config["adapter_path"] = os.environ["ADAPTER"]
-if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
+if evaluation_backend() == "vllm":
     config["generation_backend"] = "vllm"
     config["vllm_gpu_memory_utilization"] = float(os.environ["PAIRS_GPU_MEM"])
     config["vllm_max_model_len"] = int(os.environ["PAIRS_MAX_LEN"])
     config["eval_batch_size"] = int(os.environ.get("EVAL_BATCH_SIZE", "128"))
+
+if os.environ.get("EVAL_FORCE_FRESH") != "1":
+    # The published protocol wins if a disconnect left the applied copy stale.
+    # Replaying a sampled answer requires its temperature and top_p as well as
+    # its token budget. A regrade may intentionally change the judge settings.
+    for key, published in (("generation", "generation_config"), ("judge_generation", "judge_config")):
+        if mode == "regrade" and key == "judge_generation":
+            continue
+        if protocol is not None and published in protocol:
+            config[key] = protocol[published].copy()
+        elif applied_config is not None:
+            if key in applied_config:
+                config[key] = applied_config[key].copy()
+            else:
+                config.pop(key, None)
 
 if mode in {"repair", "regrade"}:
     if mode == "regrade":
@@ -71,7 +89,7 @@ if mode in {"repair", "regrade"}:
             raise ValueError(f"Cannot regrade without a published protocol: {evaluation_dir}")
         config["generation"] = protocol["generation_config"]
     else:
-        config["generation"]["max_new_tokens"] = evaluation_answer_budget()
+        config.setdefault("generation", {})["max_new_tokens"] = evaluation_answer_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 else:
     # A committed protocol is authoritative even when a crash leaves an older applied copy.
