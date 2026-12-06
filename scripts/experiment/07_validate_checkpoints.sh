@@ -30,7 +30,8 @@ GRADE_PID=$!
 if [ -n "${DRIVE_BACKUP:-}" ]; then
   periodic_drive_backup backup_work & SYNC_PID=$!
 fi
-args=(--queue "$QUEUE")
+mkdir "$QUEUE/local"
+args=(--queue "$QUEUE" --local-queue "$QUEUE/local")
 if [ "${CRSECPO_V0_CONTROLS:-${CRSECPO_V2_CONTROLS:-1}}" = 0 ]; then args+=(--no-controls); fi
 receipt=storage_finalized
 if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
@@ -41,6 +42,11 @@ python -m secpo.crsecpo.checkpoint_validation "$ORIGINAL_ROOT" "$SEED" "$VAL_CAN
 touch "$QUEUE/finish"
 wait "$GRADE_PID"
 GRADE_PID=""
+if compgen -G "$QUEUE/local/*.job" > /dev/null; then
+  echo "Generation finished; grading saved validation answers with the local judge."
+  touch "$QUEUE/local/finish"
+  python -m secpo.crsecpo.grade_queue worker "$QUEUE/local" --local
+fi
 if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; SYNC_PID=""; fi
 # Publish the latest result dictionaries before referencing them from archived journals.
 backup_work

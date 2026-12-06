@@ -743,6 +743,35 @@ def test_held_out_budget_used_by_config_and_repair(tmp_path, backend, budget, co
         assert json.loads(Path(env["OUT"]).read_text())["generation"]["max_new_tokens"] == expected
 
 
+@pytest.mark.parametrize("context,expected", [(8192, 4096), (4096, 3072)])
+def test_inline_validation_shares_fresh_eval_budget_and_pins_existing_training_config(tmp_path, context, expected):
+    repo = Path(__file__).resolve().parents[1]
+    scripts = repo / "scripts/experiment"
+    env = dict(os.environ, REPO_ROOT=str(repo), EVAL_DIR=str(tmp_path), CFG_DIR=str(tmp_path), CK="sft",
+               OUT=str(tmp_path / "eval.json"), EVAL_BACKEND="vllm", PAIRS_GPU_MEM="0.9", PAIRS_MAX_LEN=str(context),
+               REPAIR_MAX_NEW_TOKENS="4096", REPAIR_PROMPT_RESERVE="1024", OPENAI_JUDGE_MODEL="",
+               MODEL_ID="m", MODEL_REVISION="a"*40, TOKENIZER_ID="m", TOKENIZER_REVISION="a"*40,
+               TRAIN_OUT="train", FROZEN_DIR="frozen", PAIRS_DIR="pairs", VAL_CANDIDATES="validation",
+               SAVE_STEPS="6", SEED="42", VALIDATION_JUDGE_STEPS="6", VALIDATION_JUDGE_BATCH_SIZE="32",
+               TRAIN_BATCH="1", GRAD_ACCUM="64")
+    train = [sys.executable, scripts / "_make_train_config.py"]
+    subprocess.run(train, env=env, check=True, capture_output=True)
+    subprocess.run([sys.executable, scripts / "_make_eval_config.py"], env=env, check=True, capture_output=True)
+    path = tmp_path / "train_experiment.json"
+    saved = json.loads(path.read_bytes())
+    evaluation = json.loads(Path(env["OUT"]).read_bytes())
+    assert saved["validation_judge_config"]["generation"] == evaluation["generation"]
+    assert evaluation["generation"]["max_new_tokens"] == expected
+    assert saved["max_length"] == 4096
+
+    # Emulate an existing 1024-token run, including its actual saved sampling settings.
+    saved["validation_judge_config"]["generation"].update(max_new_tokens=1024, top_p=0.9)
+    prior = (json.dumps(saved, indent=2) + "\n").encode()
+    path.write_bytes(prior)
+    subprocess.run(train, env={**env, "REPAIR_MAX_NEW_TOKENS": "512"}, check=True, capture_output=True)
+    assert path.read_bytes() == prior
+
+
 @pytest.mark.parametrize("distinct", [False, True])
 def test_generated_configs_use_selected_device_and_respect_the_local_judge(tmp_path, distinct):
     from secpo.crsecpo.evaluation import _hash

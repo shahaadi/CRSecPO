@@ -119,23 +119,10 @@ def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None)
 
 def load_eval_template(path, seed):
     """Read the original v0 applied config only if it matches its publication."""
-    from .evaluation import _hash, _judge_template_sha256, _verify_protocol
-    from .inference import GenerationConfig
-    from .prompts import RUBRIC
+    from .heldout_config import read_applied_evaluation
 
     path = Path(path)
-    config = json.loads(path.read_bytes())
-    protocol = _verify_protocol(path.parent.parent / "eval/crsecpo")
-    if (config["seed"] != seed or protocol["seed"] != seed
-            or config["model"] != protocol["checkpoints"]["crsecpo"]["model"]
-            or config["judge_model"] != protocol["judge"]["model"]
-            or GenerationConfig(**config["generation"]).to_dict() != protocol["generation_config"]
-            or GenerationConfig(**config["judge_generation"]).to_dict() != protocol["judge_config"]
-            or _hash(config.get("rubric", RUBRIC)) != protocol["rubric_sha256"]
-            or _judge_template_sha256() != protocol["judge_template_sha256"]
-            or ("judge_max_completion_tokens" in protocol
-                and config.get("judge_max_completion_tokens") != protocol["judge_max_completion_tokens"])):
-        raise ValueError("The original v0 applied evaluation config does not match its published protocol")
+    config, _ = read_applied_evaluation(path, path.parent.parent / "eval/crsecpo", "crsecpo", seed)
     return config
 
 

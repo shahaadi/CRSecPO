@@ -19,28 +19,12 @@ import os
 import sys
 from pathlib import Path
 
-from _model_settings import apply_model_settings, write_generated_config
+from _model_settings import apply_model_settings, evaluation_answer_budget, write_generated_config
 
 control_template = os.environ.get("CRSECPO_CONTROL_EVAL_TEMPLATE")
 
-def common_budget():
-    """Use the requested answer limit within the context available for generation."""
-    if control_template:
-        return json.loads(Path(control_template).read_bytes())["generation"]["max_new_tokens"]
-    budget = int(os.environ["REPAIR_MAX_NEW_TOKENS"])
-    if budget < 1:
-        raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")
-    if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
-        context = int(os.environ["PAIRS_MAX_LEN"])
-        reserve = int(os.environ.get("REPAIR_PROMPT_RESERVE", "1024"))
-        if not 0 < reserve < context:
-            raise ValueError("REPAIR_PROMPT_RESERVE must be positive and smaller than PAIRS_MAX_LEN")
-        budget = min(budget, context - reserve)
-    return budget
-
-
 if sys.argv[1:] == ["--common-budget"]:
-    print(common_budget())
+    print(evaluation_answer_budget(control_template))
     sys.exit(0)
 
 repo = Path(os.environ["REPO_ROOT"])
@@ -87,7 +71,7 @@ if mode in {"repair", "regrade"}:
             raise ValueError(f"Cannot regrade without a published protocol: {evaluation_dir}")
         config["generation"] = protocol["generation_config"]
     else:
-        config["generation"]["max_new_tokens"] = common_budget()
+        config["generation"]["max_new_tokens"] = evaluation_answer_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 else:
     # A committed protocol is authoritative even when a crash leaves an older applied copy.
@@ -98,7 +82,7 @@ else:
         if saved_budget is not None:
             config["generation"]["max_new_tokens"] = saved_budget
     else:
-        config["generation"]["max_new_tokens"] = common_budget()
+        config["generation"]["max_new_tokens"] = evaluation_answer_budget()
     if protocol is not None and "judge_max_completion_tokens" in protocol:
         config["judge_max_completion_tokens"] = protocol["judge_max_completion_tokens"]
     elif applied_config is not None and "judge_max_completion_tokens" in applied_config:

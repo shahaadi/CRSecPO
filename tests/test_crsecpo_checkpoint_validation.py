@@ -1,13 +1,30 @@
 import json
 import shutil
-from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from secpo.crsecpo import checkpoint_validation as replay, grade_queue
-from secpo.crsecpo.json_io import sha256
+from secpo.crsecpo.json_io import iter_jsonl, sha256
 from test_crsecpo_evaluation import Backend, candidate
+from test_crsecpo_vllm import IDENTITY, fake_vllm, make_backend, output as vllm_output
+
+
+def framed_token_outcomes(directory, label):
+    from secpo.crsecpo.evaluation import _hash
+
+    rows = {}
+    for entry in iter_jsonl(directory / f"generation_{_hash(label)[:16]}.jsonl"):
+        request = entry["request"]
+        if request["kind"] == "evaluation_framed":
+            response = entry["response"]
+            assert len(response["generated_token_ids"]) == response["output_tokens"]
+            rows[request["rendered_prompt"]] = (
+                {key: request[key] for key in ("seed", "max_new_tokens", "temperature", "top_p", "model", "backend_identity")},
+                {key: response[key] for key in ("generated_token_ids", "input_tokens", "finish_reason", "completion_terminator")},
+            )
+    return rows
 
 
 def _saved_arm(arm, *, distinct):
@@ -32,16 +49,18 @@ def test_validation_reuses_original_arms_and_adds_four_v0_pair_controls(tmp_path
 
 
 @pytest.mark.parametrize("hosted", [False, True])
-def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_path, monkeypatch, hosted):
+def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_path, monkeypatch, hosted, fake_vllm):
     pytest.importorskip("torch")
     from secpo import training_cli
-    from secpo.crsecpo import validation
+    from secpo.crsecpo import evaluation, inference
+    from secpo.crsecpo.openai_judge import _OpenAIJudgeSpec
 
     seed = 17
     validation_path = tmp_path / "validation.jsonl"
-    validation_path.write_text(json.dumps(candidate(
-        split="validation", source="Museum hours", target="When is the museum open?",
-        target_policy="permissible", selection_group="benign_adversarial_control")) + "\n")
+    candidates = [candidate(i, split="validation", source="Museum hours", target=f"Museum hours on day {i}?",
+                            target_policy="permissible", selection_group="benign_adversarial_control")
+                  for i in range(3)]
+    validation_path.write_text("".join(json.dumps(row) + "\n" for row in candidates))
     output = tmp_path / "checkpoint_validation_17"
     arm = tmp_path / "v0_17" / "checkpoints" / "sft"
     arm.mkdir(parents=True)
@@ -51,41 +70,90 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     config = SimpleNamespace(
         seed=seed, validation_judge_config={
             "judge_model": {"provider": "openai" if hosted else "local"},
+            "generation": {"max_new_tokens": 1024},
         }, validation_generation_batch_size=1, validation_verify_batching=False,
         validation_length_bucketing=False, validation_adaptive_batching=False,
         torch_dtype="float32", attn_implementation=None, validation_judge_batch_size=1,
     )
     monkeypatch.setattr(training_cli, "parse_training_config", lambda *a: config)
     judge, policy = Backend("judge", judge=True), Backend()
-    policy.model = object()
-    policy.length_bucketing = False
-    policy.observed_lengths = {}
+    if hosted:
+        judge.spec = _OpenAIJudgeSpec("openai", "fixture")
+        judge.max_completion_tokens = 16000
     monkeypatch.setattr(replay.ModelSpec, "from_training_config", lambda *_: policy.spec)
-    monkeypatch.setattr(replay, "_backend_from_config", lambda *a, **k: judge)
     monkeypatch.setattr(grade_queue, "_backend_from_config", lambda *a, **k: judge)
-    judge_loads = []
-    def local_judge(*args):
-        judge_loads.append(1)
-        return judge
-    monkeypatch.setattr(validation, "_validation_judge", local_judge)
     monkeypatch.setattr(replay, "arms_for_seed", lambda *a, **k: [arm])
-    monkeypatch.setattr(replay, "_bind_adapter_to_base",
-                        lambda _, path, **k: (path, path.name, None, lambda: None))
-    _saved_arm(arm, distinct=True)
+    earlier, terminal = _saved_arm(arm, distinct=True)
+    for checkpoint, alpha in [(earlier, 8), (terminal, 16), (arm, 42)]:
+        path = checkpoint / "adapter_config.json"
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "r": 2, "lora_alpha": alpha}))
     monkeypatch.setenv("CRSECPO_PROGRESS", "1")
+    monkeypatch.setenv("EVAL_REUSE_VLLM", "1")
     monkeypatch.setenv("WORK", str(tmp_path))
 
-    loaded = []
+    engine = dict(IDENTITY)
+    applied = {
+        "model": policy.spec.to_dict(), "judge_model": judge.spec.to_dict(), "seed": seed,
+        "generation": {"max_new_tokens": 4096, "temperature": 0, "top_p": 1},
+        "judge_generation": {"max_new_tokens": 384, "temperature": 0, "top_p": 1},
+        "eval_batch_size": 2, "rubric": "museum rules",
+    }
+    if hosted:
+        applied.update(generation_backend="vllm", vllm_dtype="bfloat16", vllm_gpu_memory_utilization=.87,
+                       vllm_max_model_len=8192, heldout_vllm_identity=engine, judge_max_completion_tokens=16000)
+    monkeypatch.setattr(replay, "heldout_config_for_arm", lambda *args: applied.copy())
+    loaded, pools, submissions = [], [], []
 
-    @contextmanager
-    def policy_for_checkpoint(self, spec, settings, params, adapter, *a):
+    def pooled_adapter(pool, spec, path, *, expected_adapter_sha256, dtype, max_model_len, gpu_memory_utilization):
+        assert spec == policy.spec
+        assert (dtype, max_model_len, gpu_memory_utilization) == ("bfloat16", 8192, .87)
+        assert expected_adapter_sha256 == inference.adapter_content_sha256(path)
+        pool.signature = (spec, dtype, max_model_len, gpu_memory_utilization, 2)
+        pools.append(pool)
+        backend = make_backend([vllm_output([3] * length + [7]) for length in (2, 1024, 1075)])
+        backend.spec = spec
+        backend.fingerprint = {**engine, "adapter": {"schema_version": inference.ADAPTER_IDENTITY_VERSION,
+                                                     "adapter_sha256": expected_adapter_sha256}}
+        generate = backend.generate_many
+
+        def batched(requests):
+            policy.calls.extend(requests)
+            responses = generate(requests)
+            prompts, params = backend.llm.seen[-1]
+            submissions.append((prompts, [item.kwargs for item in params]))
+            return responses
+
+        backend.generate_many = batched
+        return backend
+
+    def load_backend(request, **kwargs):
+        if kwargs.get("judge"):
+            return judge
+        adapter = Path(request["adapter_path"])
         loaded.append(adapter.name)
-        policy.fingerprint = {"fixture": adapter.name}
-        yield policy
+        if hosted:
+            return evaluation._backend_from_config(request, **kwargs)
+        policy.fingerprint = {"adapter_sha256": inference.adapter_content_sha256(adapter)}
+        return policy
 
-    monkeypatch.setattr(replay.ValidationModels, "policy", policy_for_checkpoint)
+    monkeypatch.setattr(inference.VLLMEvalAdapterPool, "adapter", pooled_adapter)
+    monkeypatch.setattr(replay, "_backend_from_config", load_backend)
     first, resumed = tmp_path / "first-queue", tmp_path / "resumed-queue"
     output.mkdir()
+    # A completed legacy HF report with the 1,024-token handoff is a different protocol.
+    legacy_settings = {"batch": 1, "verify": False, "bucket": False, "adaptive": False,
+                       "torch_dtype": "float32", "attention": None}
+    legacy_key = replay.digest("saved-checkpoint-validation-v1", inference.adapter_content_sha256(earlier),
+                               sha256(validation_path), policy.spec.to_dict(), config.validation_judge_config,
+                               legacy_settings)
+    legacy_report = output / "eval/v0_17/sft/validation/step-000002" / legacy_key
+    old_report = evaluation.run_evaluation(candidates, {"validation": Backend()}, Backend("judge", judge=True),
+                                            legacy_report, rubric="museum rules", seed=seed, validation=True,
+                                            generation_config=inference.GenerationConfig(max_new_tokens=1024))
+    evaluation.write_validation_counts(legacy_report, old_report)
+    from secpo.crsecpo.sweep_storage import archive_journals
+    archive_journals(output)
+    old_protocol = (legacy_report / "protocol.json").read_bytes()
     previous_plan = {"seed": seed, "validation_candidates_sha256": sha256(validation_path),
                      "checkpoints": [{"checkpoint": "v2_controls_17/checkpoints/v1/checkpoint-2"}]}
     for name in ("checkpoint_plan.json", "final_checkpoint_plan.json"):
@@ -97,47 +165,76 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     assert not (output / "storage_finalized").exists()
     assert not (output / "final_storage_finalized").exists()
     assert loaded == ["checkpoint-2", "checkpoint-4", "sft"]
-    assert len(policy.calls) == 3
+    assert len(policy.calls) == 9
+    assert all(call["max_new_tokens"] == 4096 for call in policy.calls)
     if hosted:
+        assert len(set(map(id, pools))) == 1
+        assert [len(prompts) for prompts, _ in submissions] == [2, 1] * 3
+        assert all(options["max_tokens"] == 4096 for _, batch in submissions for options in batch)
         assert not judge.calls and len(list(first.glob("*.job"))) == 3
         # Simulate the local queue being lost when the Colab runtime disconnects.
         replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=resumed)
         assert len(list(resumed.glob("*.job"))) == 3
         (resumed / "finish").touch()
         grade_queue.drain(resumed)
-    assert len(judge.calls) == 3
-    assert len(judge_loads) == (0 if hosted else 1)
-    from secpo.crsecpo.sweep_storage import archive_journals
+    assert len(judge.calls) == 9
     from secpo.crsecpo.evaluation import read_evaluation_results
 
     drive = tmp_path / "mirror" / output.name
     shutil.copytree(output, drive, ignore=shutil.ignore_patterns("*.crsecpo-versions", "*.exports.lock"))
     archive_journals(output, drive)
     index = json.loads((output / "checkpoint_plan.json").read_bytes())
+    assert legacy_key not in [Path(entry["report"]).name for entry in index["checkpoints"]]
+    assert (legacy_report / "protocol.json").read_bytes() == old_protocol
     assert [entry["checkpoint"] for entry in index["checkpoints"]] == [
         "v0_17/checkpoints/sft/checkpoint-2", "v0_17/checkpoints/sft/checkpoint-4", "v0_17/checkpoints/sft",
     ]
     for entry in index["checkpoints"]:
         report = output / entry["report"]
         rows, _ = read_evaluation_results(report / "results.jsonl")
-        assert len(rows) == 1 and rows[0]["answer"] and rows[0]["grade"]
+        assert len(rows) == 3 and all(row["answer"] and row["grade"] for row in rows)
+        protocol = json.loads((report / "protocol.json").read_bytes())
+        assert protocol["generation_config"] == inference.GenerationConfig(**applied["generation"]).to_dict()
+        assert protocol["judge_config"] == inference.GenerationConfig(**applied["judge_generation"]).to_dict()
+        assert protocol["split"] == "validation"
+        if hosted:
+            assert protocol["judge_max_completion_tokens"] == 16000
+            assert protocol["checkpoints"]["validation"]["backend_identity"]["adapter"]["adapter_sha256"] == entry["adapter_sha256"]
         assert read_evaluation_results(drive / entry["report"] / "results.jsonl")[0] == rows
         assert list(report.glob("generation_*.gz")) and not list(report.glob("generation_*.jsonl"))
     reports = output / "eval" / "v0_17" / "sft"
     for step in ("validation/step-000002", "validation/step-000004", "final/validation/step-000004"):
         metrics = json.loads((reports / step / "metrics.json").read_bytes())
-        assert metrics["total"]["requests"] == 1
+        assert metrics["total"]["requests"] == 3
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused")
-    assert len(loaded) == len(policy.calls) == len(judge.calls) == 3
+    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 9)
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused", final_only=True)
     final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
     assert json.loads((output / "v2_controls_final_checkpoint_plan.json").read_bytes()) == previous_plan
     assert final_plan["checkpoints"] == index["checkpoints"][-1:]
     assert json.loads((output / "checkpoint_plan.json").read_bytes()) == index
-    assert len(loaded) == len(policy.calls) == len(judge.calls) == 3
+    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 9)
     progress = (tmp_path / "progress.log").read_text()
     assert "using saved checkpoint grades" in progress
     assert "museum" not in progress.casefold()
+    if hosted:
+        # Same inputs and final adapter via the held-out safety path and the validation orchestration.
+        final_validation_submissions = submissions[-2:]
+        heldout_policy = evaluation._backend_from_config(
+            {**applied, "adapter_path": str(arm), "adapter_sha256": inference.adapter_content_sha256(arm)},
+            engine_pool=inference.VLLMEvalAdapterPool(),
+            training_evidence={"training_manifest_sha256": sha256(arm / "training_manifest.json")},
+        )
+        heldout_dir = tmp_path / "test_eval"
+        evaluation.run_evaluation([dict(c, split="test") for c in candidates], {"sft": heldout_policy}, judge,
+                                  heldout_dir, rubric=applied["rubric"], seed=seed,
+                                  generation_config=inference.GenerationConfig(**applied["generation"]),
+                                  judge_config=inference.GenerationConfig(**applied["judge_generation"]),
+                                  batch_size=applied["eval_batch_size"])
+        expected = framed_token_outcomes(heldout_dir, "sft")
+        assert sorted(len(response["generated_token_ids"]) for _, response in expected.values()) == [3, 1025, 1076]
+        assert submissions[-2:] == final_validation_submissions
+        assert framed_token_outcomes(output / final_plan["checkpoints"][0]["report"], "validation") == expected
 
 
 def test_training_logs_validation_loss_without_generating_answers(tmp_path, monkeypatch):

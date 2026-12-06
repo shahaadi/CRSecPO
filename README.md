@@ -68,7 +68,7 @@ To pick up this change for an existing seed, keep its folders and run the usual
 The driver finishes or verifies the original sweep, checks the v0 pair hashes,
 then starts or resumes the four controls in their own directory.
 An older `v2_controls_<seed>` directory contains a separate experiment and
-can coexist with the new controls. Stage 7 reuses completed validation
+can coexist with the new controls. Stage 7 reuses matching completed validation
 reports for the original arms and writes the new control reports under
 `checkpoint_validation_<seed>/eval/v0_controls_<seed>/`.
 To skip the shared-pair controls, set `CRSECPO_V0_CONTROLS=0`.
@@ -245,7 +245,7 @@ For the standard Llama configuration with frozen base weights and zero attention
 dropout, DPO and CRSecPO can run both reference forwards before retaining policy
 activations for backpropagation.
 
-Greedy validation groups similarly sized prompts across the entire validation
+Optional inline Hugging Face validation during training groups similarly sized prompts across the validation
 set. It left-pads with attention masks, starts at eight requests on 40GB+
 cards or four on smaller cards, and grows with available GPU memory. After the
 first checkpoint, previous answer lengths help group rows likely to finish
@@ -289,11 +289,29 @@ Stage 3 logs validation loss on eligible preference pairs before training and
 after every optimizer update. In the full sweep, answer generation and grading
 wait until the original arms and the optional v0-pair controls have trained.
 Stage 7 then generates and grades the validation set for every retained training
-checkpoint, including the final adapter. If the last checkpoint and the final
+checkpoint, including the final adapter. Stage 7 reads each arm's published
+held-out configuration and uses its inference engine, tokenizer, sampling
+settings, answer token budget and judge. With the default vLLM setup, it shares
+a base engine across compatible adapters and submits the same-sized chunks as
+held-out evaluation (128 requests by default). The requested answer cap is
+4,096 new tokens. The default 8,192-token context on a 40 GB A100 permits the
+full cap. With the default 4,096-token context on an L4, the 1,024-token prompt
+reserve leaves 3,072 new tokens. The applied configuration records the actual cap.
+
+Training and pair collection have separate budgets. The SFT and preference
+trainers score saved prompt–answer sequences up to 4,096 tokens in total. The
+pair collector uses vLLM by default and records up to 1,024 new tokens per
+answer. Judge responses have their own output budget.
+
+If the last checkpoint and the final
 export have the same adapter, they are evaluated once. With the OpenAI judge,
 a worker grades saved answers while the next checkpoint generates. The worker
-drains before the sweep exits. An interrupted run reuses completed grades and
-saved answer snapshots. Only the final adapters go into held-out test evaluation,
+drains before the sweep exits. A local judge loads after the generation process
+releases the GPU. An interrupted run reuses completed grades and saved answer
+snapshots for the same protocol. The first resume after upgrading from the older
+inline-style Stage 7 decoder generates fresh reports under distinct protocol
+directories. The previously saved adapters and held-out evaluations are reused.
+Only the final adapters go into held-out test evaluation,
 and every seed retains its own base judgment.
 
 Set `CRSECPO_VALIDATION_FINAL_ONLY` when launching or resuming the sweep to

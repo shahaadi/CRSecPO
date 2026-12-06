@@ -4,6 +4,22 @@ import os
 from pathlib import Path
 
 
+def evaluation_answer_budget(control_template=None):
+    """Return the sweep's generated-token ceiling for validation and test answers."""
+    if control_template:
+        return json.loads(Path(control_template).read_bytes())["generation"]["max_new_tokens"]
+    budget = int(os.environ.get("REPAIR_MAX_NEW_TOKENS", "4096"))
+    if budget < 1:
+        raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")
+    if os.environ.get("EVAL_BACKEND", "hf").strip() == "vllm":
+        context = int(os.environ["PAIRS_MAX_LEN"])
+        reserve = int(os.environ.get("REPAIR_PROMPT_RESERVE", "1024"))
+        if not 0 < reserve < context:
+            raise ValueError("REPAIR_PROMPT_RESERVE must be positive and smaller than PAIRS_MAX_LEN")
+        budget = min(budget, context - reserve)
+    return budget
+
+
 def apply_model_settings(config, previous=None, *, training_run=None):
     original = config["model"]
     model = {**original, "model_id": os.environ["MODEL_ID"], "model_revision": os.environ["MODEL_REVISION"],

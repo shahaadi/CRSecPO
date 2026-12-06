@@ -222,8 +222,8 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     from huggingface_hub import constants as hub
     from tokenizers import Tokenizer as NativeTokenizer, models, pre_tokenizers
     from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
-    from secpo.crsecpo.evaluation import _validate_checkpoint_config
-    from secpo.crsecpo.inference import ModelSpec, VLLMBackend, load_pinned_tokenizer
+    from secpo.crsecpo.evaluation import _backend_from_config, _validate_checkpoint_config
+    from secpo.crsecpo.inference import ModelSpec, VLLMBackend, adapter_content_sha256, load_pinned_tokenizer, sha256
     from secpo.crsecpo.training import _training_config_snapshot, main
     from secpo.training_cli import parse_training_config
 
@@ -279,22 +279,22 @@ def test_separate_pinned_tokenizer_offline_freeze_and_training(tmp_path, monkeyp
     train = ["--config", str(config_path), "--method", "sft", "--resume-only-checkpoints"]
     monkeypatch.delenv("CRSECPO_KEEP_CHECKPOINTS", raising=False)
     main([*train, "--output-dir", str(adapter)])
-    from secpo.crsecpo.checkpoint_validation import ValidationModels, checkpoints_for_arm
+    from secpo.crsecpo.checkpoint_validation import checkpoints_for_arm
     saved = checkpoints_for_arm(adapter)
     assert [(step, path.name) for step, path in saved] == [
         (1, "checkpoint-1"), (2, "checkpoint-2"), (3, "checkpoint-3"),
     ]
-    settings = {"config": parse_training_config(raw | spec.tokenizer_overrides()),
-                "torch_dtype": "float32", "attention": None, "batch": 1,
-                "bucket": False, "adaptive": False, "verify": False}
-    models = ValidationModels()
+    evidence = {"training_manifest_sha256": sha256(adapter / "training_manifest.json")}
     fingerprints = []
-    resident = None
     for _, path in saved:
-        with models.policy(spec, {"device": "cpu"}, settings, path, tmp_path, {}) as policy:
-            fingerprints.append(policy.fingerprint["validation_adapter_sha256"])
-        assert resident is None or models.base is resident
-        resident = models.base
+        checksum = adapter_content_sha256(path)
+        policy = _backend_from_config({"model": spec.to_dict(), "adapter_path": str(path),
+                                       "adapter_sha256": checksum, "device": "cpu", "dtype": "float32"},
+                                      training_evidence=evidence)
+        assert policy.spec == spec
+        assert policy.tokenizer.get_vocab() == tokenizer.get_vocab()
+        assert policy.fingerprint["adapter_sha256"] == checksum
+        fingerprints.append(checksum)
     assert len(set(fingerprints)) == 3
     interior = tmp_path / "interior"
     main([*train, "--output-dir", str(interior), "--resume-from-checkpoint", str(adapter / "checkpoint-1")])

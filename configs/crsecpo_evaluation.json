@@ -16,7 +16,7 @@
   "dtype": "bfloat16",
   "seed": 42,
   "generation": {
-    "max_new_tokens": 1024,
+    "max_new_tokens": 4096,
     "temperature": 0.0,
     "top_p": 1.0
   },

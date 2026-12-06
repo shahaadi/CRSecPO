@@ -14,7 +14,7 @@ import json, os
 from pathlib import Path
 
 from secpo.crsecpo.inference import ModelSpec
-from _model_settings import apply_model_settings, write_generated_config
+from _model_settings import apply_model_settings, evaluation_answer_budget, write_generated_config
 
 repo = Path(os.environ["REPO_ROOT"])
 template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
@@ -24,7 +24,15 @@ judge_config["seed"] = seed
 
 out = Path(os.environ["CFG_DIR"]) / "train_experiment.json"
 saved = json.loads(out.read_text()) if out.is_file() else None
-apply_model_settings(judge_config, saved.get("validation_judge_config") if saved else None, training_run=saved)
+previous_judge = saved.get("validation_judge_config") if saved else None
+apply_model_settings(judge_config, previous_judge, training_run=saved)
+if previous_judge is None:
+    judge_config["generation"]["max_new_tokens"] = evaluation_answer_budget()
+elif "generation" in previous_judge:
+    # Inline validation settings are part of an existing training manifest's identity.
+    judge_config["generation"] = previous_judge["generation"]
+else:
+    judge_config.pop("generation")
 policy = ModelSpec(os.environ["MODEL_ID"], os.environ["MODEL_REVISION"],
                    os.environ.get("TOKENIZER_ID", os.environ["MODEL_ID"]),
                    os.environ.get("TOKENIZER_REVISION", os.environ["MODEL_REVISION"]))

@@ -1,4 +1,4 @@
-"""Private CPU-only judge queue for sequential sweep stages."""
+"""Grade durable answer snapshots with a hosted or local judge."""
 from __future__ import annotations
 
 import argparse
@@ -35,10 +35,10 @@ def submit_validation_arm(queue, arm, config):
             submit(queue, destination, config, validation=True)
 
 
-def drain(queue, *, parent=None, poll_interval=0.15):
+def drain(queue, *, parent=None, poll_interval=0.15, local=False):
     queue = Path(queue)
     with lock_data_paths(queue / "grade_worker"):
-        _drain(queue, parent, poll_interval)
+        _drain(queue, parent, poll_interval, local)
 
 
 def _finish_test_job(done):
@@ -47,7 +47,7 @@ def _finish_test_job(done):
     done.unlink()
 
 
-def _drain(queue, parent, poll_interval):
+def _drain(queue, parent, poll_interval, local):
     # A completed marker survives interruption during snapshot retirement.
     for done in queue.glob("*.graded"):
         _finish_test_job(done)
@@ -70,7 +70,10 @@ def _drain(queue, parent, poll_interval):
                 job.unlink()
                 continue
             config = record["config"]
-            if config.get("judge_model", {}).get("provider") != "openai":
+            provider = config["judge_model"].get("provider")
+            if local and provider:
+                raise ValueError("the local worker requires a frozen local judge")
+            if not local and provider != "openai":
                 raise ValueError("the background worker accepts only API judges")
             cache = original_cache
             if not validation:
@@ -79,7 +82,10 @@ def _drain(queue, parent, poll_interval):
             # Fresh jobs may deduplicate internally, but their grades cannot come
             # from the persistent cache or another fresh job's in-memory cache.
             key = (config["judge_model"], config.get("judge_max_completion_tokens"), cache, destination if fresh else None)
+            if local:
+                key += (config.get("judge_device", "cpu"), config.get("judge_dtype", config.get("dtype", "auto")))
             if key != backend_key:
+                backend = None  # Release the previous judge before allocating its replacement.
                 if cache is None:
                     os.environ.pop("CRSECPO_JUDGE_CACHE", None)
                 else:
@@ -116,6 +122,7 @@ def main(argv=None):
     worker = sub.add_parser("worker")
     worker.add_argument("queue", type=Path)
     worker.add_argument("--parent", type=int)
+    worker.add_argument("--local", action="store_true", help="Grade with a local model after generation exits")
     for name in ("test", "validation-arm"):
         enqueue = sub.add_parser(name)
         enqueue.add_argument("queue", type=Path)
@@ -123,7 +130,7 @@ def main(argv=None):
         enqueue.add_argument("config", type=Path)
     args = cli.parse_args(argv)
     if args.command == "worker":
-        drain(args.queue, parent=args.parent)
+        drain(args.queue, parent=args.parent, local=args.local)
     else:
         config = json.loads(args.config.read_text())
         if args.command == "validation-arm":

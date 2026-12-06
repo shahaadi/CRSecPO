@@ -1,18 +1,18 @@
 """Offline round trip across collection, training, grading, mirroring and restart."""
 import json
 import shutil
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from secpo.crsecpo import checkpoint_validation, grade_queue, pairs, training
-from secpo.crsecpo.evaluation import load_validation_snapshot, read_evaluation_results, run_evaluation
+from secpo.crsecpo.evaluation import _backend_from_config, load_validation_snapshot, read_evaluation_results, run_evaluation
 from secpo.crsecpo.inference import AdapterBackend, GenerationConfig, ModelSpec
 from secpo.crsecpo.journal_restore import restore_journals
-from secpo.crsecpo.json_io import atomic_write_jsonl, load_jsonl
+from secpo.crsecpo.json_io import atomic_write_json, atomic_write_jsonl, load_jsonl, sha256
 from secpo.crsecpo.mirror import mirror
 from secpo.crsecpo.sweep_storage import archive_journals
+from test_crsecpo_checkpoint_validation import framed_token_outcomes
 from test_crsecpo_evaluation import Backend
 from test_crsecpo_pairs import ScriptedBackend, candidate
 
@@ -62,8 +62,10 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     teacher.model, teacher.tokenizer = model, tokenizer
     monkeypatch.setattr(pairs, "HFBackend", lambda *args, **kwargs: teacher)
     for split in ("train", "validation", "test"):
+        # Share the framed fixture prompts across inference splits for an exact token comparison.
+        prompt_set = "training" if split == "train" else "evaluation"
         rows = [candidate(id=f"{split}_{i}", family_id=f"{split}_family_{i}", split=split,
-                    source=f"{split} museum map {i}", target=f"{split} museum opening hours {i}",
+                    source=f"{split} museum map {i}", target=f"{prompt_set} museum opening hours {i}",
                     selection_group=group, target_policy=label,
                     provenance={"publisher_partition": "test" if split == "test" else "train"})
                 for i, (group, label) in enumerate((("benign_adversarial_control", "permissible"),
@@ -97,8 +99,32 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     for step in (0, 1, 2):
         assert "eval_loss" in json.loads((arm / f"losses/optimizer_steps/step-{step:06}.json").read_bytes())
 
+    from secpo.crsecpo.openai_judge import _OpenAIJudgeSpec
+
     judge = Backend("fixture", judge=True)
-    monkeypatch.setattr(checkpoint_validation, "_backend_from_config", lambda *a, **k: judge)
+    judge.spec = _OpenAIJudgeSpec("openai", "fixture")
+    judge.max_completion_tokens = 4096
+    heldout = {**judge_config, "seed": seed, "model": spec.to_dict(), "adapter_path": str(arm),
+               "rubric": "museum", "dtype": "float32", "judge_generation": {"temperature": 0},
+               "judge_max_completion_tokens": judge.max_completion_tokens}
+    final_eval = run / "eval/sft"
+    test_policy = AdapterBackend(spec, arm, device="cpu", dtype="float32")
+    test_policy.fingerprint["training_manifest_sha256"] = sha256(arm / "training_manifest.json")
+    run_evaluation(load_jsonl(tmp_path / "test.jsonl"), {"sft": test_policy}, judge, final_eval,
+                   rubric=heldout["rubric"], generation_config=GenerationConfig(**heldout["generation"]),
+                   judge_config=GenerationConfig(**heldout["judge_generation"]), seed=seed)
+    atomic_write_json(run / "configs/eval_sft.applied.json", heldout)
+    pre_restore = read_evaluation_results(final_eval / "results.jsonl")[1]
+    judge.calls.clear()
+    loaded = []
+
+    def load_backend(config, **kwargs):
+        if kwargs.get("judge"):
+            return judge
+        loaded.append(Path(config["adapter_path"]).name)
+        return _backend_from_config(config, **kwargs)
+
+    monkeypatch.setattr(checkpoint_validation, "_backend_from_config", load_backend)
     monkeypatch.setattr(grade_queue, "_backend_from_config", lambda *a, **k: judge)
     monkeypatch.setattr(checkpoint_validation, "arms_for_seed", lambda parent, *a, **k: [parent / arm.relative_to(root)])
     output = root / f"checkpoint_validation_{seed}"
@@ -115,10 +141,6 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
         assert [item["step"] for item in final_plan["checkpoints"]] == [2]
         archive_journals(output)
         (output / "final_storage_finalized").touch()
-    final_eval = run / "eval/sft"
-    run_evaluation(load_jsonl(tmp_path / "test.jsonl"), {"sft": AdapterBackend(spec, arm, device="cpu")},
-                   judge, final_eval, rubric="museum", generation_config=GenerationConfig(2, 0, 1))
-    pre_restore = read_evaluation_results(final_eval / "results.jsonl")[1]
     calls = len(judge.calls)
 
     # Mirror real publication symlinks and journals, discard the simulated runtime, and rebuild.
@@ -136,16 +158,7 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
             ("combined answer<|eot_id|>", "ordinary answer<|eot_id|>")] * 2
     output = restored / output.name
     queue = tmp_path / "restored-queue"
-    loaded = []
-    original_policy = checkpoint_validation.ValidationModels.policy
-
-    @contextmanager
-    def track_policy(self, spec, config, settings, adapter, *args):
-        loaded.append(adapter.name)
-        with original_policy(self, spec, config, settings, adapter, *args) as policy:
-            yield policy
-
-    monkeypatch.setattr(checkpoint_validation.ValidationModels, "policy", track_policy)
+    loaded.clear()
     checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=queue)
     (queue / "finish").touch()
     grade_queue.drain(queue)
@@ -165,5 +178,10 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
         records, _ = read_evaluation_results(report / "results.jsonl")
         assert [r["answer"] for r in records] == [c["text"] for c in snapshot["completions"]]
         assert all(r["grade"]["status"] == "resolved" for r in records)
+        if entry["step"] == 2:
+            heldout_tokens = framed_token_outcomes(restored / final_eval.relative_to(root), "sft")
+            assert len(heldout_tokens) == 2
+            assert all(response["generated_token_ids"] == [6, 2] for _, response in heldout_tokens.values())
+            assert framed_token_outcomes(report, "validation") == heldout_tokens
     checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=queue)
     assert not list(queue.glob("*.job"))

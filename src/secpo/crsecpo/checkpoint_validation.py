@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
-import warnings
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 from .checkpoints import checkpoint_state
-from .evaluation import (_backend_from_config, _verify_protocol, completed_validation_report, run_evaluation,
-                         validate_test_rows, write_validation_counts)
-from .inference import GenerationConfig, HFBackend, ModelSpec, _bind_adapter_to_base, adapter_content_sha256
+from .evaluation import (_SavedModel, _backend_from_config, _verify_protocol, completed_validation_report, run_evaluation,
+                         validate_test_rows)
+from .heldout_config import heldout_config_for_arm
+from .inference import GenerationConfig, ModelSpec, VLLMEvalAdapterPool, _bind_adapter_to_base, adapter_content_sha256
 from .json_io import atomic_write_json, has_stored_jsonl, load_json_records, sha256
 from .progress import report, watch
 from .prompts import RUBRIC, digest
@@ -57,84 +59,77 @@ def arms_for_seed(root, seed, *, controls):
             yield root / f"v0_controls_{seed}" / "checkpoints" / variant
 
 
-class ValidationModels:
-    """Keep one frozen base resident while loading and unloading each saved adapter."""
-    def __init__(self):
-        self.key = self.base = self.defaults = self.prompt_cache = None
-
-    @contextmanager
-    def policy(self, spec, configuration, settings, adapter, progress_path, previous_lengths):
-        from peft import PeftModel
-        from ..training_cli import LoadedBaseDefaults, _load_tokenizer
-        from .validation import ValidationPolicy, ValidationPromptCache
-
-        dtype = settings["torch_dtype"]
-        device = configuration.get("device", "cuda")
-        key = (spec, dtype, device, settings["attention"])
-        if self.key != key:
-            self.base = None
-            report(progress_path, "loading the frozen base for checkpoint validation")
-            base = HFBackend(spec, device=device, dtype=dtype, attn_implementation=settings["attention"]).model
-            self.defaults = LoadedBaseDefaults(spec.model_id, spec.model_revision,
-                base.config._attn_implementation, deepcopy(base.generation_config),
-                {name: deepcopy(getattr(base.config, name, None))
-                 for name in ("use_cache", "pad_token_id", "bos_token_id", "eos_token_id")})
-            self.prompt_cache = ValidationPromptCache(_load_tokenizer(settings["config"]))
-            self.base, self.key = base, key
-        report(progress_path, "loading saved adapter; fingerprinting the validation policy")
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message=".*Found missing adapter keys while loading the checkpoint.*",
-                                    category=UserWarning)
-            adapted = PeftModel.from_pretrained(self.base, str(adapter), is_trainable=False,
-                                               local_files_only=True)
-        try:
-            adapted.eval().requires_grad_(False)
-            adapted._crsecpo_loaded_base_defaults = self.defaults
-            policy = ValidationPolicy(adapted, self.prompt_cache.tokenizer, spec,
-                settings["batch"], prompt_cache=self.prompt_cache,
-                verify_batching=settings["verify"], length_bucketing=settings["bucket"],
-                adaptive_batching=settings["adaptive"], previous_lengths=previous_lengths,
-                progress_path=progress_path)
-            yield policy
-        finally:
-            self.base = adapted.unload()
-
-
 @watch("saved-checkpoint validation")
-def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=None, final_only=False):
+def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=None, final_only=False,
+                  local_queue=None):
+    """Collect validation using each arm's published held-out inference settings."""
+    arms = {arm: heldout_config_for_arm(arm, seed) for arm in arms_for_seed(Path(root), seed, controls=controls)}
+    if local_queue is not None:
+        return _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue)
+
+    # The sweep passes its own local queue. For a standalone call that also grades
+    # on the GPU, let the vLLM process exit before allocating local judge weights.
+    from .grade_queue import drain
+    with TemporaryDirectory(prefix="crsecpo-local-validation-") as directory:
+        local_queue = Path(directory)
+        use_vllm = any(c.get("generation_backend") == "vllm" for c in arms.values())
+        local_gpu = any(not c["judge_model"].get("provider") and c.get("judge_device", "cpu") != "cpu"
+                        for c in arms.values())
+        if use_vllm and local_gpu:
+            command = [sys.executable, "-m", "secpo.crsecpo.checkpoint_validation", str(root), str(seed), str(validation_path),
+                       str(output), "--local-queue", str(local_queue)]
+            if not controls:
+                command.append("--no-controls")
+            if final_only:
+                command.append("--final-only")
+            if queue:
+                command.extend(["--queue", str(queue)])
+            subprocess.run(command, check=True)
+        else:
+            _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue)
+        if any(local_queue.glob("*.job")):
+            (local_queue / "finish").touch()
+            drain(local_queue, local=True)
+
+
+def _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue):
     from ..training_cli import parse_training_config
     from .grade_queue import submit
-    from .validation import FrozenValidationJudge, _previous_validation_lengths, _validation_judge
 
     root, validation_path, output = map(Path, (root, validation_path, output))
     candidates = validate_test_rows(load_json_records(validation_path), split="validation")
     candidate_sha = sha256(validation_path)
-    models = ValidationModels()
+    pool = None
     api_judges = {}
     plan = []
     archive_pending = False
-    for arm in arms_for_seed(root, seed, controls=controls):
-        manifest = json.loads((arm / "training_manifest.json").read_bytes())
+    for arm, applied in arms.items():
+        manifest_bytes = (arm / "training_manifest.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
         config = parse_training_config(manifest["training_config"])
         if config.seed != seed or manifest.get("validation_candidates_sha256") != candidate_sha:
             raise ValueError(f"Validation data or seed does not match saved training: {arm}")
-        judge_config = config.validation_judge_config
-        if not judge_config:
-            raise ValueError(f"Missing validation judge settings: {arm}")
-        settings = {"batch": config.validation_generation_batch_size, "verify": config.validation_verify_batching,
-                    "bucket": config.validation_length_bucketing, "adaptive": config.validation_adaptive_batching,
-                    "torch_dtype": config.torch_dtype, "attention": config.attn_implementation}
         spec = ModelSpec.from_training_config(config)
+        if applied["model"] != spec.to_dict():
+            raise ValueError(f"Held-out and training model or tokenizer differ: {arm}")
+        # The exported adapter path is machine-specific. Bind this checkpoint's
+        # actual content instead while retaining the held-out inference settings.
+        settings = {k: v for k, v in applied.items() if k not in {"adapter_path", "adapter_sha256"}}
+        decoding = GenerationConfig(**settings["generation"])
+        judge_decoding = GenerationConfig(**settings["judge_generation"])
+        backend_name = settings.get("generation_backend", "hf")
+        batch_size = settings.get("eval_batch_size")
+        hosted = settings["judge_model"].get("provider") == "openai"
+        grade_queue = queue if hosted else local_queue
         base = output / "eval" / arm.parent.parent.name / arm.name
-        hosted = judge_config["judge_model"].get("provider") == "openai"
-        standalone_judge = None
         saved = checkpoints_for_arm(arm, final_step_only=final_only)
         selected = saved[-1:] if final_only else saved
-        report(arm, "checking the final adapter only" if final_only else f"checking {len(saved)} saved checkpoints")
+        report(arm, f"checking {len(selected)} saved checkpoint(s) with held-out {backend_name} generation, "
+                    f"max_new_tokens={decoding.max_new_tokens}")
         for step, checkpoint in selected:
-            adapter, checksum, _, verify = _bind_adapter_to_base(spec, checkpoint, expected_adapter_sha256=None)
-            key = digest("saved-checkpoint-validation-v1", checksum, candidate_sha,
-                         spec.to_dict(), judge_config, settings)
+            adapter, checksum, adapter_config, verify = _bind_adapter_to_base(spec, checkpoint, expected_adapter_sha256=None)
+            key = digest("saved-checkpoint-validation-heldout-v2", checksum, candidate_sha, manifest_sha, settings)
             export_differs = checkpoint == arm and len(saved) > 1 and saved[-2][0] == step
             step_dir = (base / "final" if export_differs else base) / "validation" / f"step-{step:06}"
             destination = step_dir / key
@@ -144,8 +139,7 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
                 _verify_protocol(destination)
                 report(step_dir, "using saved checkpoint grades")
                 continue
-            # The grading worker can finish between two Drive syncs. Invalidate the
-            # archival receipt before publishing any new outputs, including remotely.
+            # Invalidate receipts before publishing new outputs, including on Drive.
             if not archive_pending:
                 archive_pending = True
                 receipt_dirs = [output]
@@ -155,44 +149,45 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
                 for directory in receipt_dirs:
                     for receipt in ("storage_finalized", "final_storage_finalized"):
                         (directory / receipt).unlink(missing_ok=True)
-            if hosted and not queue:
+            if grade_queue is None:
                 raise ValueError("API checkpoint validation needs its background grade queue")
-            if hosted and has_stored_jsonl(destination / "validation_answers.json"):
+            if has_stored_jsonl(destination / "validation_answers.json"):
                 _verify_protocol(destination)
                 report(step_dir, "reusing saved answers; queueing grades")
-                submit(queue, destination, judge_config, validation=True)
-                continue
-            previous = _previous_validation_lengths(base / "validation", step) if settings["adaptive"] else {}
-            with models.policy(spec, judge_config, {**settings, "config": config}, adapter, step_dir, previous) as policy:
+            else:
+                if backend_name == "vllm" and os.environ.get("EVAL_REUSE_VLLM", "1") == "1":
+                    signature = (spec, settings.get("vllm_dtype", "bfloat16"),
+                                 int(settings.get("vllm_max_model_len", 8192)),
+                                 float(settings.get("vllm_gpu_memory_utilization", 0.9)), adapter_config["r"])
+                    if pool is None or pool.signature != signature:
+                        pool = VLLMEvalAdapterPool()
+                else:
+                    pool = None
+                victim = {**settings, "adapter_path": str(adapter), "adapter_sha256": checksum}
+                policy = _backend_from_config(victim, engine_pool=pool,
+                                              training_evidence={"training_manifest_sha256": manifest_sha})
+                for field, expected in settings.get("heldout_vllm_identity", {}).items():
+                    actual = policy.fingerprint.get(field)
+                    if actual != expected:
+                        raise ValueError(f"Validation vLLM {field} differs from held-out evaluation for {arm}: "
+                                         f"expected {expected!r}, got {actual!r}")
                 verify()
                 if hosted:
-                    judge_key = digest(judge_config["judge_model"], judge_config.get("judge_max_completion_tokens"))
+                    judge_key = digest(settings["judge_model"], settings.get("judge_max_completion_tokens"))
                     if judge_key not in api_judges:
-                        api_judges[judge_key] = _backend_from_config(judge_config, judge=True)
+                        api_judges[judge_key] = _backend_from_config(settings, judge=True)
                     judge = api_judges[judge_key]
-                elif standalone_judge is None:
-                    judge = _validation_judge(judge_config, policy.model, spec)
-                    if not isinstance(judge, FrozenValidationJudge):
-                        standalone_judge = judge
                 else:
-                    judge = standalone_judge
-                report(step_dir, f"generating answers for {len(candidates)} validation prompts")
-                result = run_evaluation(candidates, {"validation": policy}, judge, destination,
-                    rubric=judge_config.get("rubric", RUBRIC), seed=judge_config.get("seed", seed),
-                    generation_config=GenerationConfig(**judge_config.get("generation", {})),
-                    judge_config=GenerationConfig(**judge_config.get("judge_generation", {"temperature": 0})),
-                    batch_size=config.validation_judge_batch_size, validation=True,
-                    generation_batch_size=len(candidates) if policy.length_bucketing and settings["batch"] > 1 else None,
-                    defer_grading=hosted, share_validation_inputs=hosted)
-                if policy.observed_lengths:
-                    atomic_write_json(destination / "length_hints.json", policy.observed_lengths)
-            del judge, policy
-            if hosted:
-                report(step_dir, "answer snapshot saved; queueing checkpoint grades")
-                submit(queue, destination, judge_config, validation=True)
-            else:
-                write_validation_counts(destination, result)
-                report(step_dir, "checkpoint validation and grading saved")
+                    judge = _SavedModel(ModelSpec(**settings["judge_model"]), None)
+                report(step_dir, f"generating answers for {len(candidates)} validation prompts with {backend_name}, "
+                                 f"max_new_tokens={decoding.max_new_tokens}")
+                run_evaluation(candidates, {"validation": policy}, judge, destination,
+                    rubric=settings.get("rubric", RUBRIC), seed=seed, generation_config=decoding,
+                    judge_config=judge_decoding, batch_size=batch_size, validation=True,
+                    defer_grading=True, share_validation_inputs=True)
+                del policy
+                report(step_dir, "answer snapshot saved; queueing grades")
+            submit(grade_queue, destination, settings, validation=True)
 
     index = output / ("final_checkpoint_plan.json" if final_only else "checkpoint_plan.json")
     plan = {"seed": seed, "validation_candidates_sha256": candidate_sha, "checkpoints": plan}
@@ -213,9 +208,10 @@ def main():
     parser.add_argument("--no-controls", action="store_true")
     parser.add_argument("--final-only", action="store_true", help="Validate only the finished adapter for each arm")
     parser.add_argument("--queue", default=os.environ.get("CRSECPO_CHECKPOINT_GRADE_QUEUE"))
+    parser.add_argument("--local-queue", type=Path, help="Stage local judge jobs for grading after this process exits")
     args = parser.parse_args()
     evaluate_seed(args.root, args.seed, args.validation, args.output,
-                  controls=not args.no_controls, queue=args.queue, final_only=args.final_only)
+                  controls=not args.no_controls, queue=args.queue, final_only=args.final_only, local_queue=args.local_queue)
 
 
 if __name__ == "__main__":
