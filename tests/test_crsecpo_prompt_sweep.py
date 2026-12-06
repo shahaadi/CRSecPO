@@ -874,6 +874,9 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     script.parent.mkdir(parents=True)
     shutil.copyfile(repo / "scripts/experiment/run_prompt_sweep.sh", script)
     (script.parent / "06_train_v0_controls.sh").write_text('test -f "$1/base_42/sweep_complete"\n')
+    (script.parent / "07_validate_checkpoints.sh").write_text(
+        'set -eu\ntest "$2" = --base-only\ntest "$WORK" = "$1/checkpoint_validation_42"\n'
+        'touch "$1/inline-base-checked"\n')
     env = {**os.environ, "WORK": str(root), "SWEEP_LOCAL_ROOT": str(local), "OPENAI_API_KEY": "",
            "CRSECPO_V0_CONTROLS": controls, "CRSECPO_KEEP_CHECKPOINTS": keep_checkpoints,
            "CRSECPO_DEFER_VALIDATION": "0", "PYTHONPATH": str(repo / "src"),
@@ -893,6 +896,7 @@ def test_completed_resume_checks_durable_variants_and_releases_only_verified_loc
     assert (local / "v0_42/example").read_text() == "changed"
     (local / "v0_42/example").write_text("original")
     assert resume().returncode == 0
+    assert (root / "inline-base-checked").is_file()
     assert not (local / "base_42").exists()
     assert (base / "sweep_complete").is_file()
     assert not (local / "v0_42").exists()

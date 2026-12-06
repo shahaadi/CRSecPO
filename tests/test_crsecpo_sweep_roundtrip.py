@@ -114,6 +114,14 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
                    rubric=heldout["rubric"], generation_config=GenerationConfig(**heldout["generation"]),
                    judge_config=GenerationConfig(**heldout["judge_generation"]), seed=seed)
     atomic_write_json(run / "configs/eval_sft.applied.json", heldout)
+    base = root / f"base_{seed}"
+    base_settings = {key: value for key, value in heldout.items() if key != "adapter_path"}
+    base_eval = base / "eval/base"
+    run_evaluation(load_jsonl(tmp_path / "test.jsonl"), {"base": _backend_from_config(base_settings)}, judge,
+                   base_eval, rubric=base_settings["rubric"], generation_config=GenerationConfig(**heldout["generation"]),
+                   judge_config=GenerationConfig(**heldout["judge_generation"]), seed=seed)
+    atomic_write_json(base / "configs/eval_base.applied.json", base_settings)
+    atomic_write_json(base / "split_identity.json", {"sha256": {"validation": sha256(tmp_path / "validation.jsonl")}})
     pre_restore = read_evaluation_results(final_eval / "results.jsonl")[1]
     judge.calls.clear()
     loaded = []
@@ -121,7 +129,7 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     def load_backend(config, **kwargs):
         if kwargs.get("judge"):
             return judge
-        loaded.append(Path(config["adapter_path"]).name)
+        loaded.append(Path(config["adapter_path"]).name if config.get("adapter_path") else "base")
         return _backend_from_config(config, **kwargs)
 
     monkeypatch.setattr(checkpoint_validation, "_backend_from_config", load_backend)
@@ -131,11 +139,11 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     initial_queue = tmp_path / "initial-queue"
     checkpoint_validation.evaluate_seed(root, seed, tmp_path / "validation.jsonl", output,
                                         queue=initial_queue, final_only=final_only)
-    assert not judge.calls
+    assert not judge.calls and loaded.count("base") == 1
     if final_only:
         (initial_queue / "finish").touch()
         grade_queue.drain(initial_queue)
-        assert len(judge.calls) == 2
+        assert len(judge.calls) == 4
         assert not (output / "eval" / f"v0_{seed}" / "sft" / "validation" / "step-000001").exists()
         final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
         assert [item["step"] for item in final_plan["checkpoints"]] == [2]
@@ -145,11 +153,11 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
 
     # Mirror real publication symlinks and journals, discard the simulated runtime, and rebuild.
     drive, restored = tmp_path / "drive", tmp_path / "restored"
-    for local in (run, output):
+    for local in (base, run, output):
         mirror("backup", local, drive / local.name)
     shutil.rmtree(root)
     shutil.copytree(drive, restored)
-    for local in (run, output):
+    for local in (base, run, output):
         restore_journals(drive / local.name, restored / local.name)
     assert read_evaluation_results(restored / final_eval.relative_to(root) / "results.jsonl")[1] == pre_restore
     for split in ("train", "validation"):
@@ -163,10 +171,15 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     (queue / "finish").touch()
     grade_queue.drain(queue)
     assert loaded == (["checkpoint-1"] if final_only else [])
-    assert len(judge.calls) == calls + (2 if final_only else 4)
+    assert len(judge.calls) == calls + (2 if final_only else 6)
     full_plan = json.loads((output / "checkpoint_plan.json").read_bytes())
     assert [item["step"] for item in full_plan["checkpoints"]] == [1, 2]
+    base_entry = full_plan["base"]
+    assert base_entry["step"] == 0 and base_entry["checkpoint"] == f"base_{seed}"
+    assert framed_token_outcomes(output / base_entry["report"], "base") == framed_token_outcomes(
+        restored / base_eval.relative_to(root), "base")
     if final_only:
+        assert final_plan["base"] == base_entry
         assert not (output / "final_storage_finalized").exists()
         assert full_plan["checkpoints"][-1:] == final_plan["checkpoints"]
         assert {state.name for state in (restored / arm.relative_to(root)).glob("checkpoint-*")} == {
@@ -185,3 +198,18 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
             assert framed_token_outcomes(report, "validation") == heldout_tokens
     checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=queue)
     assert not list(queue.glob("*.job"))
+    if not final_only:
+        # A completed run from before Base validation still has every trained report.
+        shutil.rmtree(output / "eval" / base.name)
+        atomic_write_json(output / "checkpoint_plan.json", {k: v for k, v in full_plan.items() if k != "base"})
+        (output / "storage_finalized").touch()
+        loaded.clear()
+        judge.calls.clear()
+        backfill = tmp_path / "backfill-queue"
+        checkpoint_validation.evaluate_seed(restored, seed, tmp_path / "validation.jsonl", output, queue=backfill)
+        assert loaded == ["base"] and len(list(backfill.glob("*.job"))) == 1
+        assert not (output / "storage_finalized").exists()
+        (backfill / "finish").touch()
+        grade_queue.drain(backfill)
+        assert len(judge.calls) == 2
+        assert json.loads((output / "checkpoint_plan.json").read_bytes()) == full_plan

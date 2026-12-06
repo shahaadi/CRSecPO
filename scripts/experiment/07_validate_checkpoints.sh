@@ -7,9 +7,13 @@ case "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" in
 esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORIGINAL_ROOT="$1"
+case "${2:-}" in
+  ""|--base-only) ;;
+  *) echo "Usage: bash $0 SWEEP_ROOT [--base-only]" >&2; exit 2 ;;
+esac
 source "${SCRIPT_DIR}/config.sh"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
-echo "== Stage 7: validation generation and grading for saved checkpoints =="
+echo "== Stage 7: generating and grading validation responses =="
 QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-checkpoint-grades.XXXXXX")"
 GRADE_PID=""
 SYNC_PID=""
@@ -34,7 +38,10 @@ mkdir "$QUEUE/local"
 args=(--queue "$QUEUE" --local-queue "$QUEUE/local")
 if [ "${CRSECPO_V0_CONTROLS:-${CRSECPO_V2_CONTROLS:-1}}" = 0 ]; then args+=(--no-controls); fi
 receipt=storage_finalized
-if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
+if [ "${2:-}" = --base-only ]; then
+  args+=(--base-only)
+  receipt=base_storage_finalized
+elif [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
   args+=(--final-only)
   receipt=final_storage_finalized
 fi
@@ -52,10 +59,10 @@ if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; SYNC_PID=""; fi
 # Publish the latest result dictionaries before referencing them from archived journals.
 backup_work
 if [ ! -f "$WORK/$receipt" ]; then
-  echo "Archiving checkpoint validation answers, grades, and result rows."
+  echo "Archiving validation answers, grades, and result rows."
   python -m secpo.crsecpo.sweep_storage archive "$WORK" "${DRIVE_BACKUP:-}"
   touch "$WORK/$receipt"
   backup_work
 fi
 BACKUP_DONE=1
-echo "Saved checkpoint validation reports under ${DRIVE_BACKUP:-$WORK}/eval"
+echo "Saved validation reports under ${DRIVE_BACKUP:-$WORK}/eval"

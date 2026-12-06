@@ -1027,7 +1027,10 @@ def grade_deferred_validation(destination, judge_backend):
 
 def _validation_receipt_identity(destination):
     if (destination / "protocol.json").is_file():
-        checkpoint = _verify_protocol(destination)["checkpoints"].get("validation", {})
+        protocol = _verify_protocol(destination)
+        if protocol.get("split") == "validation" and set(protocol["checkpoints"]) == {"base"}:
+            return {"report_key": destination.name, "protocol_sha256": protocol["protocol_sha256"]}
+        checkpoint = protocol["checkpoints"].get("validation", {})
         identity = checkpoint.get("backend_identity") or {}
         # vLLM nests the LoRA identity under the engine. HF stores it directly.
         adapter = identity.get("adapter", identity).get("adapter_sha256")
@@ -1462,7 +1465,10 @@ def _headline_rates(refusal_groups, prohibited):
 
 def _validation_headline_fields(summary):
     # Older summaries already contain each group's field-specific denominator.
-    checkpoint = summary.get("checkpoints", {}).get("validation")
+    checkpoints = summary.get("checkpoints", {})
+    if "validation_counts" in summary and set(checkpoints) == {"base"}:
+        return {"headline_rates": _checkpoint_headline_rates(checkpoints["base"])}
+    checkpoint = checkpoints.get("validation")
     if checkpoint is None:
         return {}
     return {"headline_rates": _checkpoint_headline_rates(checkpoint)}

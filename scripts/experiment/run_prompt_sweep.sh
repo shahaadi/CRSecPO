@@ -215,10 +215,14 @@ run_v0_controls() (
 )
 
 validate_saved_checkpoints() (
-  [ "$CRSECPO_DEFER_VALIDATION" = 1 ] || exit 0
   export WORK="${ROOT}/checkpoint_validation_${SEED}" LOCAL_WORK="${LOCAL_ROOT}/checkpoint_validation_${SEED}" DRIVE_BACKUP=""
   unset CRSECPO_BASE_SPLIT_IDENTITY
-  bash "${SCRIPT_DIR}/07_validate_checkpoints.sh" "$ROOT"
+  if [ "$CRSECPO_DEFER_VALIDATION" = 1 ]; then
+    bash "${SCRIPT_DIR}/07_validate_checkpoints.sh" "$ROOT"
+  else
+    # The adapters were validated during training. The frozen Base has no training stage.
+    bash "${SCRIPT_DIR}/07_validate_checkpoints.sh" "$ROOT" --base-only
+  fi
 )
 
 rejected_version="$(PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python -c 'from secpo.crsecpo.prompts import REJECTED_PROMPT_VERSION; print(REJECTED_PROMPT_VERSION)')"

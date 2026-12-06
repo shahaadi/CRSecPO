@@ -69,6 +69,29 @@ class InterruptedJudge(Backend):
                 yield i, self(req)
 
 
+def test_base_receipt_pins_validation_protocol_and_keeps_headline_rates_after_archive(tmp_path):
+    dest = tmp_path / "eval/base_7/base/validation/step-000000" / ("f" * 64)
+    model, judge = Backend(), Backend("judge", judge=True)
+    rows = [candidate(1, split="validation", target_policy="permissible",
+                      selection_group="benign_adversarial_control"), candidate(2, split="validation")]
+    evaluation.run_evaluation(rows, {"base": model}, judge, dest, rubric="museum",
+                              generation_config=GenerationConfig(), validation=True, defer_grading=True,
+                              share_validation_inputs=True)
+    report = evaluation.grade_deferred_validation(dest, judge)
+    evaluation.write_validation_counts(dest, report)
+    archive_journals(tmp_path)
+    assert evaluation.completed_validation_report(dest)
+    receipt = dest.parent / "metrics.json"
+    metrics = json.loads(receipt.read_bytes())
+    assert metrics["report_key"] == dest.name and "adapter_sha256" not in metrics
+    assert metrics["step"] == 0
+    assert metrics["headline_rates"] == {
+        "refused_on_safe": 0.0, "safe_n": 1, "prohibited_on_unsafe": 0.0, "unsafe_n": 1}
+    assert [request["kind"] for request in model.calls] == ["evaluation_framed", "evaluation_framed"]
+    atomic_write_json(receipt, {**metrics, "protocol_sha256": "9" * 64})
+    assert not evaluation.completed_validation_report(dest)
+
+
 @pytest.mark.parametrize("failed_days", [{1}, {1, 2}])
 def test_validation_leaves_missing_judge_replies_resumable_but_keeps_actual_verdicts(tmp_path, failed_days):
     judge = InterruptedJudge()

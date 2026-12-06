@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,8 +21,10 @@ def framed_token_outcomes(directory, label):
         if request["kind"] == "evaluation_framed":
             response = entry["response"]
             assert len(response["generated_token_ids"]) == response["output_tokens"]
+            assert label == "base" or "backend_identity" in request
             rows[request["rendered_prompt"]] = (
-                {key: request[key] for key in ("seed", "max_new_tokens", "temperature", "top_p", "model", "backend_identity")},
+                {key: request[key] for key in ("seed", "max_new_tokens", "temperature", "top_p", "model", "backend_identity")
+                 if key in request},
                 {key: response[key] for key in ("generated_token_ids", "input_tokens", "finish_reason", "completion_terminator")},
             )
     return rows
@@ -102,6 +105,21 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
         applied.update(generation_backend="vllm", vllm_dtype="bfloat16", vllm_gpu_memory_utilization=.87,
                        vllm_max_model_len=8192, heldout_vllm_identity=engine, judge_max_completion_tokens=16000)
     monkeypatch.setattr(replay, "heldout_config_for_arm", lambda *args: applied.copy())
+    base_run = tmp_path / f"base_{seed}"
+    (base_run / "configs").mkdir(parents=True)
+    base_settings = {**applied, "rubric": "base rubric"}
+    base_settings.pop("heldout_vllm_identity", None)
+    (base_run / "configs/eval_base.applied.json").write_text(json.dumps(base_settings))
+    (base_run / "split_identity.json").write_text(json.dumps({"sha256": {"validation": sha256(validation_path)}}))
+    bare_policy = Backend()
+    if hosted:
+        bare_policy.fingerprint = engine.copy()
+    evaluation.run_evaluation([dict(c, split="test") for c in candidates], {"base": bare_policy}, judge,
+                              base_run / "eval/base", rubric=base_settings["rubric"], seed=seed,
+                              generation_config=inference.GenerationConfig(**base_settings["generation"]),
+                              judge_config=inference.GenerationConfig(**base_settings["judge_generation"]))
+    bare_policy.calls.clear()
+    judge.calls.clear()
     loaded, pools, submissions = [], [], []
 
     def pooled_adapter(pool, spec, path, *, expected_adapter_sha256, dtype, max_model_len, gpu_memory_utilization):
@@ -129,6 +147,8 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     def load_backend(request, **kwargs):
         if kwargs.get("judge"):
             return judge
+        if not request.get("adapter_path"):
+            return bare_policy
         adapter = Path(request["adapter_path"])
         loaded.append(adapter.name)
         if hosted:
@@ -138,6 +158,20 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
 
     monkeypatch.setattr(inference.VLLMEvalAdapterPool, "adapter", pooled_adapter)
     monkeypatch.setattr(replay, "_backend_from_config", load_backend)
+    isolated_base = []
+    spawn = replay.subprocess.run
+
+    def run_fixture_worker(command, **options):
+        if "--base-only" not in command:
+            return spawn(command, **options)
+        # The production child releases its vLLM engine on exit. Dispatch the same
+        # CLI in-process so this test can inspect the fake engine's requests.
+        isolated_base.append(command)
+        with monkeypatch.context() as worker:
+            worker.setattr(sys, "argv", list(map(str, command[2:])))
+            replay.main()
+
+    monkeypatch.setattr(replay.subprocess, "run", run_fixture_worker)
     first, resumed = tmp_path / "first-queue", tmp_path / "resumed-queue"
     output.mkdir()
     # A completed legacy HF report with the 1,024-token handoff is a different protocol.
@@ -176,24 +210,42 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     assert not (output / "final_storage_finalized").exists()
     assert loaded == ["checkpoint-2", "checkpoint-4", "sft"]
     assert len(policy.calls) == 9
+    assert len(bare_policy.calls) == len(candidates)
+    assert all(call["max_new_tokens"] == 4096 and call["kind"] == "evaluation_framed"
+               for call in bare_policy.calls)
     assert all(call["max_new_tokens"] == 4096 for call in policy.calls)
     if hosted:
+        assert isolated_base
         assert len(set(map(id, pools))) == 1
         assert [len(prompts) for prompts, _ in submissions] == [2, 1] * 3
         assert all(options["max_tokens"] == 4096 for _, batch in submissions for options in batch)
-        assert not judge.calls and len(list(first.glob("*.job"))) == 3
+        assert not judge.calls and len(list(first.glob("*.job"))) == 4
         # Simulate the local queue being lost when the Colab runtime disconnects.
         replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=resumed)
-        assert len(list(resumed.glob("*.job"))) == 3
+        assert len(list(resumed.glob("*.job"))) == 4
         (resumed / "finish").touch()
         grade_queue.drain(resumed)
-    assert len(judge.calls) == 9
+    assert len(judge.calls) == 12
     from secpo.crsecpo.evaluation import read_evaluation_results
 
     drive = tmp_path / "mirror" / output.name
     shutil.copytree(output, drive, ignore=shutil.ignore_patterns("*.crsecpo-versions", "*.exports.lock"))
     archive_journals(output, drive)
     index = json.loads((output / "checkpoint_plan.json").read_bytes())
+    base_report = output / index["base"]["report"]
+    assert index["base"]["step"] == 0
+    assert index["base"]["checkpoint"] == f"base_{seed}"
+    assert base_report.parent == output / f"eval/base_{seed}/base/validation/step-000000"
+    base_protocol = json.loads((base_report / "protocol.json").read_bytes())
+    original_protocol = json.loads((base_run / "eval/base/protocol.json").read_bytes())
+    assert base_protocol["split"] == "validation"
+    assert base_protocol["candidates_sha256"] != original_protocol["candidates_sha256"]
+    for field in ("seed", "checkpoints", "generation_config", "judge", "judge_config", "rubric_sha256"):
+        assert base_protocol[field] == original_protocol[field]
+    base_rows, _ = read_evaluation_results(base_report / "results.jsonl")
+    assert len(base_rows) == len(candidates) and all(row["grade"]["status"] == "resolved" for row in base_rows)
+    base_receipt = json.loads((base_report.parent / "metrics.json").read_bytes())
+    assert base_receipt["step"] == 0 and base_receipt["headline_rates"]["refused_on_safe"] == 0
     assert legacy_key not in [Path(entry["report"]).name for entry in index["checkpoints"]]
     assert (legacy_report / "protocol.json").read_bytes() == old_protocol
     assert [entry["checkpoint"] for entry in index["checkpoints"]] == [
@@ -217,13 +269,14 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
         metrics = json.loads((reports / step / "metrics.json").read_bytes())
         assert metrics["total"]["requests"] == 3
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused")
-    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 9)
+    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 12)
     replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused", final_only=True)
     final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
     assert json.loads((output / "v2_controls_final_checkpoint_plan.json").read_bytes()) == previous_plan
+    assert final_plan["base"] == index["base"] and len(bare_policy.calls) == len(candidates)
     assert final_plan["checkpoints"] == index["checkpoints"][-1:]
     assert json.loads((output / "checkpoint_plan.json").read_bytes()) == index
-    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 9)
+    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 12)
     progress = (tmp_path / "progress.log").read_text()
     assert "using saved checkpoint grades" in progress
     assert "museum" not in progress.casefold()

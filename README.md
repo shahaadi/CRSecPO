@@ -188,7 +188,8 @@ includes the v0-pair controls, historical v2-pair controls, and post-training va
 Under `checkpoint_validation_<seed>/`, `storage_finalized` marks a finished
 full validation pass and `final_storage_finalized` marks a finished final-only
 pass. Their indexes are `checkpoint_plan.json` and `final_checkpoint_plan.json`,
-respectively. The exporter
+respectively. A sweep using inline adapter validation records its Base-only pass in
+`base_checkpoint_plan.json` and `base_storage_finalized`. The exporter
 checks completion receipts, recorded final adapter identities, compact aggregate
 references, and the results and input dictionaries used by validation journals
 with shared-input references. It verifies every archived file against the source and groups the
@@ -288,8 +289,11 @@ selection to a sibling directory, preserving its relative references.
 Stage 3 logs validation loss on eligible preference pairs before training and
 after every optimizer update. In the full sweep, answer generation and grading
 wait until the original arms and the optional v0-pair controls have trained.
-Stage 7 then generates and grades the validation set for every retained training
-checkpoint, including the final adapter. Stage 7 reads each arm's published
+Stage 7 evaluates the frozen Base once on the seed's framed validation prompts
+and reuses those grades across reference versions and training-pair sets. Base
+rates are saved in `checkpoint_validation_<seed>/eval/base_<seed>/base/validation/step-000000/metrics.json`.
+By default, Stage 7 also grades every retained training checkpoint, including
+the final adapter. Stage 7 reads each model's published
 held-out configuration and uses its inference engine, tokenizer, sampling
 settings, answer token budget and judge. With the default vLLM setup, it shares
 a base engine across compatible adapters and submits the same-sized chunks as
@@ -319,13 +323,14 @@ choose which checkpoints generate and grade validation answers in Stage 7.
 
 | Value | Checkpoints evaluated on the validation prompts |
 | --- | --- |
-| `0` (default) | Every saved checkpoint, including the fully trained adapter. |
-| `1` | The fully trained adapter for each training arm. |
+| `0` (default) | Frozen Base and every saved checkpoint, including the fully trained adapter. |
+| `1` | Frozen Base and the fully trained adapter for each training arm. |
 | `2` | None. The sweep finishes after held-out test evaluation. |
 
 All three modes use the usual checkpoint saving, per-step validation loss, and
 held-out test evaluation. Resume the same seed and output root to fill in
-missing validation reports. The sweep reuses previously completed grades,
+missing validation reports. Resuming an older completed seed with mode `0` or `1`
+adds its missing Base validation result and reuses matching adapter grades,
 training, and test results.
 
 ```bash
