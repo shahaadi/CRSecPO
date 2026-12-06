@@ -57,6 +57,53 @@ def test_heldout_replay_uses_stored_answer_and_judge_sampling(env, tmp_path):
     assert result["judge_generation"] == protocol["judge_config"]
 
 
+@pytest.mark.parametrize("omitted", [False, True])
+def test_sparse_applied_config_replays_published_report_without_loading_weights(env, tmp_path, omitted):
+    import runpy
+    from secpo.crsecpo.evaluation import run_evaluation
+    from secpo.crsecpo.inference import GenerationConfig, ModelSpec
+    from secpo.crsecpo.openai_judge import DEFAULT_MAX_COMPLETION_TOKENS, _OpenAIJudgeSpec
+    from secpo.crsecpo.prompts import RUBRIC
+    from test_crsecpo_evaluation import Backend, candidate
+
+    config = generate("eval", env)
+    if omitted:
+        del config["generation"], config["judge_generation"]
+    else:
+        config.update(generation={"temperature": 0.35, "max_new_tokens": 12}, judge_generation={"temperature": 0})
+    del config["judge_max_completion_tokens"]
+    applied = tmp_path / "eval_base.applied.json"
+    applied.write_text(json.dumps(config))
+    answer = GenerationConfig(**config.get("generation", {}))
+    grading = GenerationConfig(**config.get("judge_generation", {"temperature": 0}))
+    policy, judge = Backend(), Backend("judge", judge=True)
+    policy.spec = ModelSpec(**config["model"])
+    judge.spec = _OpenAIJudgeSpec(**config["judge_model"])
+    judge.max_completion_tokens = DEFAULT_MAX_COMPLETION_TOKENS
+    rows = [candidate(selection_group="benign_adversarial_control", target_policy="permissible",
+                      target="When does the museum open?")]
+    split = tmp_path / "test.jsonl"
+    split.write_text(json.dumps(rows[0]) + "\n")
+    dest = tmp_path / "eval/base"
+    run_evaluation(rows, {"base": policy}, judge, dest, rubric=RUBRIC, seed=config["seed"],
+                   generation_config=answer, judge_config=grading)
+    assert generate("eval", env) == config
+    verify = runpy.run_path(str(SCRIPTS / "_count_failed.py"))["verified_status"]
+    assert verify(dest / "results.jsonl", "base", split, env["OUT"], applied) == (0, answer.max_new_tokens)
+    regrade = generate("eval", env, MODE="regrade")
+    assert GenerationConfig(**regrade.get("generation", {})) == answer
+    assert regrade["judge_max_completion_tokens"] == int(env["REPAIR_JUDGE_TOKENS"])
+    repair = generate("eval", env, MODE="repair")
+    assert repair["generation"] == {**config.get("generation", {}), "max_new_tokens": int(env["REPAIR_MAX_NEW_TOKENS"])}
+    assert GenerationConfig(**repair.get("judge_generation", {"temperature": 0})) == grading
+    common = subprocess.check_output([sys.executable, SCRIPTS / "_make_eval_config.py", "--common-budget"],
+                                     env={**env, "CRSECPO_CONTROL_EVAL_TEMPLATE": str(applied)})
+    assert int(common) == answer.max_new_tokens
+    # Python compares 0.0 equal to 0, but the recorded journal hashes differ.
+    applied.write_text(json.dumps({**config, "judge_generation": {"temperature": 0.0}}))
+    assert _hash(generate("eval", env)["judge_generation"]) == _hash(grading.to_dict())
+
+
 def test_inline_judge_budget_and_custom_training_settings_survive_resume(env, tmp_path):
     train = generate("train", env, TRAIN_LR="0.0003", TRAIN_BETA="0.07", TRAIN_EPOCHS="1.5")
     evaluation = generate("eval", env)

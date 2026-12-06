@@ -14,7 +14,8 @@ def evaluation_backend():
 def evaluation_answer_budget(control_template=None):
     """Return the sweep's generated-token ceiling for validation and test answers."""
     if control_template:
-        return json.loads(Path(control_template).read_bytes())["generation"]["max_new_tokens"]
+        from secpo.crsecpo.inference import GenerationConfig
+        return GenerationConfig(**json.loads(Path(control_template).read_bytes()).get("generation", {})).max_new_tokens
     budget = int(os.environ.get("REPAIR_MAX_NEW_TOKENS", "4096"))
     if budget < 1:
         raise ValueError("REPAIR_MAX_NEW_TOKENS must be positive")

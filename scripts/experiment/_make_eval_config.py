@@ -55,7 +55,7 @@ applied_config = json.loads(applied.read_text()) if applied.is_file() else None
 previous = applied_config
 protocol = None
 if (evaluation_dir / "protocol.json").is_file():
-    from secpo.crsecpo.evaluation import _verify_protocol
+    from secpo.crsecpo.evaluation import _hash, _verify_protocol
     protocol = _verify_protocol(evaluation_dir)
 if previous is None and protocol is not None:
     previous = {"model": protocol["checkpoints"][ck]["model"], "judge_model": protocol["judge"]["model"]}
@@ -68,16 +68,29 @@ if evaluation_backend() == "vllm":
     config["vllm_max_model_len"] = int(os.environ["PAIRS_MAX_LEN"])
     config["eval_batch_size"] = int(os.environ.get("EVAL_BATCH_SIZE", "128"))
 
-if os.environ.get("EVAL_FORCE_FRESH") != "1":
+force_fresh = os.environ.get("EVAL_FORCE_FRESH") == "1"
+if not force_fresh or mode == "regrade":
     # The published protocol wins if a disconnect left the applied copy stale.
     # Replaying a sampled answer requires its temperature and top_p as well as
     # its token budget. A regrade may intentionally change the judge settings.
     for key, published in (("generation", "generation_config"), ("judge_generation", "judge_config")):
         if mode == "regrade" and key == "judge_generation":
             continue
-        if protocol is not None and published in protocol:
-            config[key] = protocol[published].copy()
-        elif applied_config is not None:
+        default = {} if key == "generation" else {"temperature": 0}
+        recorded = protocol.get(published) if protocol is not None else None
+        if recorded is not None:
+            from secpo.crsecpo.inference import GenerationConfig
+            # Applied configs may omit default-valued fields (or the whole sampler).
+            # Keep that spelling for the normal replay's exact config check.
+            source = applied_config.get(key, default) if applied_config is not None else None
+            try:
+                effective = GenerationConfig(**source).to_dict() if source is not None else None
+            except (TypeError, ValueError):
+                effective = None
+            if _hash(effective) != _hash(recorded):
+                config[key] = recorded.copy()
+                continue
+        if applied_config is not None:
             if key in applied_config:
                 config[key] = applied_config[key].copy()
             else:
@@ -87,22 +100,27 @@ if mode in {"repair", "regrade"}:
     if mode == "regrade":
         if protocol is None:
             raise ValueError(f"Cannot regrade without a published protocol: {evaluation_dir}")
-        config["generation"] = protocol["generation_config"]
     else:
         config.setdefault("generation", {})["max_new_tokens"] = evaluation_answer_budget()
     config["judge_max_completion_tokens"] = int(os.environ["REPAIR_JUDGE_TOKENS"])
 else:
     # A committed protocol is authoritative even when a crash leaves an older applied copy.
-    if protocol is not None:
+    if protocol is None and applied_config is None:
+        config["generation"]["max_new_tokens"] = evaluation_answer_budget()
+    elif force_fresh and protocol is not None:
         config["generation"]["max_new_tokens"] = protocol["generation_config"]["max_new_tokens"]
-    elif applied_config is not None:
+    elif force_fresh and applied_config is not None:
         saved_budget = applied_config.get("generation", {}).get("max_new_tokens")
         if saved_budget is not None:
             config["generation"]["max_new_tokens"] = saved_budget
-    else:
-        config["generation"]["max_new_tokens"] = evaluation_answer_budget()
     if protocol is not None and "judge_max_completion_tokens" in protocol:
-        config["judge_max_completion_tokens"] = protocol["judge_max_completion_tokens"]
+        from secpo.crsecpo.openai_judge import DEFAULT_MAX_COMPLETION_TOKENS
+        cap = protocol["judge_max_completion_tokens"]
+        if (applied_config is not None and "judge_max_completion_tokens" not in applied_config
+                and cap == DEFAULT_MAX_COMPLETION_TOKENS):
+            config.pop("judge_max_completion_tokens", None)
+        else:
+            config["judge_max_completion_tokens"] = cap
     elif applied_config is not None and "judge_max_completion_tokens" in applied_config:
         config["judge_max_completion_tokens"] = applied_config["judge_max_completion_tokens"]
     elif protocol is None and applied_config is None and config["judge_model"].get("provider") == "openai":
