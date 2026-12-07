@@ -7,7 +7,7 @@ each variant, all three training methods use the same frozen pairs.
 
 **Contents**
 
-1. [Reproduce the paper's results](#1-reproduce-the-papers-results) — twelve steps, from accounts and setup to tracing a number back to its records
+1. [Reproduce the paper's results](#1-reproduce-the-papers-results)
 2. [Read the saved experiment records](#2-read-the-saved-experiment-records)
 3. [How the experiment works](#3-how-the-experiment-works)
 4. [Configuration reference](#4-configuration-reference)
