@@ -160,6 +160,12 @@ def test_plan_reads_originals_without_modifying_them_and_reuses_v0_archives(tmp_
     assert first["schema_version"] == "crsecpo-v0-controls-v1"
     assert [path.name for path in checked] == [f"{name}_{seed}" for name in ("v0", "v1", "v2", "v3", "v4")]
     assert first == make_plan(root, seed, splits, out)
+    durable = tmp_path / "drive" / out.name
+    for tree in (out, durable):
+        write(tree / "checkpoints/v1/training_manifest.json", {"historical": True})
+    shutil.copyfile(out / "controls_identity.json", durable / "controls_identity.json")
+    assert make_plan(root, seed, splits, out, durable_output=durable) == first
+    assert make_plan(root, seed, splits, out, durable_output=durable, edpo_only=True) == only
     for name in CONTROL_ARMS:
         cfg = json.loads((out / "configs" / f"{name}.json").read_bytes())
         assert cfg["data_file"] == str(v0 / "frozen_train/train_pairs.jsonl")
@@ -304,3 +310,44 @@ else:
     assert log.read_text().splitlines() == ([E_DPO, "e-dpo-only"] if only else [*CONTROL_ARMS, "v0-controls", "e-dpo-only"])
     assert (work / "E-DPO_storage_finalized").is_file()
     assert (work / "storage_finalized").is_file() == (not only)
+
+
+@pytest.mark.parametrize(("conflict", "expected"), [
+    (None, "split_identity.json"),
+    ("controls_identity.json", "Local control artifact differs from Drive"),
+    ("checkpoints/v1/training_manifest.json", "Local control artifact differs from Drive"),
+    ("checkpoints/E-DPO/adapter_model.safetensors", "Local control artifact differs from Drive"),
+])
+def test_failed_control_preflight_preserves_drive_with_a_stale_local_tree(tmp_path, conflict, expected):
+    repo = Path(__file__).parents[1]
+    root = tmp_path / "drive/MyDrive/runs"
+    local_root = tmp_path / "local"
+    local = local_root / "v0_controls_42"
+    durable = root / "v0_controls_42"
+    (root / "v0_42").mkdir(parents=True)  # No native donor available to start training.
+    splits = tmp_path / "splits"
+    for split in ("train", "validation", "test"):
+        write(splits / f"{split}.jsonl", {"split": split})
+    identity = {"schema_version": "crsecpo-separate-validation-v1", "sha256": {
+        split: sha256(splits / f"{split}.jsonl") for split in ("train", "validation", "test")}}
+    for tree in (local, durable):
+        write(tree / "split_identity.json", identity)
+        write(tree / "controls_identity.json", {"seed": 42})
+        write(tree / "checkpoints/E-DPO/trainer_state.json", {"global_step": 32})
+    # An old arm present only on Drive must not block an E-DPO-only run.
+    write(durable / "checkpoints/v2/training_manifest.json", {"published": True})
+    if conflict:
+        write(local / conflict, {"local": True})
+        write(durable / conflict, {"published": True})
+    # A whole-tree backup on any exit would overwrite this historical config.
+    write(local / "configs/v3.json", {"stale": True})
+    write(durable / "configs/v3.json", {"published": True})
+    before = {path: sha256(path) for path in durable.rglob("*") if path.is_file()}
+    env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+           "REPO_ROOT": str(repo), "SWEEP_LOCAL_ROOT": str(local_root), "SEED": "42",
+           "SPLIT_DIR": str(splits), "CRSECPO_PROGRESS": "0"}
+    result = subprocess.run(["bash", repo / "scripts/experiment/06_train_v0_controls.sh", root, "--e-dpo-only"],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "Cannot run v0 reference controls" in result.stderr and expected in result.stderr
+    assert {path: sha256(path) for path in durable.rglob("*") if path.is_file()} == before

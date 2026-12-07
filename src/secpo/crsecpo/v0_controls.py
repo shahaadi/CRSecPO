@@ -72,13 +72,36 @@ def _bind_plan(output, durable_output, filename, plan, checkpoint_names):
         atomic_write_json(binding, plan)
 
 
+def _verify_control_mirror(output, durable, active):
+    """Prevent a stale local tree from replacing published control identities."""
+    if output == durable or not durable.is_dir():
+        return
+    files = [(Path(name), False) for name in ("split_identity.json", "controls_identity.json", "E-DPO_identity.json")]
+    for arm in CONTROL_ARMS:
+        directory = Path("checkpoints") / arm
+        members = ["training_manifest.json", "trainer_state.json"]
+        if (durable / directory / "trainer_state.json").is_file():
+            members.extend(("adapter_config.json", "adapter_model.bin", "adapter_model.safetensors"))
+        files.extend((directory / member, arm in active) for member in members)
+    for relative, required in files:
+        local, saved = output / relative, durable / relative
+        # An inactive arm absent locally will not be copied by the additive mirror.
+        if saved.is_file() and (required or local.is_file()):
+            if not local.is_file() or sha256(local) != sha256(saved):
+                raise ValueError(f"Local control artifact differs from Drive: {relative}. "
+                                 "Use an empty SWEEP_LOCAL_ROOT to restore the saved controls.")
+
+
 def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None, edpo_only=False):
     """Expose only the v0 corpus and write configs/identity only under the new run."""
     root, split_dir, output = map(lambda path: Path(path).resolve(), (root, split_dir, output))
-    if output.name != f"v0_controls_{seed}" or any(
-            root / f"{name}_{seed}" in (output, *output.parents)
-            for name in ("base", "v0", "v1", "v2", "v3", "v4")):
+    durable = Path(durable_output).resolve() if durable_output else output
+    if output.name != f"v0_controls_{seed}" or durable in (root, *root.parents) or any(
+            root / f"{name}_{seed}" in (target, *target.parents)
+            for target in (output, durable) for name in ("base", "v0", *VARIANTS)):
         raise ValueError("Reference controls need their own v0_controls_<seed> directory")
+    active = (E_DPO,) if edpo_only else CONTROL_ARMS
+    _verify_control_mirror(output, durable, active)
     originals = verify_originals(root, seed, split_dir, edpo_only=edpo_only)
     source = root / f"v0_{seed}"
     train = source / "frozen_train/train_pairs.jsonl"
@@ -121,7 +144,7 @@ def make_plan(root, seed, split_dir, output, *, durable_output=None, cache=None,
                 or collection_export_sha256(validation, "pairs") != hashes["validation_sha256"]
                 or json.loads(train.with_name("selection_manifest.json").read_bytes()) != selection):
             raise ValueError("Cached pair data differs from the verified v0 files")
-    for variant in ((E_DPO,) if edpo_only else CONTROL_ARMS):
+    for variant in active:
         if variant == E_DPO:
             original, _ = originals["v0"]["dpo"]
         else:

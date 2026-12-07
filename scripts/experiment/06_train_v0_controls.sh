@@ -34,7 +34,7 @@ CONTROL_SCRATCH=""
 PAIR_CACHE_DIR=""
 SYNC_PID=""
 GRADE_PID=""
-BACKUP_DONE=0
+BACKUP_ON_EXIT=0
 if [ -z "${CRSECPO_SWEEP_SCRATCH:-}" ]; then
   CONTROL_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-controls.XXXXXX")"
   export CRSECPO_SWEEP_SCRATCH="$CONTROL_SCRATCH"
@@ -50,7 +50,7 @@ cleanup_controls() {
   if [ -n "$SYNC_PID" ]; then stop_periodic_backup "$SYNC_PID"; fi
   if [ -n "$CONTROL_SCRATCH" ]; then rm -rf "$CONTROL_SCRATCH"; fi
   if [ -n "$PAIR_CACHE_DIR" ]; then rm -rf "$PAIR_CACHE_DIR"; fi
-  if [ "$BACKUP_DONE" = 0 ]; then backup_work; fi
+  if [ "$BACKUP_ON_EXIT" = 1 ]; then backup_work; fi
 }
 trap cleanup_controls EXIT
 plan=(--durable-output "${DRIVE_BACKUP:-$WORK}")
@@ -60,6 +60,8 @@ if [ -n "${DRIVE_BACKUP:-}" ]; then
   plan+=(--cache "$PAIR_CACHE_DIR")
 fi
 python -m secpo.crsecpo.v0_controls "$ORIGINAL_ROOT" "$SEED" "$SPLIT_DIR" "$WORK" "${plan[@]}"
+# A failed identity check must never mirror a rejected local tree onto Drive.
+BACKUP_ON_EXIT=1
 
 backup_controls_live() {
   backup_work || return
@@ -169,4 +171,4 @@ if [ ! -f "$WORK/E-DPO_storage_finalized" ] ||
   if [ "$EVAL_SCOPE" = v0-controls ]; then touch "$WORK/storage_finalized"; fi
 fi
 backup_work
-BACKUP_DONE=1
+BACKUP_ON_EXIT=0
