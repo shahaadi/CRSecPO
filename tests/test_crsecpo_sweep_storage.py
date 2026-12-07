@@ -165,7 +165,7 @@ def test_live_backup_pruning_never_removes_local_checkpoints(tmp_path):
     assert [p.name for p in complete_checkpoints(work)] == ["checkpoint-6", "checkpoint-4"]
 
 
-@pytest.mark.parametrize("slot", ["sft", "v0", "v1", "v2", "v3", "v4"])
+@pytest.mark.parametrize("slot", ["sft", "v0", "v1", "v2", "v3", "v4", "E-DPO"])
 def test_regrading_finalized_run_rearchives_only_published_heldout_journals(tmp_path, slot):
     work, drive = tmp_path / "work", tmp_path / "drive"
     relative = f"eval/{slot}/judge_requests.jsonl"
@@ -1467,7 +1467,8 @@ def test_interrupted_arm_archive_preserves_progress_and_will_not_move_a_resumabl
         assert (root / "loss.json").read_text() == "local progress"
 
 
-@pytest.mark.parametrize("busy", ["checkpoints/.dpo.training.lock", "eval/stage4.lock"])
+@pytest.mark.parametrize("busy", ["checkpoints/.dpo.training.lock", "checkpoints/.E-DPO.training.lock",
+                                  "eval/stage4.lock"])
 def test_eviction_excludes_private_staging_and_refuses_active_writer(tmp_path, busy):
     import fcntl
     from secpo.crsecpo import mirror

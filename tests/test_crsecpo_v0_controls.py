@@ -14,13 +14,34 @@ from secpo.crsecpo.inference import render_messages
 from secpo.crsecpo.json_io import sha256
 from secpo.crsecpo.prompts import answer_messages
 from secpo.crsecpo.training import _trainer_inputs, _training_config_snapshot
-from secpo.crsecpo.v0_controls import METHODS, VARIANTS, load_eval_template, make_plan
+from secpo.crsecpo.v0_controls import CONTROL_ARMS, E_DPO, METHODS, VARIANTS, load_eval_template, make_plan
 from test_crsecpo_training import Tokenizer, config, row
 
 
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value) + "\n")
+
+
+def publish_native_eval(original, method, seed, budget, judge_budget):
+    from secpo.crsecpo.evaluation import _hash, _judge_template_sha256
+    from secpo.crsecpo.prompts import RUBRIC
+
+    cfg = json.loads((Path(__file__).parents[1] / "configs/crsecpo_evaluation.json").read_bytes())
+    cfg.update(seed=seed, adapter_path=str(original / "checkpoints" / method),
+               generation=dict(cfg["generation"], max_new_tokens=budget), judge_max_completion_tokens=judge_budget)
+    applied = original / "configs" / f"eval_{method}.applied.json"
+    write(applied, cfg)
+    checkpoint = {"model": cfg["model"]}
+    manifest = original / "checkpoints" / method / "training_manifest.json"
+    if manifest.is_file():
+        checkpoint["backend_identity"] = {"training_manifest_sha256": sha256(manifest)}
+    protocol = {"seed": seed, "checkpoints": {method: checkpoint},
+                "judge": {"model": cfg["judge_model"]}, "generation_config": cfg["generation"],
+                "judge_config": cfg["judge_generation"], "rubric_sha256": _hash(RUBRIC),
+                "judge_max_completion_tokens": judge_budget, "judge_template_sha256": _judge_template_sha256()}
+    write(original / "eval" / method / "protocol.json", protocol | {"protocol_sha256": _hash(protocol)})
+    return applied, cfg
 
 
 def test_control_changes_only_reference_and_does_not_add_legacy_manifest_fields(tmp_path):
@@ -110,25 +131,42 @@ def test_plan_reads_originals_without_modifying_them_and_reuses_v0_archives(tmp_
         for method in METHODS:
             path = original / "checkpoints" / method / "training_manifest.json"
             write(path, {"method": method, "seed": seed, "training_config": {
-                "seed": seed, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 32},
+                "seed": seed, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 32,
+                "learning_rate": 0.0002 if method == "dpo" else 0.0001},
                 "input_sha256": hash_value, "validation_pairs_sha256": hash_value, "common_selection": selection})
             write(original / "eval" / method / "protocol.json", {"checkpoints": {
                 method: {"backend_identity": {"training_manifest_sha256": sha256(path)}}}})
+    publish_native_eval(v0, "dpo", seed, 911, 6000)
     historical = root / f"v2_controls_{seed}"
     write(historical / "controls_identity.json", {"schema_version": "crsecpo-v2-controls-v1"})
     write(historical / "checkpoints/v1/training_manifest.json", {"historical": True})
     before = {path: (sha256(path), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
     out = root / f"v0_controls_{seed}"
+    (root / f"base_{seed}/sweep_complete").unlink()
+    for directory in ("eval", "checkpoints"):
+        (v0 / directory / "crsecpo").rename(tmp_path / f"saved-{directory}")
+    only = make_plan(root, seed, splits, out, edpo_only=True)
+    for directory in ("eval", "checkpoints"):
+        (tmp_path / f"saved-{directory}").rename(v0 / directory / "crsecpo")
+    assert only["schema_version"] == "crsecpo-edpo-v0-v1"
+    assert only["original_dpo_evaluation_sha256"] == sha256(v0 / "eval/dpo/protocol.json")
+    assert not (out / "controls_identity.json").exists()
+    assert sorted(p.name for p in (out / "configs").iterdir()) == ["E-DPO.json"]
+    (out / "checkpoints/E-DPO").mkdir(parents=True)
+    marker = root / f"base_{seed}/sweep_complete"
+    marker.touch()
+    before[marker] = sha256(marker), marker.stat().st_mtime_ns
     first = make_plan(root, seed, splits, out)
     assert first["schema_version"] == "crsecpo-v0-controls-v1"
     assert [path.name for path in checked] == [f"{name}_{seed}" for name in ("v0", "v1", "v2", "v3", "v4")]
     assert first == make_plan(root, seed, splits, out)
-    for name in VARIANTS:
+    for name in CONTROL_ARMS:
         cfg = json.loads((out / "configs" / f"{name}.json").read_bytes())
         assert cfg["data_file"] == str(v0 / "frozen_train/train_pairs.jsonl")
         assert cfg["eval_data_file"] == str(v0 / "pairs/validation_pairs.jsonl")
         assert cfg["output_dir"] == str(out / "checkpoints" / name)
         assert cfg["reference_control"] == {"pair_variant": "v0", "variant": name, **first["pairs"]}
+        assert cfg["learning_rate"] == (0.0002 if name == E_DPO else 0.0001)
         assert (cfg["seed"], cfg["per_device_train_batch_size"], cfg["gradient_accumulation_steps"]) == (17, 2, 32)
     assert all((sha256(path), path.stat().st_mtime_ns) == stamp for path, stamp in before.items())
     if shutil.which("rsync"):
@@ -144,24 +182,14 @@ def test_plan_reads_originals_without_modifying_them_and_reuses_v0_archives(tmp_
 
 
 def test_control_stage4_uses_saved_v0_protocol_and_skips_prior_publications(tmp_path):
-    from secpo.crsecpo.evaluation import _hash, _judge_template_sha256
-    from secpo.crsecpo.prompts import RUBRIC
-
     seed = 42
     repo = Path(__file__).parents[1]
     original = tmp_path / "v0_42"
     work = tmp_path / "v0_controls_42"
-    cfg = json.loads((repo / "configs/crsecpo_evaluation.json").read_bytes())
-    cfg.update(seed=seed, adapter_path=str(original / "checkpoints/crsecpo"),
-               generation=dict(cfg["generation"], max_new_tokens=733))
-    applied = original / "configs/eval_crsecpo.applied.json"
-    write(applied, cfg)
-    protocol = {"seed": seed, "checkpoints": {"crsecpo": {"model": cfg["model"]}},
-                "judge": {"model": cfg["judge_model"]}, "generation_config": cfg["generation"],
-                "judge_config": cfg["judge_generation"], "rubric_sha256": _hash(RUBRIC),
-                "judge_template_sha256": _judge_template_sha256()}
-    write(original / "eval/crsecpo/protocol.json", protocol | {"protocol_sha256": _hash(protocol)})
-    assert load_eval_template(applied, seed) == cfg
+    applied = {}
+    for method, budget, judge_budget in (("crsecpo", 733, 8000), ("dpo", 911, 6000)):
+        applied[method], cfg = publish_native_eval(original, method, seed, budget, judge_budget)
+        assert load_eval_template(applied[method], seed, method) == cfg
     before = {path: sha256(path) for path in original.rglob("*") if path.is_file()}
 
     scripts = tmp_path / "scripts"
@@ -182,13 +210,14 @@ import json, os, sys
 from pathlib import Path
 a = sys.argv[1:]
 if a[:3] == ["-m", "secpo.crsecpo.evaluation", "safety"]:
-    assert a[a.index("--checkpoint") + 1] == "crsecpo"
     assert "--defer-grading" in a
     out = Path(a[a.index("--output-dir") + 1])
     cfg = json.loads(Path(a[a.index("--config") + 1]).read_text())
-    assert out.name in ("v1", "v2", "v3", "v4")
+    assert out.name in ("v1", "v2", "v3", "v4", "E-DPO")
+    assert a[a.index("--checkpoint") + 1] == ("E-DPO" if out.name == "E-DPO" else "crsecpo")
     assert cfg["adapter_path"] == os.environ["WORK"] + "/checkpoints/" + out.name
-    assert cfg["generation"]["max_new_tokens"] == 733
+    assert cfg["generation"]["max_new_tokens"] == (911 if out.name == "E-DPO" else 733)
+    assert cfg["judge_max_completion_tokens"] == (6000 if out.name == "E-DPO" else 8000)
     out.mkdir(parents=True)
     (out / "protocol.json").write_text(json.dumps({{"generation_config": cfg["generation"]}}))
     with open(os.environ["EVAL_CALLS"], "a") as f:
@@ -207,17 +236,20 @@ else:
     env = {**os.environ, "PATH": str(shim) + os.pathsep + os.environ["PATH"],
            "PYTHONPATH": str(repo / "src"), "WORK": str(work), "REPO_ROOT": str(repo),
            "SEED": str(seed), "REPAIR_JUDGE_TOKENS": "16000", "OPENAI_JUDGE_MODEL": "ignored",
-           "EVAL_BACKEND": "vllm", "EVAL_CALLS": str(log), "CRSECPO_CONTROL_EVAL_TEMPLATE": str(applied),
+           "EVAL_BACKEND": "vllm", "EVAL_CALLS": str(log),
            "TEST_CANDIDATES": str(tmp_path / "test.jsonl"), "DRIVE_BACKUP": "", "EVAL_REGRADE": "0"}
-    command = ["bash", scripts / "04_eval_safety.sh", "v0-controls"]
     for _ in range(2):
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
-        assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == list(VARIANTS)
+        for scope, method in (("v0-controls", "crsecpo"), ("e-dpo-only", "dpo")):
+            result = subprocess.run(["bash", scripts / "04_eval_safety.sh", scope],
+                                    env={**env, "CRSECPO_CONTROL_EVAL_TEMPLATE": str(applied[method])},
+                                    capture_output=True, text=True, timeout=25)
+            assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == list(CONTROL_ARMS)
     assert all(sha256(path) == digest for path, digest in before.items())
 
 
-def test_resume_of_already_trained_controls_goes_to_heldout_without_training(tmp_path):
+@pytest.mark.parametrize("only", [False, True])
+def test_resume_of_already_trained_controls_goes_to_heldout_without_training(tmp_path, only):
     repo = Path(__file__).parents[1]
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -228,10 +260,10 @@ def test_resume_of_already_trained_controls_goes_to_heldout_without_training(tmp
         'backup_work() { :; }\n')
     (scripts / "04_eval_safety.sh").write_text(
         'set -eu\n'
-        '[ "$1" = v0-controls ]\n'
-        '[ "$CRSECPO_CONTROL_EVAL_TEMPLATE" = "$OLD_ROOT/v0_42/configs/eval_crsecpo.applied.json" ]\n'
+        'case "$1" in v0-controls) donor=crsecpo ;; e-dpo-only) donor=dpo ;; *) exit 1 ;; esac\n'
+        '[ "$CRSECPO_CONTROL_EVAL_TEMPLATE" = "$OLD_ROOT/v0_42/configs/eval_${donor}.applied.json" ]\n'
         '[ "$EVAL_REGRADE" = 0 ] && [ "$EVAL_FORCE_FRESH" = 0 ]\n'
-        'echo heldout >> "$CALLS"\n')
+        'echo "$1" >> "$CALLS"\n')
     shim = tmp_path / "bin"
     shim.mkdir()
     python = shim / "python"
@@ -240,13 +272,14 @@ import os, sys
 from pathlib import Path
 a = sys.argv[1:]
 if a[:2] == ["-m", "secpo.crsecpo.v0_controls"]:
-    for variant in ("v1", "v2", "v3", "v4"):
+    for variant in ("v1", "v2", "v3", "v4", "E-DPO"):
         (Path(os.environ["CFG_DIR"]) / (variant + ".json")).write_text("{{}}")
 elif a[:3] == ["-m", "secpo.crsecpo.sweep_storage", "resume-source"]:
     print("complete")
 elif a[:2] == ["-m", "secpo.crsecpo.training"]:
     assert "--prepare" in a, a
-    assert a[a.index("--method") + 1] == "crsecpo"
+    arm = Path(a[a.index("--output-dir") + 1]).name
+    assert a[a.index("--method") + 1] == ("E-DPO" if arm == "E-DPO" else "crsecpo")
     with open(os.environ["CALLS"], "a") as f:
         f.write(Path(a[a.index("--output-dir") + 1]).name + "\\n")
 else:
@@ -255,11 +288,19 @@ else:
     python.chmod(0o755)
     log = tmp_path / "calls"
     old_root = tmp_path / "old"
-    work = tmp_path / "v0_controls_42"
+    (old_root / "v0_42").mkdir(parents=True)
+    work = old_root / "v0_controls_42"
+    work.mkdir()
+    if not only:
+        # An older four-control archive must not suppress E-DPO publication.
+        (work / "storage_finalized").touch()
     env = {**os.environ, "PATH": str(shim) + os.pathsep + os.environ["PATH"], "SEED": "42", "DRIVE_BACKUP": "",
            "PYTHONPATH": str(repo / "src"),
-           "SPLIT_DIR": str(tmp_path / "split"), "WORK": str(work), "OLD_ROOT": str(old_root), "CALLS": str(log)}
-    result = subprocess.run(["bash", scripts / "06_train_v0_controls.sh", old_root],
+           "SPLIT_DIR": str(tmp_path / "split"), "WORK": str(old_root if only else work),
+           "OLD_ROOT": str(old_root), "CALLS": str(log)}
+    result = subprocess.run(["bash", scripts / "06_train_v0_controls.sh", "--e-dpo-only" if only else old_root],
                             env=env, capture_output=True, text=True, timeout=25)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == [*VARIANTS, "heldout"]
+    assert log.read_text().splitlines() == ([E_DPO, "e-dpo-only"] if only else [*CONTROL_ARMS, "v0-controls", "e-dpo-only"])
+    assert (work / "E-DPO_storage_finalized").is_file()
+    assert (work / "storage_finalized").is_file() == (not only)

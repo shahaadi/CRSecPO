@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run 00_setup.sh and restart Colab before running this script.
-# One random seed, one frozen baseline, and five prompt variants with three arms each.
+# One frozen Base, three native arms per variant, and shared-v0-pair controls including E-DPO.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -252,7 +252,7 @@ if has_marker "$BASE_NAME" sweep_complete; then
   done
   if [ "$LOCAL_ROOT" != "$ROOT" ] && [ -e "${LOCAL_ROOT}/$BASE_NAME" ]; then evict_run "$BASE_NAME"; fi
   if [ "$CRSECPO_V0_CONTROLS" != 0 ]; then
-    echo "Original sweep ${SEED} is complete. Checking the v0-pair controls."
+    echo "Original sweep ${SEED} is complete. Checking the v0-pair controls, including E-DPO."
     run_v0_controls
   else
     echo "Sweep ${SEED} is already complete."

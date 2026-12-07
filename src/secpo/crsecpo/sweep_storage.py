@@ -267,7 +267,7 @@ def archive_journals(root, backup=None, *, heldout_only=False, repack_validation
         scopes = [_public_artifacts(root / scope, repack=True) for scope in ("checkpoints", "eval")]
     elif heldout_only:
         scopes = []
-        for arm in ("base", "sft", "dpo", "crsecpo", "v0", "v1", "v2", "v3", "v4"):
+        for arm in ("base", "sft", "dpo", "crsecpo", "v0", "v1", "v2", "v3", "v4", "E-DPO"):
             parent = root / "eval" / arm
             scopes.extend((parent.glob("*.json*"), (parent / STORE_NAME).glob("*/manifest.json")))
     else:
@@ -818,7 +818,8 @@ def evict_verified(local, backup, *, adapter_only=False):
 @contextmanager
 def _idle_writers(root):
     """Keep finalization, adapter-only cleanup and active run writers mutually exclusive."""
-    groups = (("checkpoints", (".sft.training.lock", ".dpo.training.lock", ".crsecpo.training.lock")),
+    groups = (("checkpoints", (".sft.training.lock", ".dpo.training.lock", ".crsecpo.training.lock",
+                               ".E-DPO.training.lock")),
               ("eval", ("stage4.lock",)))
     with ExitStack() as locks:
         guards = set()

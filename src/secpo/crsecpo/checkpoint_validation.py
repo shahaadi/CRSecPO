@@ -18,7 +18,7 @@ from .inference import GenerationConfig, ModelSpec, VLLMEvalAdapterPool, _bind_a
 from .json_io import atomic_write_json, has_stored_jsonl, load_json_records, sha256
 from .progress import report, watch
 from .prompts import RUBRIC, digest
-from .v0_controls import VARIANTS as CONTROL_VARIANTS
+from .v0_controls import E_DPO, VARIANTS as CONTROL_VARIANTS
 
 
 def checkpoints_for_arm(arm, *, final_step_only=False, expected_final_sha256=None):
@@ -60,9 +60,18 @@ def arms_for_seed(root, seed, *, controls, v0_only=False):
     for variant in variants:
         for method in ("sft", "dpo", "crsecpo"):
             yield root / f"{variant}_{seed}" / "checkpoints" / method
-    if controls and not v0_only:
+    if not controls:
+        return
+    run = root / f"v0_controls_{seed}"
+    if not v0_only:
         for variant in CONTROL_VARIANTS:
-            yield root / f"v0_controls_{seed}" / "checkpoints" / variant
+            yield run / "checkpoints" / variant
+    # Older runs have no E-DPO arm. If Stage 6 has started it, require
+    # its completed weights and held-out settings just as for native arms.
+    edpo = run / "checkpoints" / E_DPO
+    if any(path.exists() for path in (edpo, run / "configs" / f"{E_DPO}.json",
+                                      run / "configs" / f"eval_{E_DPO}.applied.json", run / "eval" / E_DPO)):
+        yield edpo
 
 
 def _base_evaluation(root, seed):
@@ -135,10 +144,9 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
     pool = None
     api_judges = {}
     plan = []
-    archive_pending = False
+    invalidated_receipts = set()
 
     def needs_answers(destination, settings, expected=None):
-        nonlocal archive_pending
         complete = completed_validation_report(destination, refresh_receipt=True)
         saved_answers = not complete and has_stored_jsonl(destination / "validation_answers.json")
         if complete or saved_answers:
@@ -157,20 +165,22 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
                                    "to reuse the saved answers.") from error
         if hosted and queue is None:
             raise ValueError("API checkpoint validation needs its background grade queue")
-        if not archive_pending:
-            archive_pending = True
+        receipts = {"storage_finalized", "final_storage_finalized"}
+        if expected is not None:   # The frozen Base is the first report considered.
+            receipts.add("base_storage_finalized")
+        if (expected is not None or destination.is_relative_to(output / "eval" / f"v0_{seed}")
+                or destination.is_relative_to(output / "eval" / f"v0_controls_{seed}" / E_DPO)):
+            receipts.update(("v0_storage_finalized", "v0_final_storage_finalized"))
+        stale = receipts - invalidated_receipts
+        if stale:
             receipt_dirs = [output]
             if (os.environ.get("DRIVE_BACKUP") and os.environ.get("WORK")
                     and Path(os.environ["WORK"]).resolve() == output.resolve()):
                 receipt_dirs.append(Path(os.environ["DRIVE_BACKUP"]))
-            receipts = ["storage_finalized", "final_storage_finalized"]
-            if expected is not None:   # The frozen Base is the first report considered.
-                receipts.append("base_storage_finalized")
-            if expected is not None or destination.is_relative_to(output / "eval" / f"v0_{seed}"):
-                receipts.extend(("v0_storage_finalized", "v0_final_storage_finalized"))
             for directory in receipt_dirs:
-                for receipt in receipts:
+                for receipt in stale:
                     (directory / receipt).unlink(missing_ok=True)
+            invalidated_receipts.update(stale)
         if saved_answers:
             report(destination.parent, "reusing saved answers; queueing grades")
             submit(queue if hosted else local_queue, destination, settings, validation=True)
@@ -300,7 +310,8 @@ def main():
     parser.add_argument("--no-controls", action="store_true")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--base-only", action="store_true", help="Validate only the frozen Base policy")
-    scope.add_argument("--v0-only", action="store_true", help="Validate Base and the three native v0 adapters")
+    scope.add_argument("--v0-only", action="store_true",
+                       help="Validate Base, the three native v0 adapters and E-DPO when present")
     parser.add_argument("--final-only", action="store_true", help="Validate only the finished adapter for each arm")
     parser.add_argument("--queue", default=os.environ.get("CRSECPO_CHECKPOINT_GRADE_QUEUE"))
     parser.add_argument("--local-queue", type=Path, help="Stage local judge jobs for grading after this process exits")

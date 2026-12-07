@@ -299,7 +299,8 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         if (not isinstance(control, dict)
                 or control.keys() - {"pair_variant"} != {"variant", "train_sha256", "validation_sha256"}
                 or control.get("pair_variant", "v2") not in ("v0", "v2")
-                or control["variant"] not in ("v0", "v1", "v2", "v3", "v4")
+                or control["variant"] not in ("v0", "v1", "v2", "v3", "v4", "E-DPO")
+                or (control["variant"] == "E-DPO" and control.get("pair_variant") != "v0")
                 or control["variant"] == control.get("pair_variant", "v2")
                 or any(not isinstance(control[key], str) or len(control[key]) != 64
                        or any(c not in "0123456789abcdef" for c in control[key])

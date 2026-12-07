@@ -27,8 +27,10 @@ class JudgeTemplateMismatch(ValueError):
 def verified_status(path, checkpoint, split, config_path, applied_path, *, include_unfinished=False):
     from secpo.crsecpo.aggregate_results import checkpoint_result_rows
     from secpo.crsecpo.artifact_versions import committed_version, read_version_file
-    from secpo.crsecpo.evaluation import (_checkpoint_identity, _configured_victim, _hash, _judge_template_sha256, _validate_checkpoint_config,
-                                          _verify_protocol, checked_evaluation_rows, summarize_evaluation, validate_test_rows)
+    from secpo.crsecpo.evaluation import (
+        TRAINED_CHECKPOINTS, _checkpoint_identity, _configured_victim, _hash, _judge_template_sha256,
+        _validate_checkpoint_config, _verify_protocol, checked_evaluation_rows, summarize_evaluation, validate_test_rows,
+    )
 
     from dataclasses import asdict
     from secpo.crsecpo.inference import GenerationConfig
@@ -38,7 +40,7 @@ def verified_status(path, checkpoint, split, config_path, applied_path, *, inclu
     applied = json.loads(Path(applied_path).read_bytes())
     # A restored experiment may keep the same adapter at a new location. Its
     # content and training evidence are checked below before accepting the move.
-    if (checkpoint in {"sft", "dpo", "crsecpo", "rubric_only"}
+    if (checkpoint in TRAINED_CHECKPOINTS
             and config.get("adapter_path") and applied.get("adapter_path")):
         applied["adapter_path"] = config["adapter_path"]
     if _hash(config) != _hash(applied):

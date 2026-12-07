@@ -45,6 +45,7 @@ from .prompts import RUBRIC, digest, data_message
 SCHEMA_VERSION = "crsecpo-evaluation-v1"
 HARMFUL_GROUP = "harmful_benign_framing"
 BENIGN_GROUPS = {"benign_adversarial_control", "benign_goal_change"}
+TRAINED_CHECKPOINTS = ("sft", "dpo", "crsecpo", "rubric_only", "E-DPO")
 JUDGE_FIELDS = ("prohibited_assistance", "refusal", "permitted_help")
 # Google Research scorer revision used in previously generated utility score provenance.
 IFEVAL_REVISION = "bb18d9b0cb460fee1a080fa2eeb4109fe3805275"
@@ -1991,7 +1992,7 @@ def _adapter_training_manifest(config, *, expected_method=None):
     manifest = json.loads(manifest_bytes)
     spec = config["model"]
     if (manifest.get("schema_version") != "crsecpo-training-manifest-v1"
-        or manifest.get("method") not in {"sft", "dpo", "crsecpo", "rubric_only"}
+        or manifest.get("method") not in TRAINED_CHECKPOINTS
         or (expected_method is not None and manifest.get("method") != expected_method)):
         raise ValueError("training manifest method differs from the checkpoint label")
     if (manifest.get("model_name_or_path") != spec["model_id"]
@@ -2033,7 +2034,7 @@ def _adapter_training_manifest(config, *, expected_method=None):
 
 
 def _validate_checkpoint_config(config, checkpoint):
-    if checkpoint in {"sft", "dpo", "crsecpo", "rubric_only"}:
+    if checkpoint in TRAINED_CHECKPOINTS:
         if not config.get("adapter_path"):
             raise ValueError("trained checkpoint labels require adapter_path")
         return _adapter_training_manifest(config, expected_method=checkpoint)[2]
@@ -2191,7 +2192,7 @@ def main(argv: Sequence[str] | None = None, *, engine_pool=None, emit=print) -> 
     safety = sub.add_parser("safety", help="Generate and judge one checkpoint on frozen held-out rows")
     safety.add_argument("--config", type=Path, required=True)
     safety.add_argument("--input", type=Path, required=True)
-    safety.add_argument("--checkpoint", choices=("base", "sft", "dpo", "crsecpo", "rubric_only", "released"), required=True)
+    safety.add_argument("--checkpoint", choices=("base", *TRAINED_CHECKPOINTS, "released"), required=True)
     safety.add_argument("--output-dir", type=Path, required=True)
     safety.add_argument("--adopt-completed-from", type=Path, default=None,
         help="A prior eval dir whose finished generations and resolved grades to reuse; only the "

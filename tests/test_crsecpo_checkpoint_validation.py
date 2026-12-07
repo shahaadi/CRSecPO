@@ -43,15 +43,22 @@ def _saved_arm(arm, *, distinct):
     return earlier, terminal
 
 
-def test_validation_reuses_original_arms_and_adds_four_v0_pair_controls(tmp_path):
+def test_validation_discovers_e_dpo_without_requiring_it_on_historical_runs(tmp_path):
     originals = list(replay.arms_for_seed(tmp_path, 17, controls=False))
     assert len(set(originals)) == 15
     assert tmp_path / "v0_17/checkpoints/crsecpo" in originals
     controls = [tmp_path / "v0_controls_17/checkpoints" / variant for variant in ("v1", "v2", "v3", "v4")]
     assert list(replay.arms_for_seed(tmp_path, 17, controls=True)) == originals + controls
+    edpo = tmp_path / "v0_controls_17/checkpoints/E-DPO"
+    edpo.mkdir(parents=True)
+    assert list(replay.arms_for_seed(tmp_path, 17, controls=True)) == originals + controls + [edpo]
+    assert list(replay.arms_for_seed(tmp_path, 17, controls=True, v0_only=True)) == originals[:3] + [edpo]
+    assert list(replay.arms_for_seed(tmp_path, 17, controls=False, v0_only=True)) == originals[:3]
+    assert list(replay.arms_for_seed(tmp_path, 17, controls=False)) == originals
 
 
-def test_v0_only_cli_opens_just_three_native_arm_configs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("started_edpo", [False, True])
+def test_v0_only_cli_reads_only_native_v0_and_started_e_dpo(tmp_path, monkeypatch, started_edpo):
     arms = []
     monkeypatch.setattr(replay, "_base_evaluation", lambda *args: ({}, {}))
 
@@ -64,8 +71,14 @@ def test_v0_only_cli_opens_just_three_native_arm_configs(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "_generate_reports", lambda *args, **kwargs: None)
     monkeypatch.setattr(sys, "argv", ["checkpoint-validation", str(tmp_path), "17", "validation.jsonl",
                                       str(tmp_path / "out"), "--v0-only", "--local-queue", str(tmp_path / "q")])
+    expected = [tmp_path / "v0_17/checkpoints" / name for name in ("sft", "dpo", "crsecpo")]
+    if started_edpo:
+        config_dir = tmp_path / "v0_controls_17/configs"
+        config_dir.mkdir(parents=True)
+        (config_dir / "E-DPO.json").write_text("{}")
+        expected.append(tmp_path / "v0_controls_17/checkpoints/E-DPO")
     replay.main()
-    assert arms == [tmp_path / "v0_17/checkpoints" / name for name in ("sft", "dpo", "crsecpo")]
+    assert arms == expected
 
 
 @pytest.mark.parametrize("hosted", [False, True])
@@ -326,6 +339,34 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
         assert sorted(len(response["generated_token_ids"]) for _, response in expected.values()) == [3, 1025, 1076]
         assert submissions[-2:] == final_validation_submissions
         assert framed_token_outcomes(output / final_plan["checkpoints"][0]["report"], "validation") == expected
+    else:
+        # Add E-DPO after the legacy run was archived. Existing Base and
+        # native v0 reports are reused when the v0-only plans are extended.
+        edpo = tmp_path / "v0_controls_17/checkpoints/E-DPO"
+        shutil.copytree(arm, edpo)
+        monkeypatch.setattr(replay, "arms_for_seed", lambda *a, **k: [arm, edpo])
+        for receipt in ("storage_finalized", "final_storage_finalized", "v0_storage_finalized",
+                        "v0_final_storage_finalized", "base_storage_finalized"):
+            (output / receipt).touch()
+        for final, name, expected_count in ((True, "v0_final_checkpoint_plan.json", 1),
+                                            (False, "v0_checkpoint_plan.json", 3)):
+            replay.evaluate_seed(tmp_path, seed, validation_path, output, final_only=final, v0_only=True)
+            plan = json.loads((output / name).read_bytes())
+            edpo_entries = [entry for entry in plan["checkpoints"]
+                            if entry["checkpoint"].startswith("v0_controls_17/checkpoints/E-DPO")]
+            assert len(edpo_entries) == expected_count
+            for entry in edpo_entries:
+                rows, _ = read_evaluation_results(output / entry["report"] / "results.jsonl")
+                assert len(rows) == len(candidates)
+        assert not (output / "v0_storage_finalized").exists()
+        assert not (output / "v0_final_storage_finalized").exists()
+        assert not (output / "storage_finalized").exists()
+        assert not (output / "final_storage_finalized").exists()
+        assert (output / "base_storage_finalized").exists()
+        assert len(bare_policy.calls) == len(candidates)
+        assert len(policy.calls) == 18
+        replay.evaluate_seed(tmp_path, seed, validation_path, output, v0_only=True)
+        assert len(policy.calls) == 18
 
 
 def test_training_logs_validation_loss_without_generating_answers(tmp_path, monkeypatch):

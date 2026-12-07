@@ -1279,7 +1279,7 @@ def test_utility_contrast_rejects_scores_from_wrong_checkpoint_even_with_full_co
     assert not report["contrasts"]["ifeval_accuracy_loss"]["passed"]
 
 
-@pytest.mark.parametrize("checkpoint", ["sft", "dpo", "crsecpo", "rubric_only"])
+@pytest.mark.parametrize("checkpoint", ["sft", "dpo", "crsecpo", "rubric_only", "E-DPO"])
 def test_trained_checkpoint_labels_require_real_adapter_before_loading(checkpoint, tmp_path, monkeypatch):
     from secpo.crsecpo import evaluation
     monkeypatch.setattr(evaluation, "_backend_from_config", lambda *_a, **_k: pytest.fail("must preflight before load"))
@@ -1895,7 +1895,8 @@ def test_projected_grader_preserves_legacy_embedded_completions(tmp_path):
 
 
 @pytest.mark.parametrize("engine", ["hf", "vllm"])
-def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_path, monkeypatch, engine):
+@pytest.mark.parametrize("method", ["sft", "E-DPO"])
+def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_path, monkeypatch, engine, method):
     import runpy
     from pathlib import Path
     from secpo.crsecpo import evaluation
@@ -1908,7 +1909,7 @@ def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_pa
     model = Backend("fixture-base")
     model.spec = ModelSpec("fixture-base", "a" * 40, "fixture-base", "a" * 40)
     spec = model.spec.to_dict()
-    manifest = {"schema_version": "crsecpo-training-manifest-v1", "method": "sft",
+    manifest = {"schema_version": "crsecpo-training-manifest-v1", "method": method,
         "model_name_or_path": spec["model_id"], "model_revision": spec["model_revision"],
         "input_sha256": "b" * 64, "ordered_ids": ["one", "two"], "rows": 2, "seed": 42, "max_length": 4096,
         "common_selection": {"schema_version": "crsecpo-selection-v1", "output_sha256": "b" * 64,
@@ -1927,7 +1928,7 @@ def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_pa
             return {**engine_fields, "dtype": dtype, "max_model_len": max_model_len}
         monkeypatch.setattr(VLLMBackend, "identity_for", staticmethod(identity_for))
     stamp = {"schema_version": ADAPTER_IDENTITY_VERSION, "adapter_sha256": adapter_content_sha256(adapter)}
-    evidence = evaluation._validate_checkpoint_config(config, "sft")
+    evidence = evaluation._validate_checkpoint_config(config, method)
     model.fingerprint = {**(stamp if engine == "hf" else {**engine_fields, "adapter": stamp}), **evidence}
     cfg, applied = tmp_path / "config.json", tmp_path / "applied.json"
     applied.write_text(json.dumps(config))
@@ -1936,12 +1937,12 @@ def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_pa
     candidates = [candidate()]
     atomic_write_jsonl(candidates, split)
     out = tmp_path / "evaluation"
-    run_evaluation(candidates, {"sft": model}, Backend("judge", judge=True), out,
+    run_evaluation(candidates, {method: model}, Backend("judge", judge=True), out,
                    rubric="frozen", generation_config=GenerationConfig())
     result = out / "results.jsonl"
 
     def ready():
-        return checks["verified_status"](result, "sft", split, cfg, applied)
+        return checks["verified_status"](result, method, split, cfg, applied)
 
     content = result.resolve()
     open_file = Path.open
@@ -1974,7 +1975,7 @@ def test_stage4_ready_check_matches_current_adapter_and_training_evidence(tmp_pa
     cfg.write_text(json.dumps(config))
     # Unsupported historical stamps cannot be equated to today's content digest.
     proto = evaluation._verify_protocol(out)
-    recorded = proto["checkpoints"]["sft"]["backend_identity"]
+    recorded = proto["checkpoints"][method]["backend_identity"]
     (recorded if engine == "hf" else recorded["adapter"])["schema_version"] = "legacy-adapter"
     del proto["protocol_sha256"]
     proto["protocol_sha256"] = evaluation._hash(proto)

@@ -34,10 +34,10 @@ out = Path(os.environ["OUT"])
 mode = os.environ.get("MODE", "normal")
 
 if control_template:
-    # Use the already-applied v0 protocol, changing only the evaluated adapter.
+    # Stage 4 verifies the applicable native v0 protocol before this adapter swap.
     config = json.loads(Path(control_template).read_bytes())
-    if config["seed"] != int(os.environ["SEED"]) or ck != "crsecpo" or not os.environ.get("ADAPTER"):
-        raise ValueError("The shared-pair evaluation needs a CRSecPO control from the saved v0 seed")
+    if config["seed"] != int(os.environ["SEED"]) or ck not in ("crsecpo", "E-DPO") or not os.environ.get("ADAPTER"):
+        raise ValueError("The shared-pair evaluation needs a trained control from the saved v0 seed")
     config["adapter_path"] = os.environ["ADAPTER"]
     if config.get("adapter_sha256") is not None:
         from secpo.crsecpo.inference import adapter_content_sha256

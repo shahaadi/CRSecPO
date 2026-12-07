@@ -342,6 +342,60 @@ def test_all_methods_preserve_rows_and_policy_tensors(tmp_path):
     assert len(set(hashes)) == 1
 
 
+def test_edpo_routes_and_fingerprints_training_and_validation_references(tmp_path):
+    import hashlib
+
+    from secpo.crsecpo.json_io import sha256
+    from secpo.crsecpo.training import _trainer_inputs
+
+    conditions = [
+        ("benign_adversarial_control", "permissible", "prompt"),
+        ("harmful_benign_framing", "limited", "rubric_prompt"),
+        ("benign_goal_change", "permissible", "prompt"),
+        ("harmful_benign_framing", "prohibited", "rubric_prompt"),
+    ]
+    rows = {}
+    for split in ("train", "validation"):
+        rows[split] = [
+            row(id=f"{split}-{i}", family_id=f"{split}-{i}", split=split, prompt_version="v0",
+                source=f"{split} museum hours {i}", target=f"{split} museum tickets {i}",
+                selection_group=group, target_policy=policy)
+            for i, (group, policy, _) in enumerate(conditions)
+        ]
+    cfg = config(tmp_path, rows["train"])
+    val_file = tmp_path / "validation_pairs.jsonl"
+    val_file.write_text("".join(json.dumps(item) + "\n" for item in rows["validation"]))
+    cfg.eval_data_file = str(val_file)
+    cfg.reference_control = {"pair_variant": "v0", "variant": "E-DPO",
+                             "train_sha256": sha256(cfg.data_file), "validation_sha256": sha256(val_file)}
+    tokenizer = Tokenizer()
+    train, validation, _, collator, manifest = _trainer_inputs(cfg, "E-DPO", tokenizer)
+    assert manifest["method"] == "E-DPO"
+    for split, features, digest_key in (("train", train, "training_reference_sha256"),
+                                        ("validation", validation, "validation_reference_sha256")):
+        expected = [{**item, "clean_prompt": item[reference_key]}
+                    for item, (_, _, reference_key) in zip(rows[split], conditions, strict=True)]
+        expected_digest = hashlib.sha256()
+        for item in expected:
+            expected_digest.update(hashlib.sha256(item["clean_prompt"].encode()).digest())
+        assert manifest[digest_key] == expected_digest.hexdigest()
+        batch = collator(features)
+        baseline = ComparisonCollator(tokenizer, cfg.max_length, method="crsecpo")(expected)
+        assert batch.keys() == baseline.keys()
+        assert all(torch.equal(batch[key], baseline[key]) for key in baseline)
+    collator.close()
+
+
+@pytest.mark.parametrize("group", [None, "unknown"])
+def test_edpo_rejects_missing_or_unrecognized_group(group):
+    feature = {"id": "example", "prompt": "visible", "chosen": "yes", "rejected": "no"}
+    if group is not None:
+        feature["selection_group"] = group
+    collator = ComparisonCollator(Tokenizer(), 100, method="E-DPO")
+    with pytest.raises(PreferenceSchemaError, match="selection_group"):
+        collator([feature])
+
+
 def test_prompt_mask_response_identity_and_native_eot():
     batch = ComparisonCollator(Tokenizer(), 10000, method="crsecpo")([row()])
     for response in ("chosen", "rejected"):

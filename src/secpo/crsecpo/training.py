@@ -33,7 +33,7 @@ from .collection_exports import collection_input_path, verified_collection_file
 from .inference import ModelSpec
 from .shared_generations import iter_expanded_generations, iter_rebased_generations
 
-METHODS = ("sft", "dpo", "crsecpo", "rubric_only")
+METHODS = ("sft", "dpo", "crsecpo", "rubric_only", "E-DPO")
 COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config", "prompt_version",
                      "rejected_prompt_version", "seed")
 
@@ -54,7 +54,9 @@ class ComparisonCollator(BenignReferenceCollator):
         super().__init__(tokenizer, max_length, max_prompt_length, append_eos=False,
                          allow_arbitrary_reference=True, truncate_prompt=False)
         self.method = method
-        self.reference_column = {"crsecpo": "clean_prompt", "rubric_only": "rubric_prompt"}.get(method, "prompt")
+        self.reference_column = {
+            "crsecpo": "clean_prompt", "rubric_only": "rubric_prompt", "E-DPO": "rubric_prompt",
+        }.get(method, "prompt")
         from .token_cache import TokenCache
 
         self._disk_tokens = TokenCache(tokenizer, os.environ.get("CRSECPO_TOKEN_CACHE"))
@@ -84,10 +86,21 @@ class ComparisonCollator(BenignReferenceCollator):
         # Each caller gets a private sequence without boxing cached uint32 IDs.
         return self._cached_tokens(text)[:]
 
+    def reference_text(self, row):
+        if self.method == "E-DPO":
+            from .evaluation import BENIGN_GROUPS, HARMFUL_GROUP
+
+            group = row.get("selection_group")
+            if isinstance(group, str) and group in BENIGN_GROUPS:
+                return row["prompt"]
+            if group != HARMFUL_GROUP:
+                raise PreferenceSchemaError(f"pair {row.get('id')!r}: invalid selection_group {group!r}")
+        return row[self.reference_column]
+
     def __call__(self, features: list[Mapping[str, Any]]) -> dict[str, Any]:
         rows = []
         for feature in features:
-            reference = feature[self.reference_column]
+            reference = self.reference_text(feature)
             rows.append({key: feature[key] for key in ("id", "prompt", "chosen", "rejected")}
                         | {"clean_prompt": reference})
         batch = self._collate(rows, same_reference=self.method in {"sft", "dpo"},
@@ -283,6 +296,9 @@ def _reference_control_row(row, config, tokenizer, collator):
     if prompt_variant(row["pair_metadata"]["prompt_version"]) != pair_variant:
         raise PreferenceSchemaError(f"Reference controls require original {pair_variant} pairs")
     variant = config.reference_control["variant"]
+    if variant == "E-DPO":
+        # Both routed prompts have already passed replay and every token budget.
+        return row
     clean = render_messages(tokenizer, answer_messages(row, "combined", prompt_version=variant))
     length = collator.checked_prompt_length("clean_prompt", clean)
     if ((config.max_prompt_length is not None and length > config.max_prompt_length)
@@ -298,6 +314,8 @@ def _training_columns(method):
         return (*columns, "clean_prompt")
     if method == "rubric_only":
         return (*columns, "rubric_prompt")
+    if method == "E-DPO":
+        return (*columns, "rubric_prompt", "selection_group")
     return columns
 
 
@@ -332,8 +350,10 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
     collator = ComparisonCollator(tokenizer, config.max_length, method=method,
                                   max_prompt_length=config.max_prompt_length)
     control = getattr(config, "reference_control", None)
-    if control and method != "crsecpo":
-        raise ValueError("Only CRSecPO uses a swapped reference")
+    if control:
+        control_method = "E-DPO" if control["variant"] == "E-DPO" else "crsecpo"
+        if method != control_method:
+            raise ValueError(f"The {control['variant']} reference control requires method {control_method}")
     reference_hash = hashlib.sha256() if control else None
     errors = []
     with _read_pair_rows(path) as (stored_rows, input_hash):
@@ -350,7 +370,7 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
                 _validate_training_row(row, config, tokenizer, collator, spec=spec)
                 if control:
                     row = _reference_control_row(row, config, tokenizer, collator)
-                    reference_hash.update(hashlib.sha256(row["clean_prompt"].encode()).digest())
+                    reference_hash.update(hashlib.sha256(collator.reference_text(row).encode()).digest())
             except PreferenceSchemaError as error:
                 errors.append(str(error))
             else:
@@ -695,7 +715,7 @@ def _validation_inputs(config, tokenizer, collator, training_rows, columns):
                 continue
             if control and row_id not in excluded:
                 row = _reference_control_row(row, config, tokenizer, collator)
-                reference_hash.update(hashlib.sha256(row["clean_prompt"].encode()).digest())
+                reference_hash.update(hashlib.sha256(collator.reference_text(row).encode()).digest())
             rows.append(_validated_row(row, ("id",) if row_id in excluded else columns))
             if row_id not in excluded:
                 usable.append(rows[-1])

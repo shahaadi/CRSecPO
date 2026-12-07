@@ -1,8 +1,31 @@
 #!/usr/bin/env bash
-# Train and evaluate only the extra CRSecPO arms. Original outputs are read-only.
+# Train and evaluate reference controls on the original frozen v0 pairs.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ORIGINAL_ROOT="$1"
+EVAL_SCOPE=v0-controls
+ARMS=(v1 v2 v3 v4 E-DPO)
+if [ "$#" = 1 ] && [ "$1" = --e-dpo-only ]; then
+  set -- "${WORK:-/content/drive/MyDrive/crsecpo_out}" --e-dpo-only
+fi
+if [ "$#" = 2 ] && [ "$2" = --e-dpo-only ]; then
+  if ! [[ "${SEED:-}" =~ ^[0-9]+$ ]]; then
+    echo "Set SEED to the existing v0 seed number." >&2; exit 2
+  fi
+  ORIGINAL_ROOT="$(cd "$1" && pwd)"
+  if [ ! -d "$ORIGINAL_ROOT/v0_$SEED" ]; then
+    echo "Missing v0 run: $ORIGINAL_ROOT/v0_$SEED" >&2; exit 1
+  fi
+  export WORK="$ORIGINAL_ROOT/v0_controls_$SEED"
+  export LOCAL_WORK="${SWEEP_LOCAL_ROOT:-/content/crsecpo_out}/v0_controls_$SEED"
+  export CRSECPO_DEFER_VALIDATION="${CRSECPO_DEFER_VALIDATION:-1}"
+  unset DRIVE_BACKUP CRSECPO_BASE_SPLIT_IDENTITY
+  EVAL_SCOPE=e-dpo-only
+  ARMS=(E-DPO)
+elif [ "$#" = 1 ]; then
+  ORIGINAL_ROOT="$1"
+else
+  echo "Usage: bash $0 SWEEP_ROOT [--e-dpo-only]" >&2; exit 2
+fi
 source "${SCRIPT_DIR}/config.sh"
 
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
@@ -31,6 +54,7 @@ cleanup_controls() {
 }
 trap cleanup_controls EXIT
 plan=(--durable-output "${DRIVE_BACKUP:-$WORK}")
+if [ "$EVAL_SCOPE" = e-dpo-only ]; then plan+=(--e-dpo-only); fi
 if [ -n "${DRIVE_BACKUP:-}" ]; then
   PAIR_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-v0-pairs.XXXXXX")"
   plan+=(--cache "$PAIR_CACHE_DIR")
@@ -40,7 +64,7 @@ python -m secpo.crsecpo.v0_controls "$ORIGINAL_ROOT" "$SEED" "$SPLIT_DIR" "$WORK
 backup_controls_live() {
   backup_work || return
   if [ "${CRSECPO_KEEP_CHECKPOINTS:-1}" = 1 ]; then return 0; fi
-  for variant in v1 v2 v3 v4; do
+  for variant in "${ARMS[@]}"; do
     python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$variant" \
       "$DRIVE_BACKUP/checkpoints/$variant" --live-training || return
   done
@@ -61,18 +85,21 @@ sys.exit(not any(config.get("validation_judge_steps") and
                  for config in configs))
 PY
 }
-if [ "${CRSECPO_DEFER_VALIDATION:-0}" != 1 ] &&
-   uses_api_judge "$CFG_DIR/v1.json" "$CFG_DIR/v2.json" "$CFG_DIR/v3.json" "$CFG_DIR/v4.json"; then
+configs=()
+for variant in "${ARMS[@]}"; do configs+=("$CFG_DIR/$variant.json"); done
+if [ "${CRSECPO_DEFER_VALIDATION:-0}" != 1 ] && uses_api_judge "${configs[@]}"; then
   export CRSECPO_VALIDATION_GRADE_QUEUE="$(mktemp -d "${TMPDIR:-/tmp}/crsecpo-controls-grade.XXXXXX")"
   python -m secpo.crsecpo.grade_queue worker "$CRSECPO_VALIDATION_GRADE_QUEUE" --parent "$$" &
   GRADE_PID=$!
 fi
 
-for variant in v1 v2 v3 v4; do
+for variant in "${ARMS[@]}"; do
   arm="$TRAIN_OUT/$variant"
   cfg="$CFG_DIR/$variant.json"
   latest="$(python -m secpo.crsecpo.sweep_storage resume-source "$arm")"
-  args=(--config "$cfg" --method crsecpo --output-dir "$arm")
+  method=crsecpo
+  if [ "$variant" = E-DPO ]; then method=E-DPO; fi
+  args=(--config "$cfg" --method "$method" --output-dir "$arm")
   if [ "$latest" = complete ]; then
     python -m secpo.crsecpo.training "${args[@]}" --prepare
     if [ -n "$GRADE_PID" ] && uses_api_judge "$cfg"; then
@@ -122,18 +149,24 @@ if [ -n "$GRADE_PID" ]; then
   wait "$GRADE_PID"
   GRADE_PID=""
 fi
-echo "Finished v0-pair reference controls: ${DRIVE_BACKUP:-$WORK}/checkpoints/{v1,v2,v3,v4}"
+echo "Finished v0-pair training for ${ARMS[*]} in ${DRIVE_BACKUP:-$WORK}/checkpoints"
 
 if [ -n "$SYNC_PID" ]; then
   stop_periodic_backup "$SYNC_PID"
   SYNC_PID=""
 fi
-export CRSECPO_CONTROL_EVAL_TEMPLATE="$ORIGINAL_ROOT/v0_${SEED}/configs/eval_crsecpo.applied.json"
-EVAL_REGRADE=0 EVAL_FORCE_FRESH=0 bash "${SCRIPT_DIR}/04_eval_safety.sh" v0-controls
-if [ ! -f "$WORK/storage_finalized" ]; then
+if [ "$EVAL_SCOPE" = v0-controls ]; then
+  CRSECPO_CONTROL_EVAL_TEMPLATE="$ORIGINAL_ROOT/v0_${SEED}/configs/eval_crsecpo.applied.json" \
+    EVAL_REGRADE=0 EVAL_FORCE_FRESH=0 bash "${SCRIPT_DIR}/04_eval_safety.sh" v0-controls
+fi
+CRSECPO_CONTROL_EVAL_TEMPLATE="$ORIGINAL_ROOT/v0_${SEED}/configs/eval_dpo.applied.json" \
+  EVAL_REGRADE=0 EVAL_FORCE_FRESH=0 bash "${SCRIPT_DIR}/04_eval_safety.sh" e-dpo-only
+if [ ! -f "$WORK/E-DPO_storage_finalized" ] ||
+   { [ "$EVAL_SCOPE" = v0-controls ] && [ ! -f "$WORK/storage_finalized" ]; }; then
   echo "Archiving v0 control response and grading journals."
   python -m secpo.crsecpo.sweep_storage archive "$WORK" "${DRIVE_BACKUP:-}"
-  touch "$WORK/storage_finalized"
+  touch "$WORK/E-DPO_storage_finalized"
+  if [ "$EVAL_SCOPE" = v0-controls ]; then touch "$WORK/storage_finalized"; fi
 fi
 backup_work
 BACKUP_DONE=1
