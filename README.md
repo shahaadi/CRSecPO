@@ -338,6 +338,20 @@ CRSECPO_VALIDATION_FINAL_ONLY=2 bash scripts/experiment/run_prompt_sweep.sh
 CRSECPO_VALIDATION_FINAL_ONLY=0 bash scripts/experiment/run_prompt_sweep.sh --resume SEED
 ```
 
+If a seed has completed Base and v0 held-out evaluation, you can validate its saved
+v0 SFT, DPO, and CRSecPO checkpoints and the frozen Base directly. After the usual
+Colab setup and Drive mount, substitute your seed in this cell.
+
+```bash
+%%bash
+SEED=839725610 CRSECPO_VALIDATION_FINAL_ONLY=0 bash /content/CRSecPO/scripts/experiment/07_validate_checkpoints.sh /content/drive/MyDrive/crsecpo_out --v0-only
+```
+
+Use mode `1` for Base and the three final adapters. Rerun the same command to
+resume. It writes to the usual `checkpoint_validation_<seed>` directory, where
+the plotting cell and a later full sweep can reuse the reports. Its plan and
+completion marker have a `v0_` prefix.
+
 Watch `progress.log` inside the active run directory for generation batches,
 prompt completions, grading, and checkpoint saves. For example, with the default
 Colab paths, `tail -f /content/crsecpo_out/v0_<seed>/progress.log` follows v0.

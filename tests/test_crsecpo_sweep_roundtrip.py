@@ -138,14 +138,23 @@ def test_saved_pairs_training_and_graded_checkpoints_survive_runtime_loss(tmp_pa
     output = root / f"checkpoint_validation_{seed}"
     initial_queue = tmp_path / "initial-queue"
     checkpoint_validation.evaluate_seed(root, seed, tmp_path / "validation.jsonl", output,
-                                        queue=initial_queue, final_only=final_only)
+                                        queue=initial_queue, final_only=final_only, v0_only=final_only)
     assert not judge.calls and loaded.count("base") == 1
     if final_only:
         (initial_queue / "finish").touch()
         grade_queue.drain(initial_queue)
         assert len(judge.calls) == 4
         assert not (output / "eval" / f"v0_{seed}" / "sft" / "validation" / "step-000001").exists()
+        assert not (output / "final_checkpoint_plan.json").exists()
+        v0_plan = json.loads((output / "v0_final_checkpoint_plan.json").read_bytes())
+        # Expanding validation to all arms reuses the Base and v0 final reports.
+        expanded_queue = tmp_path / "expanded-queue"
+        loaded_before = loaded.copy()
+        checkpoint_validation.evaluate_seed(root, seed, tmp_path / "validation.jsonl", output,
+                                            queue=expanded_queue, final_only=True)
+        assert loaded == loaded_before and not expanded_queue.exists()
         final_plan = json.loads((output / "final_checkpoint_plan.json").read_bytes())
+        assert final_plan == v0_plan
         assert [item["step"] for item in final_plan["checkpoints"]] == [2]
         archive_journals(output)
         (output / "final_storage_finalized").touch()

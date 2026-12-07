@@ -103,6 +103,41 @@ def test_skipping_stage_seven_leaves_validation_outputs_alone(tmp_path):
     assert not work.exists()
 
 
+@pytest.mark.parametrize(("mode", "receipt"), [("0", "v0_storage_finalized"), ("1", "v0_final_storage_finalized")])
+def test_v0_only_stage_seven_scopes_drive_outputs_and_receipt(tmp_path, mode, receipt):
+    repo = Path(__file__).resolve().parents[1]
+    root = tmp_path / "drive/MyDrive/sweep"
+    for name in ("base_19", "v0_19"):
+        (root / name).mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.write_text("""#!/bin/bash
+case "${2:-}" in
+  secpo.crsecpo.checkpoint_validation) printf '%s\n' "$@" > "$CALLS"; exit 0 ;;
+  secpo.crsecpo.grade_queue) exit 0 ;;
+esac
+exec "$REAL_PYTHON" "$@"
+""")
+    python.chmod(0o755)
+    local = tmp_path / "local"
+    calls = tmp_path / "calls"
+    args = ["bash", repo / "scripts/experiment/07_validate_checkpoints.sh", root, "--v0-only"]
+    env = {"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "SWEEP_LOCAL_ROOT": str(local),
+           "WORK": str(root), "CRSECPO_VALIDATION_FINAL_ONLY": mode, "CALLS": str(calls),
+           "REAL_PYTHON": sys.executable}
+    result = subprocess.run(args, env=env, text=True, capture_output=True)
+    assert result.returncode and "SEED" in result.stderr
+    assert {p.name for p in root.iterdir()} == {"base_19", "v0_19"}
+    result = subprocess.run(args, env={**env, "SEED": "19"}, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    recorded = calls.read_text().splitlines()
+    assert "--v0-only" in recorded and ("--final-only" in recorded) == (mode == "1")
+    assert str(root) in recorded and str(local / "checkpoint_validation_19") in recorded
+    for directory in (root, local):
+        assert {p.name for p in (directory / "checkpoint_validation_19").glob("*storage_finalized")} == {receipt}
+
+
 @pytest.mark.parametrize("mode", ["-1", "3"])
 def test_invalid_validation_mode_fails_before_writing(tmp_path, mode):
     scripts = Path(__file__).resolve().parents[1] / "scripts" / "experiment"

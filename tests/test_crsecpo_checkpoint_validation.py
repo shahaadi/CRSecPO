@@ -51,6 +51,23 @@ def test_validation_reuses_original_arms_and_adds_four_v0_pair_controls(tmp_path
     assert list(replay.arms_for_seed(tmp_path, 17, controls=True)) == originals + controls
 
 
+def test_v0_only_cli_opens_just_three_native_arm_configs(tmp_path, monkeypatch):
+    arms = []
+    monkeypatch.setattr(replay, "_base_evaluation", lambda *args: ({}, {}))
+
+    def read_arm(arm, seed):
+        assert seed == 17
+        arms.append(arm)
+        return {}
+
+    monkeypatch.setattr(replay, "heldout_config_for_arm", read_arm)
+    monkeypatch.setattr(replay, "_generate_reports", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["checkpoint-validation", str(tmp_path), "17", "validation.jsonl",
+                                      str(tmp_path / "out"), "--v0-only", "--local-queue", str(tmp_path / "q")])
+    replay.main()
+    assert arms == [tmp_path / "v0_17/checkpoints" / name for name in ("sft", "dpo", "crsecpo")]
+
+
 @pytest.mark.parametrize("hosted", [False, True])
 def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_path, monkeypatch, hosted, fake_vllm):
     pytest.importorskip("torch")
@@ -276,6 +293,17 @@ def test_post_training_validates_each_checkpoint_and_resumes_grading_only(tmp_pa
     assert final_plan["base"] == index["base"] and len(bare_policy.calls) == len(candidates)
     assert final_plan["checkpoints"] == index["checkpoints"][-1:]
     assert json.loads((output / "checkpoint_plan.json").read_bytes()) == index
+    assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 12)
+    # A scoped replay of this saved v0 arm must preserve broader indexes, even
+    # if they include other jobs that are missing from the current checkout.
+    for final, name in ((False, "checkpoint_plan.json"), (True, "final_checkpoint_plan.json")):
+        prior = (output / name).read_bytes()
+        (output / name).write_text(json.dumps(previous_plan))
+        replay.evaluate_seed(tmp_path, seed, validation_path, output, queue=tmp_path / "unused",
+                             final_only=final, v0_only=True)
+        assert json.loads((output / ("v0_" + name)).read_bytes()) == json.loads(prior)
+        assert json.loads((output / name).read_bytes()) == previous_plan
+    assert not (tmp_path / "unused").exists()
     assert (len(loaded), len(policy.calls), len(judge.calls)) == (3, 9, 12)
     progress = (tmp_path / "progress.log").read_text()
     assert "using saved checkpoint grades" in progress

@@ -55,11 +55,12 @@ def checkpoints_for_arm(arm, *, final_step_only=False, expected_final_sha256=Non
     return checkpoints
 
 
-def arms_for_seed(root, seed, *, controls):
-    for variant in ("v0", "v1", "v2", "v3", "v4"):
+def arms_for_seed(root, seed, *, controls, v0_only=False):
+    variants = ("v0",) if v0_only else ("v0", "v1", "v2", "v3", "v4")
+    for variant in variants:
         for method in ("sft", "dpo", "crsecpo"):
             yield root / f"{variant}_{seed}" / "checkpoints" / method
-    if controls:
+    if controls and not v0_only:
         for variant in CONTROL_VARIANTS:
             yield root / f"v0_controls_{seed}" / "checkpoints" / variant
 
@@ -75,7 +76,7 @@ def _base_evaluation(root, seed):
 
 
 def _run_generator(root, seed, validation_path, output, *, queue, local_queue, controls=True,
-                   final_only=False, base_only=False):
+                   final_only=False, base_only=False, v0_only=False):
     command = [sys.executable, "-m", "secpo.crsecpo.checkpoint_validation", str(root), str(seed),
                str(validation_path), str(output), "--local-queue", str(local_queue)]
     if not controls:
@@ -84,6 +85,8 @@ def _run_generator(root, seed, validation_path, output, *, queue, local_queue, c
         command.append("--final-only")
     if base_only:
         command.append("--base-only")
+    if v0_only:
+        command.append("--v0-only")
     if queue:
         command.extend(["--queue", str(queue)])
     subprocess.run(command, check=True)
@@ -91,14 +94,17 @@ def _run_generator(root, seed, validation_path, output, *, queue, local_queue, c
 
 @watch("saved-checkpoint validation")
 def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=None, final_only=False,
-                  local_queue=None, base_only=False):
+                  local_queue=None, base_only=False, v0_only=False):
     """Validate Base and saved adapters using their published held-out inference settings."""
+    if base_only and v0_only:
+        raise ValueError("Choose one validation scope: base_only or v0_only")
     base_settings, heldout = _base_evaluation(root, seed)
     arms = {} if base_only else {
-        arm: heldout_config_for_arm(arm, seed) for arm in arms_for_seed(Path(root), seed, controls=controls)}
+        arm: heldout_config_for_arm(arm, seed)
+        for arm in arms_for_seed(Path(root), seed, controls=controls, v0_only=v0_only)}
     if local_queue is not None:
         return _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue,
-                                 base_settings, heldout)
+                                 base_settings, heldout, v0_only=v0_only)
 
     # A standalone run using a local GPU judge must release its inference engines before grading.
     from .grade_queue import drain
@@ -110,17 +116,17 @@ def evaluate_seed(root, seed, validation_path, output, *, controls=True, queue=N
                         for c in configs)
         if use_vllm and local_gpu:
             _run_generator(root, seed, validation_path, output, queue=queue, local_queue=local_queue,
-                           controls=controls, final_only=final_only, base_only=base_only)
+                           controls=controls, final_only=final_only, base_only=base_only, v0_only=v0_only)
         else:
             _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue,
-                              base_settings, heldout)
+                              base_settings, heldout, v0_only=v0_only)
         if any(local_queue.glob("*.job")):
             (local_queue / "finish").touch()
             drain(local_queue, local=True)
 
 
 def _generate_reports(root, seed, validation_path, output, arms, queue, final_only, local_queue,
-                      base_settings, heldout):
+                      base_settings, heldout, *, v0_only=False):
     from .grade_queue import submit
 
     root, validation_path, output = map(Path, (root, validation_path, output))
@@ -160,6 +166,8 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
             receipts = ["storage_finalized", "final_storage_finalized"]
             if expected is not None:   # The frozen Base is the first report considered.
                 receipts.append("base_storage_finalized")
+            if expected is not None or destination.is_relative_to(output / "eval" / f"v0_{seed}"):
+                receipts.extend(("v0_storage_finalized", "v0_final_storage_finalized"))
             for directory in receipt_dirs:
                 for receipt in receipts:
                     (directory / receipt).unlink(missing_ok=True)
@@ -272,7 +280,8 @@ def _generate_reports(root, seed, validation_path, output, arms, queue, final_on
     if not arms:
         index = output / "base_checkpoint_plan.json"
     else:
-        index = output / ("final_checkpoint_plan.json" if final_only else "checkpoint_plan.json")
+        prefix = "v0_" if v0_only else ""
+        index = output / (prefix + ("final_checkpoint_plan.json" if final_only else "checkpoint_plan.json"))
     plan = {"seed": seed, "validation_candidates_sha256": candidate_sha, "base": base_entry, "checkpoints": plan}
     previous = json.loads(index.read_bytes()) if index.is_file() else None
     if previous != plan:
@@ -289,14 +298,16 @@ def main():
     parser.add_argument("validation", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--no-controls", action="store_true")
-    parser.add_argument("--base-only", action="store_true", help="Validate only the frozen Base policy")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--base-only", action="store_true", help="Validate only the frozen Base policy")
+    scope.add_argument("--v0-only", action="store_true", help="Validate Base and the three native v0 adapters")
     parser.add_argument("--final-only", action="store_true", help="Validate only the finished adapter for each arm")
     parser.add_argument("--queue", default=os.environ.get("CRSECPO_CHECKPOINT_GRADE_QUEUE"))
     parser.add_argument("--local-queue", type=Path, help="Stage local judge jobs for grading after this process exits")
     args = parser.parse_args()
     evaluate_seed(args.root, args.seed, args.validation, args.output,
                   controls=not args.no_controls, queue=args.queue, final_only=args.final_only, local_queue=args.local_queue,
-                  base_only=args.base_only)
+                  base_only=args.base_only, v0_only=args.v0_only)
 
 
 if __name__ == "__main__":

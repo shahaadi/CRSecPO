@@ -9,7 +9,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORIGINAL_ROOT="$1"
 case "${2:-}" in
   ""|--base-only) ;;
-  *) echo "Usage: bash $0 SWEEP_ROOT [--base-only]" >&2; exit 2 ;;
+  --v0-only)
+    if ! [[ "${SEED:-}" =~ ^[0-9]+$ ]]; then
+      echo "Set SEED to the existing v0 seed number." >&2; exit 2
+    fi
+    ORIGINAL_ROOT="$(cd "$ORIGINAL_ROOT" && pwd)"
+    for run in "base_$SEED" "v0_$SEED"; do
+      if [ ! -d "$ORIGINAL_ROOT/$run" ]; then
+        echo "Missing run directory: $ORIGINAL_ROOT/$run" >&2; exit 1
+      fi
+    done
+    export WORK="$ORIGINAL_ROOT/checkpoint_validation_$SEED"
+    export LOCAL_WORK="${SWEEP_LOCAL_ROOT:-/content/crsecpo_out}/checkpoint_validation_$SEED"
+    unset DRIVE_BACKUP CRSECPO_BASE_SPLIT_IDENTITY
+    ;;
+  *) echo "Usage: bash $0 SWEEP_ROOT [--base-only|--v0-only]" >&2; exit 2 ;;
 esac
 source "${SCRIPT_DIR}/config.sh"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
@@ -41,9 +55,15 @@ receipt=storage_finalized
 if [ "${2:-}" = --base-only ]; then
   args+=(--base-only)
   receipt=base_storage_finalized
-elif [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
-  args+=(--final-only)
-  receipt=final_storage_finalized
+else
+  if [ "${CRSECPO_VALIDATION_FINAL_ONLY:-0}" = 1 ]; then
+    args+=(--final-only)
+    receipt=final_storage_finalized
+  fi
+  if [ "${2:-}" = --v0-only ]; then
+    args+=(--v0-only)
+    receipt="v0_$receipt"
+  fi
 fi
 CRSECPO_CHECKPOINT_GRADE_PID="$GRADE_PID" python -m secpo.crsecpo.checkpoint_validation \
   "$ORIGINAL_ROOT" "$SEED" "$VAL_CANDIDATES" "$WORK" "${args[@]}"
