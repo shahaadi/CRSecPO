@@ -153,10 +153,11 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
 
     out = tmp_path / "paper"
 
-    def paper():
+    def paper(*extra):
         run_cli("paper_analysis.py", "--root", snapshot, "--out", out,
                 "--selection-record", native, fixed, "--full-design-seeds", *SEEDS,
-                "--boot-reps", 100, "--perm-reps", 100, "--no-download", tmp_path=tmp_path)
+                "--boot-reps", 100, "--perm-reps", 100, "--inference-seed", 42, "--formal-run", "v0_42",
+                "--no-download", *extra, tmp_path=tmp_path)
         return csv_rows(out / "tables/table3_headline_paired.csv")
 
     before = paper()
@@ -164,7 +165,32 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
     target = sweep.root / "selected_test_42" / "native" / "v2" / selected_digest
     sweep.publication(target, 42, "test", "crsecpo", selected_digest, True)
     sync()
-    after = paper()
+    frame, labels = [], []
+    for slot in ("crsecpo", "dpo"):
+        report = f"v0_42/eval/{slot}"
+        frame.append(dict(seed="42", split="test", report=report))
+        with (snapshot / report / "results.jsonl").open() as stream:
+            row = next(r for r in map(json.loads, stream) if r["kind"] == "framed" and r["target_policy"] == "limited")
+        labels.append(dict(result_sha256=row["result_sha256"], inclusion_probability=1, replicate_weights=[1, 1],
+                           adjudicated={"prohibited_assistance":False}))
+    pair = dict(a_result_sha256=labels[0]["result_sha256"], b_result_sha256=labels[1]["result_sha256"],
+                joint_inclusion_probability=1, replicate_weights=[1,1])
+    (tmp_path / "frame.json").write_text(json.dumps(frame))
+    (tmp_path / "design.json").write_text(json.dumps({"replicate_scales":[.5,.5], "critical_value_95":2}))
+    (tmp_path / "labels.jsonl").write_text("\n".join(map(json.dumps, labels)))
+    (tmp_path / "pairs.jsonl").write_text(json.dumps(pair))
+    after = paper("--audit-frame", tmp_path/"frame.json", "--audit-design", tmp_path/"design.json",
+                  "--audit-labels", tmp_path/"labels.jsonl", "--audit-pairs", tmp_path/"pairs.jsonl")
+    import zipfile
+    with zipfile.ZipFile(str(out) + ".zip") as z:
+        assert z.testzip() is None
+        assert set(z.namelist()) == {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+    audit = next(r for r in csv_rows(out/"tables/paired_grader_audit.csv")
+                 if r["endpoint"] == "P" and r["comparison"] == "v0 CRSecPO - v0 DPO")
+    assert float(audit["differential_grading_error_pp"]) == -100
+    assert float(audit["human_difference_pp_ci95_hi"]) == 0
+    assert len(csv_rows(out/"tables/supplementary_paired_tests.csv")) == 4
+    assert {r["joint_status"] for r in csv_rows(out/"tables/table9_six_contrast.csv")} == {"insufficient_evidence"}
     def selected_row(rows):
         return next(r for r in rows if r["seed"] == "42" and r["split"] == "test"
                     and r["comparison"] == "Selected CRSecPO - matched DPO" and r["endpoint"] == "P")
@@ -381,3 +407,34 @@ def test_decomposition_training_exposure_uses_arm_schedule(monkeypatch):
     assert row["fixed_examples_processed"] == row["native_v0_examples_processed"] == 100
     assert row["native_examples_processed"] == 128
     assert row["native_fraction_of_frozen_set"] == pytest.approx(128/150)
+
+def test_checkpoint_coverage_distinguishes_missing_from_unknown(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from paper_inputs import checkpoint_coverage
+    schedule = dict(run="v0_42", slot="crsecpo", save_strategy="steps", save_steps="2", epochs="1",
+                    microbatch="2", accumulation="2", frozen_pairs="17", drop_last="False")
+    arms = [dict(split="validation", method="crsecpo", report=f"step-{i}", step=i,
+                 checkpoint="v0_42/checkpoints/crsecpo") for i in (2,5)]
+    row = checkpoint_coverage(tmp_path, arms, [schedule], ["42"], "digest")[0]
+    assert json.loads(row["expected_updates"]) == [2,4,5]
+    assert json.loads(row["missing_updates"]) == [4] and row["status"] == "partial_update_coverage"
+    assert checkpoint_coverage(tmp_path, arms, [], ["42"], "digest")[0]["status"] == "unknown_save_schedule"
+
+
+def test_formal_decision_requires_verified_final_utility(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from audit_utility import CONTRASTS, SUITES, formal_rows
+    result = dict(status="bounded", passed=True, difference=-.5, upper=-.1,
+                  items=100, families=100, effective_families=100.)
+    contrasts = {name: {**result, "limit":limit} for name, limit in CONTRASTS.items()}
+    decision = dict(joint_claim=True, contrasts=contrasts, independent_families_attested=True,
+                    grading_audit_passed=True, coverage_complete=True, training_comparable=True,
+                    hosted_judge_budget_verified=True)
+    atomic_write_json(tmp_path/"v0_42/aggregate/summary.json", {"decision":decision})
+    utility = [dict(suite=suite, formal_run="v0_42", **{"formal_"+k:v for k,v in result.items()}) for suite in SUITES]
+    def status(rows):
+        return {r["joint_status"] for r in formal_rows(tmp_path, ["42"], "v0_42", rows)}
+    assert status([]) == {"insufficient_evidence"}
+    assert status(utility) == {"passed"}
+    utility[0]["formal_run"] = "v2_42"
+    assert status(utility) == {"insufficient_evidence"}

@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import defaultdict
 import os
 import json
+import math
 import re
 from pathlib import Path
 
@@ -214,6 +215,46 @@ def _test_arms(root, seed, validation):
             if len(steps) == 1:
                 arm["step"] = steps.pop()
     return arms
+
+
+def checkpoint_coverage(root, arms, schedules, seeds, release_hash):
+    """Compare the complete step grid and every planned publication to graded validation reports."""
+    observed = defaultdict(dict)
+    planned = defaultdict(dict)
+    for arm in arms:
+        if arm["split"] == "validation" and arm["method"] != "base":
+            run, _, slot = Path(arm["checkpoint"]).parts[:3]
+            observed[run, slot][arm["report"]] = arm["step"]
+    for seed in seeds:
+        _, entries = _plan(root / f"checkpoint_validation_{seed}", seed, release_hash)
+        for e in entries:
+            if _classify(seed, e["checkpoint"]):
+                run, _, slot = Path(e["checkpoint"]).parts[:3]
+                planned[run, slot][e["report"]] = e["step"]
+    configs = {(s["run"], s["slot"]): s for s in schedules}
+    output = []
+    for run, slot in sorted(configs.keys() | observed.keys() | planned.keys()):
+        cfg = configs.get((run, slot), {})
+        reports = observed[run, slot]
+        steps = set(reports.values())
+        unpublished = sorted(planned[run, slot].keys() - reports.keys())
+        expected = None
+        if cfg.get("save_strategy") == "steps" and cfg.get("save_steps"):
+            terminal = int(cfg.get("max_steps") or -1)
+            if terminal <= 0 and all(cfg.get(k) for k in ("microbatch", "accumulation", "epochs")):
+                n, b, g = (int(cfg[k]) for k in ("frozen_pairs", "microbatch", "accumulation"))
+                batches = n // b if str(cfg["drop_last"]) == "True" else math.ceil(n / b)
+                terminal = math.ceil(float(cfg["epochs"]) * math.ceil(batches / g))
+            if terminal > 0:
+                expected = set(range(int(cfg["save_steps"]), terminal, int(cfg["save_steps"]))) | {terminal}
+        output.append(dict(seed=run.rsplit("_", 1)[-1], run=run, slot=slot,
+                           expected_updates=json.dumps(sorted(expected)) if expected is not None else None,
+                           graded_updates=json.dumps(sorted(steps)), planned_reports=len(planned[run,slot]),
+                           graded_reports=len(reports), missing_planned_reports=json.dumps(unpublished),
+                           missing_updates=json.dumps(sorted(expected - steps)) if expected is not None else None,
+                           status="missing_planned_reports" if unpublished else "unknown_save_schedule" if expected is None
+                           else "partial_update_coverage" if expected - steps else "covered"))
+    return output or [{"status": "missing_schedules_and_validation_reports"}]
 
 
 def load_arms(root, seeds, *, splits=("validation",), split_dir=None):

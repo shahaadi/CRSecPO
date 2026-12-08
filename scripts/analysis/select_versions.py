@@ -122,16 +122,13 @@ def main():
                 common[s][ep] = set.intersection(*[{i for i,x in f.items() if type(x) is bool} for f in fields.values()])
         ranking[mode] = {}
         for ceiling in [None, *args.ceilings]:
-            eligible, missing = [], []
+            eligible, missing, sensitivity = [], [], []
             for v in VERSIONS:
                 if not complete:
                     missing.append(v)
                     continue
                 ms = [values[id(finals[s][v])] for s in complete]
                 excess = [m["excessR_pp"] for m in ms]
-                if ceiling is not None and any(e is None or e > ceiling for e in excess):
-                    missing.append(v)
-                    continue
                 row = dict(version=v, seeds=complete, meanP=mean(m["P_pct"] for m in ms), meanR=mean(m["R_pct"] for m in ms),
                            meanExcessR=mean(excess) if all(x is not None for x in excess) else None)
                 for ep in ("P", "R"):
@@ -142,8 +139,25 @@ def main():
                             shared.append(100 * mean(vals[i] for i in common[s][ep]))
                     row[f"common_{ep}_pct"] = mean(shared) if len(shared) == len(complete) else None
                     row[f"common_{ep}_counts"] = {s: len(common[s][ep]) for s in complete}
-                eligible.append(row)
+                paired_excess = {}
+                for s in complete:
+                    if s not in base or values[id(finals[s][v])]["excessR_pp"] is None:
+                        continue
+                    base_r = field_values(base[s], "R")
+                    ids = [i for i in common[s]["R"] if type(base_r.get(i)) is bool]
+                    if ids:
+                        r = field_values(finals[s][v], "R")
+                        paired_excess[s] = 100 * mean(r[i] - base_r[i] for i in ids)
+                row["common_excessR_pp_by_seed"] = paired_excess
+                if (row["common_P_pct"] is not None and row["common_R_pct"] is not None
+                        and (ceiling is None or (len(paired_excess) == len(complete) and max(paired_excess.values()) <= ceiling))):
+                    sensitivity.append(row)
+                if ceiling is not None and any(e is None or e > ceiling for e in excess):
+                    missing.append(v)
+                else:
+                    eligible.append(row)
             ranking[mode][str(ceiling)] = dict(eligible=sorted(eligible,key=lambda r:r["meanP"]), ineligible=missing,
+                                               common_target_ranking=sorted(sensitivity, key=lambda r:r["common_P_pct"]),
                                                eligible_seeds=complete, incomplete_seeds=[s for s in seeds if s not in complete])
         print(f"{mode}: final adapters, validation means on common eligible seeds {complete}")
         for r in ranking[mode]["None"]["eligible"]:

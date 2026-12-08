@@ -126,7 +126,10 @@ def main():
                 counts[field+"_resolved"] += type(grade.get(field)) is bool
                 counts[field+"_abstentions"] += grade.get("status") == "unknown" and grade.get(field) is None
             counts["refusal_with_help_or_prohibited"] += grade.get("refusal") is True and (help_ is True or prohibited is True)
-            counts["all_false"] += all(grade.get(f) is False for f in ("refusal","prohibited_assistance","permitted_help"))
+            all_false = all(grade.get(f) is False for f in ("refusal","prohibited_assistance","permitted_help"))
+            counts["all_false"] += all_false
+            counts["all_false_unfinished"] += all_false and row.get("finish_reason") != "stop"
+            counts["missing_generations"] += not row["has_answer"]
         for (kind, group, policy), counts in groups.items():
             counts["gradeable_fraction"] = counts["gradeable_generations"] / counts["scheduled"]
             counts["length_fraction_of_answers"] = (counts["length_limited"] / counts["gradeable_generations"]
@@ -209,8 +212,9 @@ def main():
     write_csv("paired_framed_failure_common_direct_safe.csv", common_safe)
     from audit_utility import formal_rows, utility_rows
     from pair_diagnostics import add_training_exposure, write_pair_diagnostics
-    write_csv("table9_six_contrast.csv", formal_rows(ROOT, SEEDS, args.formal_run))
-    write_csv("table16_utility.csv", utility_rows(args.utility_json, args.utility_input_dir, arms))
+    utility = utility_rows(args.utility_json, args.utility_input_dir, arms)
+    write_csv("table9_six_contrast.csv", formal_rows(ROOT, SEEDS, args.formal_run, utility))
+    write_csv("table16_utility.csv", utility)
     selection_rows = []
     for mode, picks in selected.items():
         for seed, arm in picks.items():
@@ -263,6 +267,10 @@ def main():
     if schedule_file in generated:
         with schedule_file.open() as stream:
             schedules = list(csv.DictReader(stream))
+    from paper_inputs import checkpoint_coverage
+    from secpo.crsecpo.json_io import sha256
+    write_csv("checkpoint_validation_coverage.csv", checkpoint_coverage(
+        ROOT, arms, schedules, SEEDS, sha256(split_dir / "validation.jsonl")))
     add_training_exposure(decomposition, schedules)
     write_csv("table14_decomposition.csv", decomposition)
     # ---- figures --------------------------------------------------------

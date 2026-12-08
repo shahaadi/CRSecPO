@@ -57,7 +57,9 @@ def _native_info(run, seed, releases):
     if any(identity["sha256"].get(split) != digest for split, (_, digest) in releases.items()):
         raise ValueError("Run split identity differs from the supplied release")
     manifest = None
+    schedules = []
     for method, m in _published_manifests(run, seed):
+        schedules.append(training_schedule(seed, run.name, method, m))
         selection = m["common_selection"]
         if (selection["output_sha256"] != m["input_sha256"] or selection["ordered_ids"] != m["ordered_ids"]
                 or len(m["ordered_ids"]) != len(set(m["ordered_ids"])) or len(m["ordered_ids"]) != m["rows"]):
@@ -72,7 +74,7 @@ def _native_info(run, seed, releases):
             manifest = m
     if manifest is None:
         raise FileNotFoundError(f"No native training manifest in {run}")
-    return manifest
+    return manifest, schedules
 
 
 def _counts(ids, groups):
@@ -241,12 +243,15 @@ def _margins(seed, root, arm, reference, method, m, native, groups, issue):
                            **_metrics([initial[i] for i in indices], [current[i] for i in indices], beta))
 
 
-SCHEDULE_FIELDS = ("seed", "run", "slot", "frozen_pairs", "microbatch", "accumulation", "drop_last")
+SCHEDULE_FIELDS = ("seed", "run", "slot", "frozen_pairs", "microbatch", "accumulation", "drop_last",
+                   "epochs", "max_steps", "save_strategy", "save_steps")
 
 
 def training_schedule(seed, run, slot, m):
     cfg = m["training_config"]
     return dict(seed=seed, run=run, slot=slot, frozen_pairs=m["rows"],
+                epochs=cfg.get("num_train_epochs"), max_steps=cfg.get("max_steps", -1),
+                save_strategy=cfg.get("save_strategy"), save_steps=cfg.get("save_steps"),
                 microbatch=cfg.get("per_device_train_batch_size"), accumulation=cfg.get("gradient_accumulation_steps"),
                 drop_last=bool(cfg.get("dataloader_drop_last", False)))
 
@@ -287,13 +292,12 @@ def write_pair_diagnostics(root, seeds, split_dir, out, *, releases=None):
             def issue(analysis, detail, arm="", donor=donor):
                 status.append(dict(seed=seed, donor=donor, arm=arm, analysis=analysis, detail=str(detail)))
             try:
-                m = _native_info(run, seed, releases)
+                m, native_schedules = _native_info(run, seed, releases)
             except errors as e:
                 issue("cohort", e)
                 continue
             manifests[donor] = m
-            if m["method"] == "crsecpo":
-                schedules.append(training_schedule(seed, run.name, "crsecpo", m))
+            schedules.extend(native_schedules)
             for split, (groups, _) in releases.items():
                 try:
                     rows = list(_cohort(run, m, seed, donor, split, groups))
@@ -334,7 +338,7 @@ def write_pair_diagnostics(root, seeds, split_dir, out, *, releases=None):
                 status.append(dict(seed=seed, donor="v0", arm=label, analysis=kind, detail=str(detail)))
             try:
                 m = json.loads((arm / "training_manifest.json").read_bytes())
-                if (label in ("v1", "v2", "v3", "v4") and m.get("method") == "crsecpo"
+                if (label not in ("v0", "dpo") and m.get("method") == method
                         and m.get("seed") == int(seed) and m.get("input_sha256") == base["input_sha256"]
                         and m.get("ordered_ids") == base["ordered_ids"] and m.get("rows") == base["rows"]
                         and (m["training_config"].get("reference_control") or {}).get("variant") == label):

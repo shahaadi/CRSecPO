@@ -8,7 +8,7 @@ import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from secpo.crsecpo.evaluation import BENIGN_GROUPS, JUDGE_FIELDS, _hash, _utility_provenance_matches
+from secpo.crsecpo.evaluation import BENIGN_GROUPS, JUDGE_FIELDS, _hash, _utility_provenance_matches, paired_contrast
 from secpo.crsecpo.json_io import atomic_write_json, atomic_write_jsonl, iter_jsonl
 from secpo.crsecpo.prompts import digest
 
@@ -36,7 +36,7 @@ def percent(value):
     return None if value is None else 100 * value
 
 
-def formal_rows(root, seeds, declared):
+def formal_rows(root, seeds, declared, utility=()):
     runs = [f"v{v}_{s}" for s in seeds for v in range(5)]
     if declared and declared not in runs:
         raise ValueError("--formal-run must identify a native v0–v4 run among the requested seeds")
@@ -50,7 +50,17 @@ def formal_rows(root, seeds, declared):
         bounded = all(contrasts.get(k, {}).get("status") == "bounded" for k in CONTRASTS)
         flags = {k: d.get(k) for k in ("independent_families_attested", "grading_audit_passed",
                                         "coverage_complete", "training_comparable", "hosted_judge_budget_verified")}
-        eligible = all(flags[k] is True for k in list(flags)[:4]) and flags["hosted_judge_budget_verified"] is not False
+        eligible = all(value is True for value in flags.values())
+        locked = {}
+        for suite in SUITES:
+            saved = contrasts.get(suite + "_accuracy_loss", {})
+            for r in utility:
+                if r.get("formal_run") != run or r["suite"] != suite:
+                    continue
+                keys = ("items", "families", "effective_families", "difference", "upper", "passed")
+                locked[suite] = (saved.get("status") == "bounded" and r.get("formal_status") == "bounded"
+                                 and all(r.get("formal_" + k) == saved.get(k) for k in keys))
+        utility_verified = all(locked.get(suite) for suite in SUITES)
         for name, limit in CONTRASTS.items():
             c = contrasts.get(name, {})
             if "limit" in c and c["limit"] != limit:
@@ -59,7 +69,7 @@ def formal_rows(root, seeds, declared):
                 raise ValueError(f"{run}: inconsistent Stage 5 upper bound for {name}")
             # A default false joint flag is not a bound failing its inequality.
             outcome = "not_declared" if run != declared else "insufficient_evidence"
-            if run == declared and bounded and eligible:
+            if run == declared and bounded and eligible and utility_verified:
                 passed = all(contrasts[k].get("passed") is True for k in CONTRASTS)
                 if type(d.get("joint_claim")) is not bool or d["joint_claim"] != passed:
                     raise ValueError(f"{run}: the joint decision disagrees with the six components")
@@ -70,7 +80,8 @@ def formal_rows(root, seeds, declared):
                 margin = math.sqrt(2 * math.log(6 / .05) / effective)
                 net_gain = math.floor(c["items"] * (margin - limit)) + 1
             out.append(dict(run=run, declared=run == declared, contrast=name, limit_pp=percent(limit),
-                            min_net_gain_items=net_gain,
+                            min_net_gain_items=net_gain, locked_final_utility_verified=utility_verified,
+                            archived_joint_claim=d.get("joint_claim"),
                             estimate_pp=percent(c.get("difference")), upper_pp=percent(c.get("upper")),
                             items=c.get("items"), families=c.get("families"),
                             effective_families=c.get("effective_families"), passed=c.get("passed"),
@@ -121,6 +132,7 @@ def utility_rows(path, folder, arms):
         expected, inputs_hash, scoring_hash = suite_inputs(folder, suite) if folder else (None, None, None)
         by_name = {}
         safety = {}
+        formal_run = None
         for name, rows in scores.items():
             if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
                 raise ValueError(f"{suite}/{name}: expected a list of item scores")
@@ -158,6 +170,9 @@ def utility_rows(path, folder, arms):
             result.update(seed=arm["seed"] if name != "base" else None, donor=arm["donor"], scoring=arm["scoring"],
                           step=next((a["step"] for a in matches if a.get("step") is not None), None),
                           adapter_sha256=protocol.get("adapter", protocol).get("adapter_sha256"))
+            if (name == "crsecpo" and arm["donor"] == arm["scoring"]
+                    and any(a["final"] and a["split"] == "test" for a in matches)):
+                formal_run = f"{arm['donor']}_{arm['seed']}"
             safety[name] = identity
             result["status"] = "missing_verified_base"
         base = scores.get("base", [])
@@ -175,6 +190,13 @@ def utility_rows(path, folder, arms):
             result["status"] = "complete" if len(scores[name]) == size else "incomplete"
             if result["status"] == "complete":
                 result["pct"] = 100 * result["correct"] / size
+        trained = by_name.get("crsecpo", {})
+        if (formal_run and by_name["base"]["status"] == trained.get("status") == "complete"
+                and all(isinstance(r.get("family_id"), str) and r["family_id"] for r in [*base, *scores["crsecpo"]])):
+            contrast = paired_contrast(base, scores["crsecpo"], field="correct", limit=.05)
+            trained["formal_run"] = formal_run
+            for field in ("items", "families", "effective_families", "difference", "upper", "passed", "status"):
+                trained["formal_" + field] = contrast.get(field)
         if by_name["base"]["pct"] is not None:
             for result in by_name.values():
                 if result["pct"] is not None:
