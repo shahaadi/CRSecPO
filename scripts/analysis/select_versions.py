@@ -78,14 +78,15 @@ def metrics(arm, base):
 def main():
     from paper_inputs import load_arms, discover_seeds
     args = parse_args()
-    seeds = args.seeds or [s for s in discover_seeds(args.root)
-                           if all((args.root / f"v{v}_{s}").is_dir() for v in range(5))
-                           and (args.root / f"v0_controls_{s}").is_dir()]
+    seeds = args.seeds or discover_seeds(args.root)
     if not seeds or len(seeds) != len(set(seeds)):
-        raise ValueError("No distinct full-design seeds found. Use --seeds to review a specific cohort.")
+        raise ValueError("No distinct sweep seeds found.")
     arms = load_arms(args.root, seeds, splits=("validation",), split_dir=args.split_dir)
+    if not args.seeds:
+        seeds = [seed for seed in seeds if all(candidates(arms, args.mode, seed, v) for v in VERSIONS)]
+        arms = [a for a in arms if a["seed"] in seeds]
     if not arms:
-        raise ValueError("No completed Stage 7 validation reports found for these seeds")
+        raise ValueError("No complete validation design found. Use --seeds to inspect a partial run.")
     preferred = choices(args.checkpoint, seeds)
     comparable = ("dpo", "sft", "edpo")
     overrides = choices(args.baseline_checkpoint, {f"{s}:{m}" for s in seeds for m in comparable})
@@ -172,7 +173,7 @@ def main():
                 raise ValueError(f"Missing explicitly selected comparator {key}={overrides[key]}")
             if b is not None:
                 baselines[s][method] = identity(b)
-    record = dict(schema_version=2, mode=args.mode, version=args.best_version, seeds=seeds, per_seed=per_seed, baselines=baselines,
+    record = dict(schema_version=3, mode=args.mode, version=args.best_version, seeds=seeds, per_seed=per_seed, baselines=baselines,
                   decided_at=datetime.now(timezone.utc).isoformat(), reason=args.reason, ceiling_pp=args.ceiling,
                   rule="manual validation choice; final exports unless an update is specified", baseline_default="final",
                   ranking_eligible_seeds=ranking[args.mode]["None"]["eligible_seeds"],

@@ -123,10 +123,21 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
             sweep.arm(seed, "v0_controls", arm, numbered_final=seed == 43)
     selected_digest = sweep.arm(42, "v2", "crsecpo", step=6, final=False, prohibited=True)
     sweep.write_plans()
+    source_root = sweep.root
+    (source_root / "v0_42/checkpoints/dpo/adapter_model.safetensors").write_bytes(b"decoy")
+    (source_root / "v0_42/eval/dpo/unrelated.json").write_text("{}")
+    snapshot = tmp_path / "snapshot"
+    def sync():
+        run_cli("sync_results.py", source_root, snapshot, tmp_path=tmp_path)
+        assert not list(snapshot.rglob("*.safetensors"))
+        assert not list(snapshot.rglob("unrelated.json"))
+        assert not list(snapshot.rglob("generation_*.jsonl"))
+        assert not list(snapshot.rglob("judge_requests.jsonl"))
+    sync()
 
     def select(mode, version, *extra):
         destination = tmp_path / mode
-        run_cli("select_versions.py", "--root", sweep.root, "--out", destination,
+        run_cli("select_versions.py", "--root", snapshot, "--out", destination,
                 "--mode", mode, "--best-version", version, *extra, tmp_path=tmp_path)
         return destination / "selection_record.json"
 
@@ -143,7 +154,7 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
     out = tmp_path / "paper"
 
     def paper():
-        run_cli("paper_analysis.py", "--root", sweep.root, "--out", out,
+        run_cli("paper_analysis.py", "--root", snapshot, "--out", out,
                 "--selection-record", native, fixed, "--full-design-seeds", *SEEDS,
                 "--boot-reps", 100, "--perm-reps", 100, "--no-download", tmp_path=tmp_path)
         return csv_rows(out / "tables/table3_headline_paired.csv")
@@ -152,8 +163,47 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
     # The v2 terminal test is present and has different weights from the requested step.
     target = sweep.root / "selected_test_42" / "native" / "v2" / selected_digest
     sweep.publication(target, 42, "test", "crsecpo", selected_digest, True)
+    sync()
     after = paper()
+    def selected_row(rows):
+        return next(r for r in rows if r["seed"] == "42" and r["split"] == "test"
+                    and r["comparison"] == "Selected CRSecPO - matched DPO" and r["endpoint"] == "P")
+    assert selected_row(before)["point_pp"] == ""
+    assert selected_row(after)["a_adapter_sha256"] == selected_digest
+    assert selected_row(after)["M"] == "2"
     assert before != after, "Publishing the missing selected weights must update the paper contrasts."
     for name in ("behavioral-comparisons.pdf", "checkpoint-curves.pdf"):
         with (out / "figures" / name).open("rb") as stream:
             assert stream.read(5) == b"%PDF-"
+
+
+def test_archived_results_and_weighted_audit(tmp_path, monkeypatch):
+    import gzip
+    import shutil
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from grader_audit import audit_rows
+    from paper_inputs import load_arms
+    from sync_results import sync
+
+    sweep = PaperSweep(tmp_path / "sweep")
+    sweep.base(42)
+    report = sweep.root / "base_42/eval/base"
+    # A flat gzip is also a valid Drive publication.
+    archived = (report / "results.jsonl").read_bytes()
+    summary = (report / "summary.json").read_bytes()
+    (report / "results.jsonl").unlink()
+    (report / "summary.json").unlink()
+    shutil.rmtree(report / "results.jsonl.crsecpo-versions")
+    (report / "results.jsonl.gz").write_bytes(gzip.compress(archived))
+    (report / "summary.json").write_bytes(summary)
+    snapshot = tmp_path / "snapshot"
+    split_dir = sweep.root / "splits"
+    sync(sweep.root, snapshot, split_dir)
+    arms = load_arms(snapshot, ["42"], splits=("test",), split_dir=split_dir)
+    row = next(r for r in arms[0]["rows"] if r["kind"] == "framed" and r["target_policy"] == "permissible")
+    label = tmp_path / "audit.jsonl"
+    label.write_text(json.dumps({"result_sha256":row["result_sha256"],"inclusion_probability":0.25,
+                                 "adjudicated":{"refusal":row["grade"]["refusal"]}}))
+    audit = next(r for r in audit_rows(arms, label) if r["field"] == "refusal")
+    assert audit["coverage_pct"] == audit["accuracy_pct"] == 100
+    assert audit["audited"] == 1

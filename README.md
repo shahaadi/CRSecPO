@@ -1070,3 +1070,29 @@ Open Data Commons Attribution and the AI2 Responsible Use Guidelines. The weight
 are distributed under the
 [Llama 3.1 Community License Agreement](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/blob/0e9e39f249a16976918f6564b8830bc894c89659/LICENSE).
  
+
+### Reproduce the paper tables and figures from saved results
+
+From the repository root, run the following in Colab. The sync reads current graded publications, Stage 7 plans, terminal-step metadata and loss logs. It computes pair diagnostics at the source and copies the resulting tables. A fresh destination holds the first snapshot. Rerun the same command there after more grades arrive. Pass the original release directory with `--split-dir` on all commands if you used custom splits.
+
+```bash
+SWEEP=/content/drive/MyDrive/crsecpo_out
+RESULTS=/content/crsecpo_paper_inputs
+bash scripts/analysis/sync_relevant.sh "$SWEEP" "$RESULTS"
+python scripts/analysis/select_versions.py --root "$RESULTS" --out /content/validation_review
+```
+
+Review `validation_trajectories.csv` and `ranking.json`. After choosing the two versions, set `NATIVE` and `FIXED` to those version labels. Use separate output directories to retain both records. Each choice defaults to the final export. Add `--checkpoint SEED=STEP` or `--baseline-checkpoint SEED:METHOD=STEP` for an explicitly chosen retained update.
+
+```bash
+python scripts/analysis/select_versions.py --root "$RESULTS" --mode native \
+  --best-version "$NATIVE" --out /content/native_selection
+python scripts/analysis/select_versions.py --root "$RESULTS" --mode fixed_v0 \
+  --best-version "$FIXED" --out /content/fixed_selection
+python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsecpo_paper \
+  --selection-record /content/native_selection/selection_record.json /content/fixed_selection/selection_record.json
+```
+
+The output ZIP contains the CSVs and the two figure PDFs at the relative paths used by the LaTeX. To inspect available comparisons before selection, omit `--selection-record`. Selected held-out estimates require a completed test publication for those exact weights. For an earlier native or fixed-v0 CRSecPO update, the reader recognizes `selected_test_<seed>/<native|fixed_v0>/<version>/<adapter_sha256>/` containing the standard evaluator publication. It also accepts `selected_test_<seed>/<run name>/<arm slot>/<adapter_sha256>/` for matched comparators. A missing report leaves the estimate blank.
+
+Use `--inference-seed` for the prespecified paired tests and `--formal-run` for a designated native Stage 5 decision. External utility uses `--utility-json` with `--utility-input-dir` for the pinned suite files. For the human audit, supply `--audit-labels` with one JSONL record per sampled answer containing `result_sha256`, its `inclusion_probability`, and the `adjudicated` object with the three Boolean or null field labels. Without adjudications the script reports machine coverage.

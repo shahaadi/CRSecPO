@@ -49,7 +49,14 @@ class ArmIndex:
         if not digest:
             return None
         candidates = self.arms(validation["seed"], split, validation["method"], validation["donor"], validation["scoring"])
-        matches = [a for a in candidates if a.get("adapter_sha256") == digest]
+        # Stage 7 changes the split and checkpoint label. The evaluated backbone,
+        # decoder, rubric and grader must still match the validation choice.
+        fields = ("rubric_sha256", "judge_template_sha256", "generation_config", "judge_config", "judge",
+                  "judge_max_completion_tokens")
+        base_model = validation["rows"][0]["checkpoint_identity"]["model"]
+        matches = [a for a in candidates if a.get("adapter_sha256") == digest
+                   and a["rows"][0]["checkpoint_identity"]["model"] == base_model
+                   and all(a["protocol"].get(k) == validation["protocol"].get(k) for k in fields)]
         by_path = [a for a in matches if a.get("checkpoint") == validation.get("checkpoint")]
         return self.unique(by_path or matches)
 

@@ -1764,11 +1764,11 @@ def _verify_protocol(path: Path) -> dict[str, Any]:
     return protocol
 
 
-def checked_evaluation_rows(rows, candidates, protocol):
+def checked_evaluation_rows(rows, candidates, protocol, *, framed_only=False):
     """Verify the frozen job set and each result, including duplicates and omissions."""
     planned = {}
     for label in protocol["checkpoints"]:
-        for kind, target, candidate in _evaluation_jobs(candidates, label):
+        for kind, target, candidate in _evaluation_jobs(candidates, label, framed_only=framed_only):
             metadata = _result_metadata(label, kind, target, candidate, protocol)
             planned[metadata["job_id"]] = metadata
     for row in rows:
