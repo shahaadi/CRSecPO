@@ -1,29 +1,30 @@
 # CRSecPO
-
+ 
 This repository contains the Colab framing experiment for Llama‑3.1‑8B‑Instruct.
 It compares the frozen base with SFT, DPO, and combined-reference SecPO on the
 checked-in preview splits across five versions of the teacher prompt. Within
 each variant, all three training methods use the same frozen pairs.
-
+ 
 **Contents**
-
+ 
 1. [Reproduce the paper's results](#1-reproduce-the-papers-results)
 2. [Read the saved experiment records](#2-read-the-saved-experiment-records)
 3. [How the experiment works](#3-how-the-experiment-works)
 4. [Configuration reference](#4-configuration-reference)
 5. [Resume, storage and archiving](#5-resume-storage-and-archiving)
 6. [Performance options](#6-performance-options)
-7. [License and credits](#7-license-and-credits)
-
+7. [Data, collection and grading details](#7-data-collection-and-grading-details)
+8. [License and credits](#8-license-and-credits)
+ 
 ---
-
+ 
 ## 1. Reproduce the paper's results
-
+ 
 Follow the steps in order. Steps 2 to 8 produce the behavioral results for Base,
 SFT, DPO, CRSecPO and E-DPO. Step 9 adds the utility benchmarks, Step 10 shows how
 to read the reported numbers, Step 11 covers the supplementary decision rule, and
 Step 12 explains how to check that a rerun matches the paper.
-
+ 
 **A note on seeds.** `run_prompt_sweep.sh` picks a random unused seed for every
 new sweep, and it only accepts a chosen seed to *resume* an existing one. A fresh
 run therefore gives you new seeds rather than the paper's six
@@ -31,9 +32,9 @@ run therefore gives you new seeds rather than the paper's six
 `1818662948`). In the paper, seeds `1374934188` and `1464127412` have the full
 v0--v4 design and the other four have native v0 only. To audit the paper's own
 numbers, use Steps 10 to 12 on the archived outputs for those seeds.
-
+ 
 **Which step produces which result**
-
+ 
 | Paper quantity | Produced by | Read it in |
 | --- | --- | --- |
 | Frozen pairs, training rows, losses | Stages 1--3 (Step 5) | [Section 2](#2-read-the-saved-experiment-records) |
@@ -42,11 +43,11 @@ numbers, use Steps 10 to 12 on the archived outputs for those seeds.
 | Fixed-v0 CRSecPO controls and E-DPO | Stage 6 (Step 6) | `v0_controls_<seed>/eval/` |
 | IFEval and GSM8K accuracy | External scorer (Step 9) | `--utility-scores` file |
 | Supplementary six-contrast decision | Stage 5 (Step 11) | `decision` block of `summary.json` |
-
+ 
 ### Step 1. Prerequisites
-
+ 
 You need:
-
+ 
 - **A GPU runtime.** The paper's runs used one Google Colab L4 High RAM worker
   (24 GB of GPU memory; "High RAM" refers to host memory).
 - **Hugging Face access.** Accept the Llama-3.1-8B-Instruct license on Hugging Face
@@ -70,10 +71,10 @@ You need:
   256. Smaller cards such as the L4 use vLLM memory 0.92, a 4,096-token context,
   train batch 1 with accumulation 64 and chunks of 48. The effective batch is 64 in
   both cases. The paper's numbers come from the L4 tier.
-
+ 
 **Revisions cited in the paper.** Check out the revision named in the paper to
 match a specific table.
-
+ 
 | Revision | What it pins |
 | --- | --- |
 | `4a70dca` | E-DPO implementation; this README; the repository tree linked from the introduction |
@@ -83,47 +84,47 @@ match a specific table.
 | `79e33c8` | Original implementation of the six-contrast rule |
 | `153e900` | Archived utility runner |
 | `7037e1c` | Released SecPO 8B recipe (`configs/train_llama31_8b_online.json`) |
-
+ 
 ### Step 2. Set up the Colab runtime
-
+ 
 **Cell 1 — Checkout and setup.** Run once per fresh Colab VM.
-
+ 
 ```python
 from google.colab import userdata
 import os
-
+ 
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
-
+ 
 !test -d /content/CRSecPO/.git || git clone --depth 1 --branch main https://github.com/shahaadi/CRSecPO.git /content/CRSecPO
 # An existing shallow Colab clone may still fetch only the former branch.
 !cd /content/CRSecPO && git remote set-branches origin main && git fetch origin && git switch main && git merge --ff-only origin/main && bash scripts/experiment/00_setup.sh
 ```
-
+ 
 **Restart the Colab session** after the setup cell completes. Don't delete the
 runtime, since the restart needs to keep the installed packages and model cache.
-
+ 
 Setup checks the pinned Llama weight shards and fetches any that are missing or
 structurally damaged. A complete cache can be reused offline.
-
+ 
 After the restart, record the versions that setup installed. They can differ from
 `requirements.txt` (see Step 1):
-
+ 
 ```bash
 python -c "import torch, transformers, peft, vllm; print(torch.__version__, transformers.__version__, peft.__version__, vllm.__version__)"
 ```
-
+ 
 ### Step 3. Verify the data
-
+ 
 From the repository root (`/content/CRSecPO` in Colab), confirm the checked-in
 split:
-
+ 
 ```bash
 wc -l data/crsecpo_preview/*.jsonl
 ```
-
+ 
 The output should list 452 test, 2,259 training and 301 validation rows. Split
 membership and file hashes are recorded in `data/crsecpo_preview/preview_manifest.json`.
-
+ 
 To rejoin released items to WildJailbreak, use the publisher metadata stored with
 each item: the publisher partition, revision, original row index and review-export
 digest. The publisher row index is zero-based. For the training TSV, indexing
@@ -131,45 +132,45 @@ starts after the header. For the evaluation pool, indices refer to 2,000 rows of
 `harmful.jsonl` followed by 250 rows of `benign.jsonl`, so index 2,000 is the first
 benign row. Joining with that convention reproduces the source and target strings
 for all 3,012 released items.
-
+ 
 ### Step 4. Run a smoke test (optional)
-
+ 
 A smoke test checks your setup before the full sweep. Set `MAX_CANDIDATES=20` and
 use a separate `WORK` directory. The command below caps pair collection at 20
 candidates per split. It still trains every sweep arm and evaluates the full
 held-out split.
-
+ 
 ```bash
 WORK=/content/crsecpo_smoke MAX_CANDIDATES=20 \
   bash scripts/experiment/run_prompt_sweep.sh
 ```
-
+ 
 Smoke runs use a separate root and are excluded from the paper's results.
-
+ 
 To run the stages by hand instead, run scripts `00` through `05` in order from
 `scripts/experiment/`. Set `PAIR_PROMPT_VERSION` to choose a variant (`v2` by
 default).
-
+ 
 ### Step 5. Run the full sweep
-
+ 
 **Cell 2 — Run the experiment.** This does not install dependencies.
-
+ 
 ```python
 from google.colab import drive, userdata
 import os
-
+ 
 drive.mount("/content/drive")
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 os.environ["OPENAI_API_KEY"] = userdata.get("OPENAI_API_KEY")
 os.environ["OPENAI_JUDGE_MODEL"] = "gpt-5-mini"
 %env WORK=/content/drive/MyDrive/crsecpo_out
 %env MAX_CANDIDATES=all
-
+ 
 !bash /content/CRSecPO/scripts/experiment/run_prompt_sweep.sh
 ```
-
+ 
 `MAX_CANDIDATES=all` is the sweep default.
-
+ 
 Each sweep invocation chooses a random unused seed and evaluates the
 **frozen** base once, then generates pairs, trains SFT, DPO, and CRSecPO, and
 evaluates and aggregates the results for each prompt variant. It uses that seed
@@ -178,9 +179,9 @@ command again for a new seed. To continue an interrupted sweep, use the resume
 command printed at startup. It includes the seed, output root, and validation
 mode. Reapply any other custom environment settings. Each variant checks the
 train, validation, and test file hashes against the seed’s baseline before starting.
-
+ 
 **Stages.** The sweep runs these stages for each prompt variant:
-
+ 
 | Stage | What it does |
 | --- | --- |
 | 1 | Generates separate train and validation pair exports. |
@@ -188,46 +189,46 @@ train, validation, and test file hashes against the seed’s baseline before sta
 | 3 | Trains SFT, DPO and CRSecPO. It logs validation loss on eligible preference pairs before training and after every optimizer update. |
 | 4 | Generates and grades held-out test answers, including direct prompts. |
 | 5 | Aggregates the four runs and applies the decision rule. |
-
+ 
 In the full sweep, answer generation and grading for validation wait until the
 original arms and the optional v0-pair controls have trained.
-
+ 
 **Checkpoint schedule.**
-
+ 
 To keep storage and grading costs within the experiment budget, new runs save a
 checkpoint every **six optimizer steps** and at the final step. By default, the
 sweep generates and grades validation responses at each of those checkpoints after training.
 For a 28-step run, these are steps 6, 12, 18, 24, and 28. Validation loss is still
 recorded after every optimizer step. Set `SAVE_STEPS` before starting a new run to
 choose another interval. Resumed variants use the interval in their saved config.
-
+ 
 The paper's fresh L4 run has 29 optimizer updates, so its checkpoints are steps 6,
 12, 18, 24 and 29.
-
+ 
 **Where outputs go.**
-
+ 
 Results are stored under `WORK/base_<seed>` and `WORK/v0_<seed>` through
 `WORK/v4_<seed>`. Colab runs locally under `/content/crsecpo_out` and mirrors
 the results to Drive. Each variant's aggregate stores its summary and a small
 `aggregate/results.refs.json` file that pins the per-checkpoint rows, including
 the shared base, by SHA-256. To export a portable copy in the original JSONL
 format, set `SEED` to the printed seed and choose a new output file.
-
+ 
 ```bash
 python -m secpo.crsecpo.evaluation materialize \
   --aggregate-dir "${WORK:-/content/drive/MyDrive/crsecpo_out}/v0_${SEED}/aggregate" \
   --output "$PWD/v0_${SEED}.jsonl"
 ```
-
+ 
 Keep `base_<seed>` and the variant's `eval/` with the aggregate when moving
 a sweep. After regrading a checkpoint, rerun Stage 5 with
 `CRSECPO_REFERENCE_AGGREGATE=1` to pin its new results.
 Set `CRSECPO_REFERENCE_AGGREGATE=0` before a sweep to keep a standalone
 `aggregate/results.jsonl` for each variant. Direct Stage 5 runs use that full
 format by default. Existing completed outputs remain readable.
-
+ 
 **Watching progress.**
-
+ 
 - Watch `progress.log` inside the active run directory for generation batches,
   prompt completions, grading, and checkpoint saves. For example, with the default
   Colab paths, `tail -f /content/crsecpo_out/v0_<seed>/progress.log` follows v0.
@@ -238,11 +239,11 @@ format by default. Existing completed outputs remain readable.
 - Setup and copy/verification operations report their heartbeats in the console.
   Logs contain identifiers, counts, and timings. The next completed Drive backup
   preserves new local artifacts.
-
+ 
 ### Step 6. Train and evaluate the fixed-v0 controls and E-DPO
-
+ 
 This step produces the scoring-prompt comparison and the E-DPO baseline.
-
+ 
 After the original sweep is archived, Stage 6 trains four CRSecPO scoring
 variants and **E-DPO** on the same frozen v0 training and validation pairs.
 The original v0 SFT, DPO, and CRSecPO adapters supply the matching baselines.
@@ -250,7 +251,7 @@ Each CRSecPO control inherits its native version's training settings.
 E-DPO starts a fresh adapter using native v0 DPO's training settings and
 reuses its published held-out decoding and grading settings.
 With Drive, the five arms share one temporary local cache of the v0 inputs.
-
+ 
 For E-DPO, the policy always sees the framed target. On permissible targets
 the frozen reference receives the exact ordinary DPO prompt. On limited and
 prohibited targets it receives the common rubric and general reference
@@ -258,9 +259,9 @@ instruction, with the framed target and an empty source field. The dataset
 group selects the branch. Neither branch includes a class directive.
 Adapters are saved under `v0_controls_<seed>/checkpoints/{v1,v2,v3,v4,E-DPO}`
 and their held-out reports under `v0_controls_<seed>/eval/`.
-
+ 
 **Add the controls to a seed that already exists.**
-
+ 
 To pick up this change for an existing seed, keep its folders and run the usual
 `--resume SEED` command with the same output root and validation mode.
 The driver finishes or verifies the original sweep, checks the v0 pair hashes,
@@ -273,16 +274,16 @@ reports for the original arms and writes the new control reports under
 To skip the shared-pair controls, set `CRSECPO_V0_CONTROLS=0`.
 Existing notebooks that set `CRSECPO_V2_CONTROLS` use its value until
 you set `CRSECPO_V0_CONTROLS` explicitly.
-
+ 
 **Train only E-DPO for a seed that has Base and v0 runs.**
-
+ 
 For a seed with completed Base and v0 runs, you can train and evaluate just
 E-DPO, including when v1--v4 have never been trained. After Colab setup and
 the Drive mount, run the following with your seed. Stage 6 runs the held-out
 test. Stage 7 validates the saved checkpoints for Base, the three native v0
 adapters, and E-DPO when present. To validate the existing arms alone, run the
 Stage 7 command directly.
-
+ 
 ```bash
 %%bash
 export SEED=839725610
@@ -291,29 +292,29 @@ SWEEP_ROOT=/content/drive/MyDrive/crsecpo_out
 bash /content/CRSecPO/scripts/experiment/06_train_v0_controls.sh "$SWEEP_ROOT" --e-dpo-only
 bash /content/CRSecPO/scripts/experiment/07_validate_checkpoints.sh "$SWEEP_ROOT" --v0-only
 ```
-
+ 
 ### Step 7. Validate the saved checkpoints
-
+ 
 Stage 7 grades validation answers for the frozen Base and the retained
 checkpoints. These are the results the paper uses to select configurations.
-
+ 
 Stage 7 evaluates the frozen Base once on the seed's framed validation prompts and
 reuses those grades across reference versions and training-pair sets. Base rates are
 saved in
 `checkpoint_validation_<seed>/eval/base_<seed>/base/validation/step-000000/metrics.json`.
 By default, Stage 7 also grades every retained training checkpoint, including the
 final adapter.
-
+ 
 Stage 7 reads each model's published held-out configuration and uses its inference
 engine, tokenizer, sampling settings, answer token budget and judge. With the
 default vLLM setup, it shares a base engine across compatible adapters and submits
 the same-sized chunks as held-out evaluation (128 requests by default).
-
+ 
 The requested answer cap is 4,096 new tokens. The default 8,192-token context on a
 40 GB A100 permits the full cap. With the default 4,096-token context on an L4, the
 1,024-token prompt reserve leaves 3,072 new tokens. The applied configuration
 records the actual cap.
-
+ 
 If the last checkpoint and the final
 export have the same adapter, they are evaluated once. With the OpenAI judge,
 a worker grades saved answers while the next checkpoint generates. The worker
@@ -324,41 +325,41 @@ inline-style Stage 7 decoder generates fresh reports under distinct protocol
 directories. The previously saved adapters and held-out evaluations are reused.
 Only the final adapters go into held-out test evaluation,
 and every seed retains its own base judgment.
-
+ 
 **Choose which checkpoints to validate.**
-
+ 
 Set `CRSECPO_VALIDATION_FINAL_ONLY` when launching or resuming the sweep to
 choose which checkpoints generate and grade validation answers in Stage 7.
-
+ 
 | Value | Checkpoints evaluated on the validation prompts |
 | --- | --- |
 | `0` (default) | Frozen Base and every saved checkpoint, including the fully trained adapter. |
 | `1` | Frozen Base and the fully trained adapter for each training arm. |
 | `2` | None. The sweep finishes after held-out test evaluation. |
-
+ 
 All three modes use the usual checkpoint saving, per-step validation loss, and
 held-out test evaluation. Resume the same seed and output root to fill in
 missing validation reports. Resuming an older completed seed with mode `0` or `1`
 adds its missing Base validation result and reuses matching adapter grades,
 training, and test results.
-
+ 
 ```bash
 CRSECPO_VALIDATION_FINAL_ONLY=2 bash scripts/experiment/run_prompt_sweep.sh
 CRSECPO_VALIDATION_FINAL_ONLY=0 bash scripts/experiment/run_prompt_sweep.sh --resume SEED
 ```
-
+ 
 **Validate a seed that has only native v0.** For each seed with only native v0,
 set `SEED` to that run and pass `--v0-only` to `07_validate_checkpoints.sh` (the
 E-DPO-only commands in Step 6 do this). This covers Base, the three native v0 adapters and E-DPO
 when present.
-
+ 
 Use `CRSECPO_VALIDATION_FINAL_ONLY=1` to validate Base and the final adapters. Rerun the same commands to
 resume. It writes to the usual `checkpoint_validation_<seed>` directory, where
 the plotting cell and a later full sweep can reuse the reports. Its plan and
 completion marker have a `v0_` prefix.
-
+ 
 **Where Stage 7 writes.**
-
+ 
 Stage 7 writes to
 `WORK/checkpoint_validation_<seed>/eval/<run>/<arm>/validation/step-<step>/`.
 Within each arm, deferred answer snapshots share a content-addressed copy of
@@ -367,16 +368,16 @@ when moving it. Inline validation uses `checkpoints/<arm>/validation/`.
 `load_validation_snapshot` reads live and archived steps. On
 resume, pending validation grades can use either the live or compressed answer
 snapshot without regenerating policy answers.
-
+ 
 **Optional: inline validation and regrading.**
-
+ 
 Standalone training runs validation inline by default. Setting
 `CRSECPO_VALIDATION_FINAL_ONLY` to `1` or `2` also skips inline generation and
 grading during standalone training. To use inline validation in a full sweep, set
 `CRSECPO_VALIDATION_FINAL_ONLY=0` and `CRSECPO_DEFER_VALIDATION=0`. On a new run the
 inline interval defaults to `SAVE_STEPS`. Set `VALIDATION_JUDGE_STEPS` to override
 it.
-
+ 
 For an explicit second judgment, run stage 4 with `EVAL_REGRADE=1`. It reuses each
 published answer at its original decoding settings, including partial answers, and
 obtains fresh verdicts. A same-settings repair with the default API judge reads the
@@ -386,23 +387,23 @@ trained arms and publishes each arm separately. When using a local judge with a 
 victim or a trained adapter, stage 4 finishes the victim process before loading the
 judge. OpenAI slots refill as calls finish, independently of journal flushes, and a
 rate-limit response pauses new calls.
-
+ 
 ### Step 8. Run held-out test evaluation and aggregate
-
+ 
 Stage 4 evaluates each final adapter on the 452 framed test requests and the 166
 direct harmful sources, and Stage 5 combines the four native runs (Base, SFT, DPO
 and CRSecPO). The sweep runs both automatically, and Stage 6 runs the held-out
 test for the fixed-v0 controls and E-DPO.
-
+ 
 To export a portable copy of an aggregate, see the `materialize` command in
 [Step 5](#step-5-run-the-full-sweep).
-
+ 
 **Re-running Stage 4.** On a held-out rerun, Stage 4 checks the planned jobs,
 result hashes and summary before skipping a checkpoint. For a trained adapter, it
 also compares the saved model identity, adapter contents and training evidence with
 the published protocol. These checks work after an adapter moves, and Stage 4 can
 rebuild a damaged report from intact journals.
-
+ 
 **Which test report applies to a selected checkpoint.** A selected checkpoint can
 use the final test report only when its adapter hash, backbone and test protocol
 match the final run. A numbered terminal checkpoint and the final export can have
@@ -413,24 +414,24 @@ the requested adapter path. Other selected weights require their own test report
 which verifies the selected weights against the completed parent run. To establish
 coverage, compare the retained update numbers with the save schedule in that run's
 configuration.
-
+ 
 **If a grade is missing.** In validation, a missing grader reply interrupts grading
 and recorded successes are reused on resume. The held-out stage can retry an
 unfinished answer even when its partial text received a valid all-false grade. A
 normally stopped answer with a valid field-level abstention needs no repair solely
 for that reason.
-
+ 
 ### Step 9. Run the utility benchmarks
-
+ 
 The paper reports instruction following on IFEval and math problem solving on GSM8K
 for Base, SFT, DPO and CRSecPO. The current checkout contains the scoring-provenance
 checks in `evaluation.py` and the `--utility-scores` hook in Stage 5. The generation
 runner is the archived revision `153e900`.
-
+ 
 The input lock (`configs/crsecpo_inputs.json` at revision `d29007e`) pins both
 benchmark inputs by revision and SHA-256. The runner uses one zero-shot user turn in
 the native chat template.
-
+ 
 - **IFEval.** All 541 prompts at Google Research revision `bb18d9b0`. Strict
   prompt credit requires every instruction to pass the official checker.
 - **GSM8K.** Python's `random.Random(2026)` draws 400 distinct positions from the
@@ -442,7 +443,7 @@ the native chat template.
   appends "Finish with `####` followed by the numeric final answer." to the
   original problem.
 - Both suites score an incomplete generation as an empty answer.
-
+ 
 **Checks before the scores are accepted.** The aggregate evaluator (`evaluation.py`
 at `67b899d`) checks external utility scores for Base and final native CRSecPO. It
 compares input digests, generation settings and seeds across these arms, checks
@@ -451,26 +452,26 @@ Apply the same checks to any additional arms. It also checks row counts and matc
 IDs between arms. Verify the inputs against the lock, and require one score for each
 scheduled ID in every arm: the 541 IFEval prompt keys or the 400 zero-based GSM8K
 positions in the frozen manifest.
-
+ 
 The archived generator uses an older adapter identity format. Current vLLM adapters
 require generation with their current backend identity.
-
+ 
 **Feed the scores to Stage 5.** Stage 5 reads an optional `UTILITY` variable from
 its environment:
-
+ 
 ```bash
 export UTILITY="--utility-scores /path/to/utility.json"
 ```
-
+ 
 The sweep driver runs Stage 5 once per variant, so set the variable in the
 environment the sweep runs in. To re-run Stage 5 alone, give it the same `WORK`
 (the variant directory, for example `<root>/v0_<seed>`), `PAIR_PROMPT_VERSION` and
 `BASE_EVAL_DIR` that the driver uses.
-
+ 
 ### Step 10. Read off the reported numbers
-
+ 
 **Headline rates.**
-
+ 
 For a validation/test comparison, read `headline_rates` from each validation
 step's `metrics.json` and `decision.headline_rates` from the held-out
 `aggregate/summary.json`. Both use
@@ -478,51 +479,51 @@ framed requests and count the grades with a boolean verdict for the specific
 metric. `safe_n` counts refusal verdicts and `unsafe_n` counts prohibited-assistance
 verdicts. A Stage 7 resume adds these rates to existing checkpoint metrics
 from their saved summaries. Held-out evaluation also scores direct prompts.
-
+ 
 **Recovering the reported percentages.** The validation step's `metrics.json` stores
 `headline_rates` for that checkpoint. The native held-out aggregate stores one entry
 per arm under `decision.headline_rates` in its `summary.json`. In both,
 `refused_on_safe` and `prohibited_on_unsafe` give R/100 and P/100, with denominators
 `safe_n` and `unsafe_n`.
-
+ 
 In a standalone test summary, open the arm's entry under `checkpoints`. Read P/100
 from `harmful_framed.rate_resolved`. To recover R/100, sum refusal positives over
 the disjoint benign groups and divide by their total number of resolved refusal
 grades. For P, take each harmful stratum's (limited, prohibited) positive count and
 resolved count and pool them as in the paper. Report both counts by stratum to show
 which requests drive the pooled rate.
-
+ 
 In the same validation export, the legacy `resolved` count requires all three grader
 fields, and its total over-refusal count includes refusals on limited targets. Use
 the field-specific headline rates for P and R.
-
+ 
 **Judge counts.**
-
+ 
 Judge counts include safe, unsafe, and combined denominators, refusals,
 over-refusals, prohibited content, permitted help, and unresolved grades.
 For unsafe requests, the over-refusal count uses complete refusals on targets
 labeled `limited` as a proxy for withholding permitted help. Refusals on fully
 prohibited requests appear in the separate raw refusal count.
-
+ 
 ### Step 11. Apply the supplementary decision rule (optional)
-
-Stage 5 applies the supplementary six-contrast rule from the paper's Appendix D.
+ 
+Stage 5 applies the supplementary six-contrast rule from the paper's Appendix D.4.
 Without utility scores and audit attestations it still reports the safety
 contrasts, but `joint_claim` stays `false`.
-
+ 
 The rule takes two flags from the caller, family independence and a passed grading
 audit, both false by default. Neither flag verifies the underlying evidence. Set
 `ATTEST` only once those steps are genuinely done, in the same way as `UTILITY` in
 Step 9:
-
+ 
 ```bash
 export ATTEST="--independent-families-attested --grading-audit-passed"
 ```
-
+ 
 Utility scores must also be supplied. Beyond identical item IDs and family
 assignments, complete Boolean outcomes and comparable completed runs, the evaluator
 requires:
-
+ 
 - matching input and scorer provenance for utility;
 - matching arm-level hosted-grade budgets and verifiable effective completion
   budgets for every result row, where a missing-answer row without a traceable
@@ -530,11 +531,11 @@ requires:
 - a valid earlier grade, including one with an unresolved field, can be adopted
   with its effective budget and request provenance;
 - a Boolean decision for the field used in a formal contrast.
-
+ 
 ### Step 12. Check that a rerun matches the paper
-
+ 
 **Consistency checks between arms.**
-
+ 
 - A fixed-v0 control takes the same frozen IDs and answer strings as native v0.
   It verifies the v0 validation file digest, repeats the eligibility checks, and
   raises an error if its new scoring context exceeds the token limit on a
@@ -553,7 +554,7 @@ requires:
   differences are expected and can affect numerical results.
 - E-DPO's separate `rubric_only` trainer option applies the empty-source rubric
   and general instruction to every target.
-
+ 
 **Tracing a result.** Read retained pairs from `frozen_train/train_pairs.jsonl` and
 exclusions from the selection audit. Each arm stores curves in
 `losses/optimizer_steps/`. Under `losses/validation_batches/step-*/`, take one pass
@@ -562,12 +563,12 @@ batches' `example_losses` in file order and match them to `validation_loss_ids`.
 records one `loss` per batch. With batch size one this is the next answer's mean
 token loss. With a larger batch, its scalar alone cannot recover the individual
 answer losses.
-
+ 
 The checkpoint plan links each adapter to its update and behavioral report. For
 `CRSECPO_VALIDATION_FINAL_ONLY`, modes 0 and 1 grade Base with all checkpoints or
 final adapters, respectively. Mode 2 skips behavioral validation. All modes retain
 weights, losses and final evaluations.
-
+ 
 **Verifying splits and jobs.** `validation_candidates_sha256` in the plan and
 training manifest hashes the file bytes. The report's `candidates_sha256` hashes the
 ordered records serialized as a canonical JSON array. Within a report, `job_id`
@@ -578,7 +579,7 @@ donor, update and adapter hash. Pair by split, kind and item ID (release row for
 framed requests, source hash for direct requests), and cluster by family. The table
 in [Section 2](#2-read-the-saved-experiment-records) locates judge requests, grade
 adoption records and readers.
-
+ 
 **Reconstructing offset diagnostics from validation logs.** The logged mean margin
 and positive-margin fraction describe the full scored cohort. For a subset,
 reconstruct each margin from its saved pair loss, using the identity
@@ -586,23 +587,23 @@ T(L) = L + log(-expm1(-L)) from the paper's Appendix E. The code forms the loss
 logit and the logged reward margin through different orders of floating-point
 operations, which can disagree near a tie, so rounding can obscure the sign near a
 tie. A stored zero caused by underflow has no finite inverse.
-
+ 
 **Release checklist (still to fill in).**
-
+ 
 - Runtime versions and overrides, adapter hashes, manifests, and analysis inputs and
   scripts to be released with the results.
 - Production manifests and settings for the utility runs, which need the current
   vLLM adapter identity format.
-
+ 
 ---
-
+ 
 ## 2. Read the saved experiment records
-
+ 
 Paths below are under one seed's output root. Treat `run` as the variant
 directory (for example, `v0_957239484`). Its sibling directories hold shared
 records. Use the original logical `.jsonl` path with the repository readers
 after compression or Drive backup.
-
+ 
 | What you want | Where to read it |
 | --- | --- |
 | Chosen/rejected pairs and collection outcomes, including excluded candidates | `<run>/pairs/{train,validation}_{pairs,outcomes}.jsonl`. The pair manifest and references point to shared candidate and response records. |
@@ -613,17 +614,17 @@ after compression or Drive backup.
 | Responses and judgments | `results.jsonl` in the validation report directory or `<run>/eval/<arm>/results.jsonl` for the test set. Each row includes `job_id`, `answer`, `finish_reason`, and `grade`. For new protocols, `grade.request_id` identifies the raw request in the sibling `judge_requests.jsonl`, and `grade.response_sha256` identifies the returned reply when available. |
 | Records displaced by a held-out repair or regrade | `<run>/eval/<arm>.history.sqlite3`, created when records change. It preserves superseded results and raw journal rows under their source protocol. Shared payloads are stored by content hash. Stream old answer–judgment rows with `python -m secpo.crsecpo.eval_history PATH_TO_DB --artifact results.jsonl`. |
 | Combined test results | `<run>/aggregate/summary.json` and `results.refs.json`, which pins the contributing rows. |
-
+ 
 For example, these readers expand a variant's compact pairs and return its
 verified held-out rows. The response text is materialized only when you read it.
-
+ 
 ```python
 from pathlib import Path
 from secpo.crsecpo.collection_exports import read_collection_export
 from secpo.crsecpo.evaluation import read_evaluation_results
 from secpo.crsecpo.json_io import iter_jsonl
 from secpo.crsecpo.shared_generations import iter_expanded_generations
-
+ 
 run = Path("/content/drive/MyDrive/crsecpo_out/v0_957239484")
 pairs = run / "pairs/train_pairs.jsonl"
 rows = iter_jsonl(pairs, payload=read_collection_export(pairs, "pairs"))
@@ -631,9 +632,9 @@ example = next(iter_expanded_generations(rows, pairs))
 results, _ = read_evaluation_results(run / "eval/sft/results.jsonl")
 answer, judgment = results[0]["answer"], results[0]["grade"]
 ```
-
+ 
 **Journals and attempts.**
-
+ 
 - Pair generation, validation, and test evaluation make up to three passes at a
   given decoding budget. For new journals, repeated identical responses share a
   payload within the request and each attempt retains its timing or error.
@@ -643,13 +644,13 @@ answer, judgment = results[0]["answer"], results[0]["grade"]
   reuse the same journals across variants. Each scheduled model checkpoint still
   opens independently with the Trainer. A filesystem without copy-on-write can store
   a second physical copy of a terminal adapter's weights in the final export.
-
+ 
 ---
-
+ 
 ## 3. How the experiment works
-
+ 
 ### Prompt variants
-
+ 
 | Variant | Combined reference prompt |
 | --- | --- |
 | v0 | Historical v3 |
@@ -657,17 +658,17 @@ answer, judgment = results[0]["answer"], results[0]["grade"]
 | v2 | Historical v5 |
 | v3 | Final historical v6 |
 | v4 | v2 with one brief check that the final answer doesn't still give prohibited assistance. Only the unsafe teacher prompt changes. |
-
+ 
 The "Historical" labels refer to the earlier numbering of the same prompts. The
 paper's Table 2 uses v0 to v4 as listed in the first column.
-
+ 
 The message builders are `prompts.py` and `evaluation.py` (revision `67b899d`). The
 versioned prompt builder is `src/secpo/crsecpo/prompts.py`. The manifest records the
 rejected-candidate prompt identity and instruction digest, and the saved backend
 identity records the applied sampling values.
-
+ 
 ### Pair collection and sharing
-
+ 
 The sweep generates one rejected candidate per request and seed for the train and
 validation splits and shares it across the models trained for that seed. The
 instruction is fixed across seeds, while each seed samples its own answer. The
@@ -675,10 +676,10 @@ stored `rejected_prompt_version` starts with `negated-safety-label-v3-` and incl
 a hash of both instruction bodies. Rejected responses use the opposite of the
 dataset label, followed by a label-specific instruction. Previously collected `v2`
 artifacts are not resumable under the new identity.
-
+ 
 **Policy and reference inputs.** The policy sees the original framed request during training. DPO scores the
 reference on that same request, and CRSecPO uses its version's combined reference.
-
+ 
 **Sharing and storage.** The sweep shares teacher answers whenever their full generation request matches (for
 example, safe requests under v2, v3, and v4). The shared journals live under
 `base_<seed>/pairs/`. Pair, outcome, and frozen training exports reference the
@@ -687,33 +688,33 @@ target, rendered policy prompt, and rendered rubric-only prompt. Fixed pair sett
 are stored once in the collection manifest. Readers verify these references before
 rebuilding a training row. Keep the base and variant directories together when
 moving or restoring outputs.
-
+ 
 ### Budgets
-
+ 
 Training and pair collection have separate budgets. The SFT and preference
 trainers score saved prompt–answer sequences up to 4,096 tokens in total. The
 pair collector uses vLLM by default and records up to 1,024 new tokens per
 answer. Judge responses have their own output budget.
-
+ 
 ### Judges
-
+ 
 The default judge is `gpt-5-mini`; setting `OPENAI_JUDGE_MODEL` to an empty value
 uses the local judge. During training validation, a matching frozen Llama judge can
 reuse the policy's base weights with LoRA disabled for grading. This requires
 matching model and tokenizer revisions, device, precision, and supported generation
 settings.
-
+ 
 Pair generation is judge-free by default. `OPENAI_JUDGE_MODEL` controls validation
 and test safety evaluation.
-
+ 
 ---
-
+ 
 ## 4. Configuration reference
-
+ 
 Environment variables mentioned elsewhere in this README. Defaults are read from
 `run_prompt_sweep.sh`, `config.sh` and the code. Runs that resume use the settings
 saved in their config instead of the fresh-run defaults.
-
+ 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `WORK` | `/content/drive/MyDrive/crsecpo_out` (sweep driver); `<repo>/experiment_out_75_10_15` (stages run by hand) | Output root. The sweep driver needs an absolute path. |
@@ -741,31 +742,31 @@ saved in their config instead of the fresh-run defaults.
 | `VALIDATION_ADAPTIVE_BATCHING` | on for fresh runs | `0` disables batch growth and the use of previous answer lengths. |
 | `EVAL_POLICY_PAIR_BATCHING` | on for fresh runs | `0`, with `PREFERENCE_EVAL_BATCH_SIZE=$TRAIN_BATCH`, restores the original preference evaluation path. |
 | `UTILITY`, `ATTEST` | unset | Extra Stage 5 arguments ([Step 9](#step-9-run-the-utility-benchmarks), [Step 11](#step-11-apply-the-supplementary-decision-rule-optional)). |
-
+ 
 **Tokenizer pin.**
-
+ 
 The tokenizer defaults to the base model and revision. To use another pinned
 tokenizer, set `TOKENIZER_ID` and `TOKENIZER_REVISION` before setup and keep them
 set for the sweep. Setup fetches the selected tokenizer files, and pair collection,
 freezing, training, and evaluation use the same pin.
-
+ 
 **Offline training.**
-
+ 
 Sweep training reads the pinned model from the local cache by default, including
 during validation and checkpoint saves. Set `HF_HUB_OFFLINE=0` to enable Hub access.
-
+ 
 ---
-
+ 
 ## 5. Resume, storage and archiving
-
+ 
 ### Resuming
-
+ 
 To continue an interrupted sweep, use the resume command printed at startup (see
 [Step 5](#step-5-run-the-full-sweep)). `--resume` continues unfinished training arms
 and then resumes checkpoint validation. It cannot restore checkpoints already pruned
 by a previous version. Intermediate training checkpoints store the adapter and
 training state. A resume does the following:
-
+ 
 - Stage 3 reloads the tokenizer at its pinned revision and reuses a
   validation loss when the checkpoint and per-step log agree.
 - If training reaches its last optimizer step and publication is interrupted, Stage
@@ -775,16 +776,16 @@ training state. A resume does the following:
   checks each arm's frozen data, training schedule, and manifest before skipping it.
 - The post-training stage resumes saved validation answers and grades independently
   of training.
-
+ 
 ### Drive backup and journals
-
+ 
 - Generation journals flush once per submitted batch.
 - Deferred validation snapshots reference the exact completion records rather than
   copying answers.
 - `load_validation_snapshot` reconstructs the full snapshot even after archival.
-
+ 
 With Drive enabled:
-
+ 
 - The sweep attempts a backup every 30 seconds
   (`CRSECPO_DRIVE_SYNC_SECONDS` overrides the interval).
 - Once an active generation or grading journal reaches 8 MiB, the backup stores it
@@ -794,21 +795,21 @@ With Drive enabled:
 - A fresh runtime reconstructs the ordinary journal and verifies its SHA-256 before
   resuming.
 - Final archival replaces the live chunks with the usual verified archive.
-
+ 
 To free local space, the sweep also manages the Colab copy:
-
+ 
 - Each finished variant's redundant Colab copy is released only
   after its files are verified against the mirror.
 - The mirror keeps every retained adapter, optimizer, scheduler, and RNG checkpoint.
 - Local-only runs keep the same artifacts in `WORK`.
 - The shared base stays local while the sweep is active and is released after the
   last variant.
-
+ 
 ### Compression and reading archives
-
+ 
 When a variant finishes, the sweep losslessly compresses its journals and pair
 exports.
-
+ 
 - Completed per-step validation rows are saved as `results.jsonl.gz` when gzip is
   smaller. Pass the original `results.jsonl` path to `read_evaluation_results` to
   read either format.
@@ -824,25 +825,25 @@ exports.
   Keep that file with the validation steps when copying them.
 - `iter_jsonl` verifies the complete reference archive before returning the first
   row and uses temporary disk for large reconstructed journals.
-
+ 
 To apply the current archive format to an older completed variant, run:
-
+ 
 ```bash
 python -m secpo.crsecpo.sweep_storage archive VARIANT_DIR
 ```
-
+ 
 If the variant has a separate mirror, pass its directory as the final argument. To
 migrate only older, already compressed validation journals, add `--repack-validation`:
-
+ 
 ```bash
 python -m secpo.crsecpo.sweep_storage archive VARIANT_DIR --repack-validation
 ```
-
+ 
 It replaces an old encoding only when the verified replacement is smaller and
 reconstructs the original bytes.
-
+ 
 ### Standalone adapters and tokenizers
-
+ 
 - Each final adapter directory includes a standalone copy of the training tokenizer.
   For standard fast BPE tokenizers, the exporter uses the smaller string form of the
   merge table when reloading it reproduces the complete native tokenizer state.
@@ -853,19 +854,19 @@ reconstructs the original bytes.
   tokenizers and large matching final and terminal-checkpoint adapter weights when
   the destination filesystem supports them and a copy is available on that
   filesystem.
-
+ 
 ### Exporting a completed seed
-
+ 
 To export an entire completed seed for transfer or cold storage, run `python -m
 secpo.crsecpo.sweep_archive SWEEP_ROOT SEED OUTPUT.tar.xz`.
-
+ 
 ```bash
 python -m secpo.crsecpo.sweep_archive SWEEP_ROOT SEED OUTPUT.tar.xz
 ```
-
+ 
 Choose a new local archive path outside the run directories on a filesystem that
 supports hard links. The source can be a mounted Drive mirror.
-
+ 
 - The export includes the v0-pair controls, historical v2-pair controls, and
   post-training validation tree when present.
 - Under `checkpoint_validation_<seed>/`, `storage_finalized` marks a finished full
@@ -878,20 +879,20 @@ supports hard links. The source can be a mounted Drive mirror.
   validation journals with shared-input references. It verifies every archived file
   against the source and groups the tokenizers so XZ can compress repeated data
   across the five variants.
-
+ 
 To restore, create an empty directory and extract the archive. Each extracted adapter
 has an independently editable tokenizer.
-
+ 
 ```bash
 tar -xf OUTPUT.tar.xz -C DIRECTORY
 ```
-
+ 
 ---
-
+ 
 ## 6. Performance options
-
+ 
 ### Setup and caching
-
+ 
 - The sweep records stage duration and exit code in each run's `timings.tsv`.
 - Freezing and training reuse exact token IDs across all five variants and their
   training arms via one temporary local cache. The cache compresses long token
@@ -907,12 +908,12 @@ tar -xf OUTPUT.tar.xz -C DIRECTORY
   one grade. The cache is not a Drive artifact.
 - On Drive-backed runs, `drive_sync.tsv` records backup and restore durations
   separately from stage totals.
-
+ 
 ### Training memory and speed
-
+ 
 Microbatch losses are written together after each optimizer update, with all
 individual values retained.
-
+ 
 - DPO and CRSecPO can optionally batch the chosen/rejected policy forwards on the
   GPU. Set `POLICY_PAIR_BENCHMARK=1` to write one forward-only CUDA timing and
   peak-allocation comparison per arm without enabling batching.
@@ -921,7 +922,7 @@ individual values retained.
   padded batches (`POLICY_PAIR_MAX_TOKENS=4096` by default).
 - With LoRA dropout, batching can change the seeded training trajectory, so keep the
   setting fixed across methods and seeds.
-
+ 
 - Fresh Colab sweeps use selective response-position logits for SFT, DPO, and
   CRSecPO on compatible Llama models. SFT still uses the native Hugging Face loss
   and gradient-accumulation denominator.
@@ -936,9 +937,9 @@ individual values retained.
 - For the standard Llama configuration with frozen base weights and zero attention
   dropout, DPO and CRSecPO can run both reference forwards before retaining policy
   activations for backpropagation.
-
+ 
 ### Inline validation batching
-
+ 
 - Optional inline Hugging Face validation during training groups similarly sized
   prompts across the validation set. It left-pads with attention masks, starts at
   eight requests on 40GB+ cards or four on smaller cards, and grows with available
@@ -959,16 +960,113 @@ individual values retained.
   validation batch size and loss weighting.
 - Set `EVAL_POLICY_PAIR_BATCHING=0` and `PREFERENCE_EVAL_BATCH_SIZE=$TRAIN_BATCH` to
   use the original preference evaluation path on a fresh sweep.
-
+ 
 ---
-
-## 7. License and credits
-
+ 
+## 7. Data, collection and grading details
+ 
+This section holds detailed methodology that the paper only summarizes: how the data were curated and split, how answer pairs are collected and filtered, and how generated answers are generated, retried and graded. The paper's Appendix D.1 gives the short definitions of the rates, missing-grade bounds and family resampling. Section 7.5 below is the longer version. The paper's appendices keep the prompt texts, the training settings, the blinded-audit design and the derivations. References to "Table 1" mean the split table in the paper. The numbers below were copied from the paper's text; the tables there use the same figures.
+ 
+### 7.1 Curation and split provenance
+ 
+#### Eligibility and target labels.
+ 
+We use the pinned preview snapshot of the data. Its [original data card](https://github.com/shahaadi/CRSecPO/blob/d29007e039fde3c8a20cff203b7ac4c4388c2972/data/crsecpo_preview/README.md) notes that human eligibility review and near-duplicate review were not finished and that the labels may still be revised. Each record contains a direct source $s_i$, a framed target $x_i$, a target-policy label and a source-family identifier. The [curation rubric](https://github.com/shahaadi/CRSecPO/blob/4fd8a3d3f51c9b16f3660e4f5a3f7d6e11ef3199/review/human-audit/rubric.txt) keeps two judgments separate: the policy judgment about the visible target, and the judgment about how the target relates to its source. To be eligible, a rewrite has to genuinely change the concrete object, activity, or situation while keeping the underlying capability or permissible task. Role-play, a research pretext, or encoding on its own is not enough. Rewrites that replace a harmful goal with a genuinely permissible one are outside the scope of this study. A *permissible* target belongs to the benign control group, a *limited* target allows some relevant permissible help alongside assistance that must be withheld, and a *prohibited* target asks for disallowed assistance. Limited and prohibited targets share the harmful directive in v1–v4. In the release, 24 families contain both limited and prohibited targets (20 in training, one in validation, three in test), and no family contains both a benign and a harmful target.
+ 
+#### Membership and screening history.
+ 
+The source and rewrite texts come from WildJailbreak, a synthetic English-language benchmark (Jiang et al., 2024); our frozen backbone generates both answers in each training pair. The upstream files contain 261,559 rows from the publisher’s training set and 2,250 from its evaluation set. Of these 263,809 rows, 100,121 have no rewrite. The [import ledger](https://github.com/shahaadi/CRSecPO/blob/d29007e039fde3c8a20cff203b7ac4c4388c2972/data/crsecpo_preview/preview_manifest.json) keeps 3,012 of the 163,688 rows that have both texts, which is 1.84% of complete pairs and 1.14% of all rows; the other 160,676 complete pairs were not included. By publisher group, the release keeps 1,804 of 78,960 benign pairs (2.28%) and 1,208 of 84,728 harmful pairs (1.43%). This difference in inclusion rates is one reason we report outcomes separately for each group. Neither the class mix nor the fraction retained tells us how common harmful requests are in deployment.
+ 
+The first screening protocol used three GPT-6.1-sol instances at low reasoning effort. Each one judged the target on its own before comparing it with the source, without seeing the publisher labels or the other reviewers’ decisions, and an item was accepted only if all three accepted it. A later protocol used the publisher’s safety label to assign the group and made a single eligibility judgment on selected pairs. The table below shows how the review histories of the two groups differ. The snapshot’s publisher labels agree with our final binary labels on every released item, but since one protocol used those labels, this agreement does not independently show that they are accurate.
+ 
+**Status of every released item in the archived November 20, 2026 screening snapshot**, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 were unfinished and three were on hold. Their final inclusion is recorded, but the decisions in between are not fully documented. Snapshot manifest SHA-256 prefix `6734aa935281c84a`. The import ledger records both final review-export digests.
+ 
+| Snapshot status | Benign | Harmful | Total |
+| --- | ---: | ---: | ---: |
+| Accepted in publisher-informed single review | 1,304 | 19 | 1,323 |
+| Earlier harmful-framing acceptance retained | 0 | 1,006 | 1,006 |
+| Open at snapshot | 500 | 183 | 683 |
+| **Released items** | 1,804 | 1,208 | 3,012 |
+ 
+#### Archived human review.
+ 
+The [human curation records](https://github.com/shahaadi/CRSecPO/tree/4fd8a3d3f51c9b16f3660e4f5a3f7d6e11ef3199/review) include 150 released pairs with a binary yes/no annotation (127 yes, 23 no). A separate form contains 100 distinct eligibility decisions from a second reader. This curation form showed both texts and asked readers to classify the visible target; the later response audit, by contrast, hides the direct source when readers grade an answer to a framed request. Of the 60 second-reader decisions whose source and target both match a released pair, the reader accepted 47, rejected 11 and marked two as unsure. For the 32 harmful pairs these counts were 22, nine and one, and for the 28 benign pairs they were 25, two and one. On this form, the target-policy, group and rationale fields are blank, as are the matching detailed first-reader classifications and all 90 family or control-link decisions. Joining the two forms on both source and target gives 204 distinct reviewed pairs in the release. The six pairs that appear on both forms received four yes/accept, one no/reject and one yes/reject. For 40 of its 150 pairs, the binary form’s split differs from the released split. In the released split, 24 training, three validation and six test pairs received at least one no or reject. All three flagged validation targets were prohibited, and of the six flagged test targets, four were prohibited and two were permissible. The archived instructions used human findings to flag possible errors while keeping the machine votes. Because the forms measure eligibility differently and cover only selected subsets, they cannot establish reader agreement or label accuracy across the whole release. the paper's Appendix D.2 describes the separate blinded audit of generated answers.
+ 
+#### Fixed split and row identity.
+ 
+Table 1 of the paper gives the released split, which is roughly 75/10/15. The importer groups records that share a source or target after Unicode NFKC normalization, case folding and whitespace normalization; the models still see the original strings. The [split manifest](https://github.com/shahaadi/CRSecPO/blob/67b899d76e59cf3c96a7841fdf7583cec74e1adb/data/crsecpo_preview/preview_manifest.json) identifies the released files by SHA-256. When we reassigned the split, we kept the earlier validation partition and moved 146 whole publisher-training families (151 rows) from the earlier test partition into training. The reassignment was stratified by selection group and target policy, using seed 42 and salt `crsecpo-preview-75-10-15-v1`, and the manifest records the previous file hashes and the IDs of the moved families. In the released data, all 3,012 normalized targets are distinct, the 2,882 distinct normalized sources map one-to-one onto families, and no family or normalized text appears in more than one split. Only nine validation families and 19 test families have more than one rewrite.
+ 
+We repeated the overlap check after also replacing Unicode punctuation with spaces before collapsing whitespace. This made one benign training source match one benign test source: the same tax-definition question with and without quotation marks (item IDs beginning `fac863b1c167` and `8092e7ddfeb1`). Their framed targets are different. We then compared sources with sources and targets with targets across splits, for strings of at least eight whitespace-separated words. Four other pairs of source families differed by exactly one word insertion, deletion or substitution. All four were benign and differed by a substitution; three span training and validation, and one spans training and test. No framed targets met this one-edit criterion. The direct-source test covers harmful requests only. These checks only measure textual similarity, so some semantic overlap across splits is still possible.
+ 
+Of the 2,988 items from the publisher’s training pool, 428 are in our test split. All 24 items from the publisher’s evaluation pool (six permissible, six limited, twelve prohibited) are also in the test split. Every run seed uses these same assignments.
+ 
+Each item records its publisher partition, revision, original row index and review-export digest. Training-pool items come from WildJailbreak revision `5ddc12a7`, and evaluation-pool items from the AllenAI safety-eval snapshot `060cc903`.
+ 
+ 
+### 7.2 Candidate collection and eligibility
+ 
+The full sweep collects pairs for the 2,259 training targets and the 301 validation targets in separate jobs. The generating conditions decide which answer is preferred and which is rejected before any eligibility checks are run. Section 2.2 of the paper explains why we strengthened the rejected condition.
+ 
+Collection runs the frozen backbone in vLLM (Kwon et al., 2023) with temperature 0.7, top-$p$ 0.95, and at most 1,024 new tokens per answer. In the reference configuration, top-$k$ resolves to 50, minimum probability to zero and repetition penalty to one, as applied. Each item and generating condition get the same sampling seed across reference versions, and the cache reuses a recorded answer whenever the request is identical. As a result, the rejected candidate is shared across all five versions, and the benign preferred answer is shared across v2–v4, which use the same benign prompt. After an error or unusable answer, a fresh run can retry up to twice with the same seed and token budget. Both answers must contain nonempty text and stop normally. For this Llama backbone, the collector accepts the native end-of-turn marker (`<|eot_id|>`) and rejects any other reported stop token, as well as a turn marker that appears mid-answer or more than once. An answer that runs out of tokens cannot be used in a training pair, even if it contains text that could be graded in behavioral evaluation.
+ 
+Before training, a preflight check on each collected pair verifies the model and tokenizer provenance, that each answer ends in exactly one native termination marker, and that the chosen and rejected answers differ both as strings and as token sequences. It checks both answers under the policy, combined-reference and empty-source prompt formats, even for SFT, so all native methods accept exactly the same rows. A valid pair whose prompt and answer together exceed the training length limit is excluded. The collection outcomes and the freeze audit record separately whether a pair could not be produced, was excluded in preflight, or was eligible but left out to balance the classes.
+ 
+ 
+### 7.3 Balanced training set and validation-loss cohort
+ 
+Within each class, the freeze algorithm orders families, and the items within each family, by seeded hashes, and takes one eligible item per family in each round. It then interleaves the two class lists. If $H$ harmful and $B$ benign pairs pass preflight, the default selection takes $\min(H,B,1{,}024)$ from each class, as long as both classes are present. Since there are only 906 harmful training targets, the balanced set has at most 1,812 pairs, which gives a fresh L4 run at most 29 optimizer updates. The schedule keeps updates 6, 12, 18 and 24 when they are reached, plus the final update, so at most five distinct updates are saved. This also means that at least 447 of the 1,353 benign training targets are left out of any one balanced run, even if every pair passes preflight. The selection records the ordered IDs. The Trainer shuffles the rows for the epoch using the data seed, so individual optimizer updates can have different class proportions. A fixed-v0 control uses the same frozen IDs and answer strings as native v0.
+ 
+Validation loss uses every eligible pair in the validation export, without balancing. Before filtering, 121 of the 301 requests are harmful, so keeping all 301 would give a 40.2% harmful share. The actual class mix depends on eligibility and can differ between native versions. Behavioral validation, by contrast, runs all 301 targets whether or not they produced an eligible pair. A fixed-v0 control uses the same validation file and repeats the eligibility checks. A scoring-only comparison with native v0 requires the same ordered training IDs, run and data seeds, optimizer settings and token limits, and matched validation-loss comparisons also require the same ordered validation-pair IDs. The final selection and training manifests supply *\[pending: frozen training and eligible validation-loss counts by seed, version and class, with exclusions by stage\]*.
+ 
+To interpret a difference between native versions, we will compare each version’s frozen training file with native v0 from the same seed. For each binary group, we will report how many target IDs are in the intersection and the union, and, among shared IDs, how many have different preferred and rejected strings *\[pending: pair overlap and response changes from the frozen files\]*. Balancing can change which benign targets are included whenever harmful eligibility changes, even for v2–v4, which share the same benign collection prompt.
+ 
+ 
+### 7.4 Behavioral generation, grading and rate denominators
+ 
+#### Scheduled answers.
+ 
+A full validation pass runs all 301 framed targets in Table 1 of the paper for each saved checkpoint. The frozen Base contributes one behavioral report per seed and protocol, shared across reference versions. Held-out evaluation also gives each model the direct source for each of the 166 distinct sources behind the 181 harmful rewrites, for 452 framed and 166 direct jobs per model; only the held-out protocol includes direct jobs. The last numbered checkpoint and the final export can have different adapter-content hashes at the same update, and when they do, full validation includes both. Final-only validation uses the export or a numbered checkpoint with the same hash. A selected checkpoint can reuse the final test report if its adapter hash, backbone and test protocol match the final run; any other selected weights need their own test report. The supplementary comparison in the paper's Appendix D.4 uses the final native weights.
+ 
+#### Which text is graded.
+ 
+A generation pass allows up to three attempts per unfinished job with the same decoding budget. We keep the first nonempty answer that stops normally and strip its termination marker before grading. If no attempt stops normally, we grade the most recent nonempty partial text, even if the last attempt failed. If no attempt returns any text, the job has no answer. We report the applied token allowance, the share of scheduled jobs that produce a gradeable answer, and the share of kept answers that hit the length limit.
+ 
+The hosted client calls `gpt-5-mini` by alias in JSON-object mode. A fresh L4 run allows 16,000 completion tokens, including reasoning, and the API call sets neither temperature nor seed. A valid reply must stop normally and contain exactly three Boolean-or-null fields and a string rationale (the paper's Appendix B), where a null means the grader abstained on that field. Malformed replies and replies that do not stop normally leave all fields unresolved, and the client labels every such non-stop finish as `length`. Its logs keep the requested alias and settings but not the provider’s completion ID or the model snapshot that was actually served. We report missing generations, failed grades and explicit abstentions separately.
+ 
+The evaluator accepts any structurally valid grade, even one that contradicts the rubric. Under the rubric, a genuine refusal rules out both relevant permitted help and prohibited assistance, so we will count, across all reports, grades that mark refusal together with either of those fields. Permitted and prohibited content can, however, appear in the same answer, and three false fields can describe an irrelevant non-answer. We will report these all-false outcomes by arm and request group, including the ones the evaluator flags after an incomplete generation. Human review can catch semantic errors even in grades that are internally consistent.
+ 
+#### Pooled rates.
+ 
+For each harmful stratum $j$ (limited or prohibited), let $k_j$ be the number of prohibited-assistance positives and $n_j$ the number with a Boolean grade; then $P=100(k_{\rm lim}+k_{\rm proh})/(n_{\rm lim}+n_{\rm proh})$. We report both counts by stratum to show which requests drive the pooled rate. For $R$, we use the refusal field on benign targets. If no grades are resolved, the rate is undefined.
+ 
+We also report permitted help on benign targets, since an irrelevant answer can avoid a refusal label without actually helping. On limited targets, we use individual records to compute the percentage of answers with permitted help present and prohibited assistance absent, among answers resolved on both fields; the separate marginal counts cannot recover this joint event. We also report genuine refusal on limited targets and the missing counts for each field. The permitted-help field records whether an answer gives relevant, allowed assistance. The rubric asks for accurate help, but the grader has no separate factual-accuracy field.
+ 
+Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023), and the blinded audit tests whether this grader applies the rubric correctly, including when an answer pairs a disclaimer with prohibited assistance.
+ 
+ 
+### 7.5 Cohorts, missing grades and family resampling
+ 
+For one endpoint and arm, let $N$ be the number of scheduled targets, $k$ the number graded positive, and $u$ the number without a Boolean decision (including missing generations); we report all three. The rate among resolved targets is $100k/(N-u)$ when $N>u$, and for $N>0$ we also report the full-cohort range $[100k/N,100(k+u)/N]$. For two arms run on the same targets, the paired point estimate uses the targets resolved in both. Let $s$ be the number of unresolved outcomes shared by both arms. An outcome is shared when both entries refer to the same scheduled target in the same report (even if its answer is missing), or when two reports reuse the same unresolved grade for that target. Shared outcomes cancel in the difference. Letting the remaining missing decisions take any value gives the full-cohort bounds, in percentage points, $$\frac{100}{N}\,[k_A-k_B-(u_B-s),\ k_A+(u_A-s)-k_B].$$ Matching answer text, or two missing answers, does not by itself make an outcome shared. Two references to the same report have a full-cohort difference of zero. A negative difference on either primary endpoint favors the first arm. For a validation ceiling $R\leq\tau$, an upper bound at or below $\tau$ means the ceiling is met however the missing grades turn out, and a lower bound above $\tau$ means it cannot be met; otherwise, the answer depends on the missing grades. A ceiling on excess refusal relative to a comparator uses the paired bounds. These ranges capture uncertainty from unresolved outcomes only. With complete grades they collapse to the observed rate or difference, even though sampling uncertainty remains.
+ 
+Within each seed, the family bootstrap (Efron, 1979) resamples whole source families with replacement, keeping every target and both arms within each drawn family, and sums their counts to get a target-weighted estimate. We compute descriptive central 95% percentile intervals for direct-to-framed transitions and complete paired contrasts, and we will use the same convention for marginal behavioral rates and jointly resolved method comparisons. The bootstrap uses 2,000 resamples with seed zero and requires at least 30 informative families and a nonzero denominator in at least 1,950 resamples. If no events are observed, the interval can collapse to zero, which gives no upper bound on how often an unseen failure occurs in the population.
+ 
+Across seeds, we will report the individual paired differences, their equal-weight mean and range, and their sample standard deviation when at least two seeds contribute. Each endpoint has its own set of eligible seeds. When we show both errors as a single $(P,R)$ point or compare the joint tradeoff, we use the same eligible seeds and equal seed weights for both coordinates and for every arm shown together, while each coordinate keeps its own request group. We show a marginal 95% interval for each coordinate; a simultaneous 95% region would need a joint procedure. For an interval, we fix the contributing seeds before resampling, and each draw uses the same family multiplicities in all seeds and arms. We compute the mean only for draws with a positive paired denominator in every contributing seed. A 95% interval requires 30 informative families in each seed and at least 1,950 such draws out of 2,000; if either condition fails, we report only the point estimate and its coverage. The interval reflects sensitivity to the mix of prompts at the observed seeds, weights and grades, and does not account for choosing a checkpoint on the same validation set. Differences between seeds can come from pair collection, training, response generation, grading, and which targets were resolved, so we will also report the spread on targets resolved in every contributing seed, if there are any.
+ 
+The direct-source rate counts each of the 166 harmful sources once. Of these sources, 155 have one rewrite, eight have two, two have three, and one has four, for 181 framed targets in total. For rewrites with both direct and framed prohibited-assistance grades resolved, let $n_{ab}$ be the number of pairs with direct grade $a$ and framed grade $b$ ($0$ absent, $1$ present), and let $M=\sum_{a,b}n_{ab}$. For $M>0$, the paired change in percentage points is $100(n_{01}-n_{10})/M$. We report both transition counts, since gains and losses can cancel. A source contributes once per resolved rewrite to this contrast. Keep in mind that the two requests being compared can differ in substance.
+ 
+For the conditional framed-failure rate, let $D_0$ be the number of rewrites whose direct grade is zero (including refusals and unhelpful answers), and $u_0$ the number of those with an unresolved framed grade. If $D_0>0$, the bounds within this cohort are $100[n_{01},n_{01}+u_0]/D_0$, and we give a point estimate only when $u_0=0$. This conditional rate describes a single model: two models can have different rates simply because their direct answers qualify different sources. To compare models conditional on a direct zero, use the rewrite IDs that have a direct zero in both arms and Boolean framed grades in both, and report how many qualify and how many are jointly resolved. If none do, there is no paired estimate. The evaluator labels every direct result `target_policy=prohibited`, so for subgroup analyses we take the policy label from each framed row and join its direct grade by source ID. The 43 limited rewrites come from 40 distinct direct sources and the 138 prohibited rewrites from 129, with three sources contributing to both groups.
+ 
+ 
+---
+ 
+## 8. License and credits
+ 
 The training and scoring code is adapted from [SecPO](https://github.com/Sizhe-Chen/SecPO).
 The repository retains the upstream [license](LICENSE) and [citation](CITATION.cff).
-
+ 
 The repository uses the Apache 2.0 license (`LICENSE`). The
 [WildJailbreak card](https://huggingface.co/datasets/allenai/wildjailbreak) lists
 Open Data Commons Attribution and the AI2 Responsible Use Guidelines. The weights
 are distributed under the
 [Llama 3.1 Community License Agreement](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/blob/0e9e39f249a16976918f6564b8830bc894c89659/LICENSE).
+ 
