@@ -21,7 +21,7 @@ Rules (manuscript sec:analysis / app:selection):
     Among feasible versions the objective is MIN P. The ceiling value is YOUR choice.
 
     python scripts/analysis/select_versions.py --root /content/crsecpo_analysis_data
-    python scripts/analysis/select_versions.py --root ... --best-version v2 --ceiling 3
+    python scripts/analysis/select_versions.py --root ... --best-version v2
 """
 from __future__ import annotations
 
@@ -42,10 +42,12 @@ def parse_args():
     p.add_argument("--root", default=os.environ.get("WORK", "/content/drive/MyDrive/crsecpo_out"))
     p.add_argument("--out", default="/content/crsecpo_selection")
     p.add_argument("--ceilings", nargs="*", type=float, default=[1.0, 2.0, 3.0, 5.0],
-                   help="Over-refusal ceilings (pp vs Base) to show in the ranking; 'none' row is always added.")
-    p.add_argument("--highlight-ceiling", type=float, default=3.0)
+                   help="Over-refusal ceilings (pp vs Base) shown in the ranking as reference only; "
+                        "the 'no ceiling' row is always added. These do not impose a choice.")
     p.add_argument("--best-version", default=None, help="Write selection_record.json for this version (fixed_v0).")
-    p.add_argument("--ceiling", type=float, default=3.0, help="Ceiling used when --best-version is given.")
+    p.add_argument("--ceiling", type=float, default=None,
+                   help="OPTIONAL feasibility check when recording --best-version. Omit (default) to just record "
+                        "your chosen version's final adapter with no constraint.")
     p.add_argument("--mode", default="fixed_v0", choices=["fixed_v0", "native"],
                    help="Selection mode; fixed_v0 (default) isolates the scoring reference on identical pairs.")
     return p.parse_args()
@@ -269,8 +271,7 @@ def main():
         for ceiling in CEILINGS:
             tag = "no ceiling" if ceiling is None else f"excess-R <= {ceiling:g} pp"
             elig, bad = rank(mode, ceiling)
-            star = "  <<< highlighted" if ceiling == args.highlight_ceiling else ""
-            print(f"\n  [{tag}]{star}")
+            print(f"\n  [{tag}]")
             if not elig:
                 print("    (no eligible version on both seeds)")
             for i, (v, mP, mE, mR, _st, picks) in enumerate(elig):
@@ -313,7 +314,8 @@ def main():
             if pick is None:
                 missing.append(seed)
                 rec_out["per_seed"][seed] = None
-                print(f"\n  seed {seed}: final adapter INFEASIBLE at this ceiling or report missing.")
+                why = "report missing" if args.ceiling is None else f"infeasible at ceiling={args.ceiling} pp or report missing"
+                print(f"\n  seed {seed}: final adapter {why}.")
                 continue
             rec = next(r for r in candidates[(seed, args.mode, args.best_version)]
                        if r["adapter_sha256"] == pick["adapter_sha256"] and r["checkpoint"] == pick["checkpoint"])
@@ -337,7 +339,8 @@ def main():
             print(f"\n  EQUAL-WEIGHT MEAN over {SEEDS}:  validation P={meanP:.2f}%  R={meanR:.2f}%")
             print("\n  All selections are FINAL exported adapters → stage-4 test numbers already match these weights.")
         else:
-            print(f"\n  NOTE: infeasible on seed(s) {missing} at ceiling={args.ceiling} pp — relax it or revise the choice.")
+            detail = "report missing" if args.ceiling is None else f"infeasible at ceiling={args.ceiling} pp"
+            print(f"\n  NOTE: {detail} on seed(s) {missing} — check the sync or revise the choice.")
         (OUT / "selection_record.json").write_text(json.dumps(rec_out, indent=2))
         print(f"\nWrote {OUT / 'selection_record.json'}")
 
