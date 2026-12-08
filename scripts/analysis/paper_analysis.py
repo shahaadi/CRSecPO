@@ -93,10 +93,10 @@ def main():
 
     arms = []
 
-    def add_arm(seed, split, donor, scoring, method, rows, step=None):
+    def add_arm(seed, split, donor, scoring, method, rows, step=None, final=None):
         label = method if method in ("base", "sft", "dpo") else scoring
-        arms.append(dict(seed=seed, split=split, donor=donor, scoring=scoring,
-                         method=method, label=label, step=step, rows=rows))
+        arms.append(dict(seed=seed, split=split, donor=donor, scoring=scoring, method=method,
+                         label=label, step=step, final=(step is None) if final is None else final, rows=rows))
 
     def test_dir_rows(run_dir):
         run_dir = Path(run_dir)
@@ -157,7 +157,7 @@ def main():
             if base_entry and base_entry["report"] not in seen:
                 seen.add(base_entry["report"])
                 add_arm(seed, "validation", donor="base", scoring="base", method="base",
-                        rows=load_rows(val / base_entry["report"]), step=None)
+                        rows=load_rows(val / base_entry["report"]), step=base_entry.get("step", 0), final=True)
             for e in entries:
                 cp, key = e["checkpoint"], (e["checkpoint"], e["step"], e["report"])
                 if key in seen:
@@ -173,8 +173,9 @@ def main():
                         continue
                     arm, istep = m.group(1), m.group(2)
                     meth, donor, scoring = (("edpo", "v0", "E-DPO") if arm == "E-DPO" else ("crsecpo", "v0", arm))
+                # Keep the real step for the x-axis; the exported adapter (no checkpoint-N) is the final point.
                 add_arm(seed, "validation", donor=donor, scoring=scoring, method=meth,
-                        rows=load_rows(val / e["report"]), step=None if istep is None else int(istep))
+                        rows=load_rows(val / e["report"]), step=e["step"], final=(istep is None))
 
     print(f"Discovered {len(arms)} arm-slices "
           f"({sum(a['split']=='test' for a in arms)} test, {sum(a['split']=='validation' for a in arms)} validation).")
@@ -240,7 +241,7 @@ def main():
                 and (donor is None or a["donor"] == donor)]
         if not cand:
             return None
-        finals = [a for a in cand if a["step"] is None]
+        finals = [a for a in cand if a["final"]]
         return [r for a in (finals or cand) for r in a["rows"]]
 
     def mcnemar(b, c):
@@ -483,28 +484,30 @@ def main():
 
     with PdfPages(OUT / "figures" / "checkpoint-curves.pdf") as pdf:
         for seed in SEEDS:
+            # Each series = (label, loss_dir, donor, scoring, method); validation points are
+            # matched by (donor, scoring, method), so the crsecpo/controls series line up.
             present = []
             for R in range(5):
                 for m in ("sft", "dpo", "crsecpo"):
                     p = ROOT / f"v{R}_{seed}" / "checkpoints" / m
                     if p.is_dir():
-                        present.append((f"v{R}-{m}", p, m))
+                        present.append((f"v{R}-{m}", p, f"v{R}", f"v{R}" if m == "crsecpo" else m, m))
             for arm in ("v1", "v2", "v3", "v4", "E-DPO"):
                 p = ROOT / f"v0_controls_{seed}" / "checkpoints" / arm
                 if p.is_dir():
-                    present.append((f"ctl-{arm}", p, arm))
+                    meth = "edpo" if arm == "E-DPO" else "crsecpo"
+                    present.append((f"ctl-{arm}", p, "v0", arm, meth))
             if not present:
                 continue
             fig, ax = plt.subplots(2, 2, figsize=(11, 7.5))
             ax = ax.ravel()
-            for name, ckdir, method in present:
+            for name, ckdir, donor, scoring, method in present:
                 steps = read_step_losses(ckdir)
                 xs = sorted(k for k in steps if k is not None)
                 ax[0].plot(xs, [steps[s].get("loss", np.nan) for s in xs], marker=".", label=name)
                 ax[1].plot(xs, [steps[s].get("eval_loss", np.nan) for s in xs], marker=".", label=name)
                 vsteps = sorted([a for a in arms if a["split"] == "validation" and a["seed"] == seed
-                                 and a["method"] == (method if method in ("sft", "dpo", "crsecpo") else "crsecpo")
-                                 and (a["scoring"] == method or method in ("sft", "dpo"))
+                                 and a["donor"] == donor and a["scoring"] == scoring and a["method"] == method
                                  and a["step"] is not None], key=lambda a: a["step"])
                 if vsteps:
                     sx = [a["step"] for a in vsteps]
