@@ -136,20 +136,45 @@ def main():
                     add_arm(seed, "test", donor="v0", scoring="E-DPO", method="edpo", rows=rows)
                 else:
                     add_arm(seed, "test", donor="v0", scoring=arm_name, method="crsecpo", rows=rows)
+        # Validation uses the authoritative stage-7 index (checkpoint_plan.json), so each
+        # arm/checkpoint is identified by its plan path (the row checkpoint field is just
+        # "validation"), and the FINAL exported adapter is marked step=None like the test side.
         val = ROOT / f"checkpoint_validation_{seed}"
         if val.is_dir():
-            for dirpath, _d, files in walk_light(val):
-                if "results.jsonl" not in files and "results.refs.json" not in files:
+            entries, base_entry = [], None
+            for name in ("checkpoint_plan.json", "final_checkpoint_plan.json",
+                         "v0_checkpoint_plan.json", "base_checkpoint_plan.json"):
+                f = val / name
+                if not f.is_file():
                     continue
-                rel = Path(dirpath).relative_to(val)
-                step = next((int(m.group(1)) for p in rel.parts if (m := re.fullmatch(r"step-(\d+)", p))), None)
-                for row in load_rows(dirpath):
-                    ck = row.get("checkpoint")
-                    method = ck if ck in ("base", "sft", "dpo", "crsecpo") else "crsecpo"
-                    scoring = next((p for p in rel.parts if p in ("v0", "v1", "v2", "v3", "v4", "E-DPO")), ck)
-                    donor = "v0" if f"v0_controls_{seed}" in str(rel) else "native"
-                    add_arm(seed, "validation", donor=donor, scoring=scoring or ck,
-                            method=method, rows=[row], step=step)
+                try:
+                    plan = json.loads(f.read_text())
+                except Exception:
+                    continue
+                base_entry = base_entry or plan.get("base")
+                entries.extend(plan.get("checkpoints", []))
+            seen = set()
+            if base_entry and base_entry["report"] not in seen:
+                seen.add(base_entry["report"])
+                add_arm(seed, "validation", donor="base", scoring="base", method="base",
+                        rows=load_rows(val / base_entry["report"]), step=None)
+            for e in entries:
+                cp, key = e["checkpoint"], (e["checkpoint"], e["step"], e["report"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                m = re.match(rf"v(\d)_{seed}/checkpoints/(sft|dpo|crsecpo)(?:/checkpoint-(\d+))?$", cp)
+                if m:
+                    R, meth, istep = m.groups()
+                    donor, scoring = f"v{R}", (f"v{R}" if meth == "crsecpo" else meth)
+                else:
+                    m = re.match(rf"v0_controls_{seed}/checkpoints/(v[1-4]|E-DPO)(?:/checkpoint-(\d+))?$", cp)
+                    if not m:
+                        continue
+                    arm, istep = m.group(1), m.group(2)
+                    meth, donor, scoring = (("edpo", "v0", "E-DPO") if arm == "E-DPO" else ("crsecpo", "v0", arm))
+                add_arm(seed, "validation", donor=donor, scoring=scoring, method=meth,
+                        rows=load_rows(val / e["report"]), step=None if istep is None else int(istep))
 
     print(f"Discovered {len(arms)} arm-slices "
           f"({sum(a['split']=='test' for a in arms)} test, {sum(a['split']=='validation' for a in arms)} validation).")
