@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 
-from paired_statistics import discordance_tests, holm_four, make_pair, seed_interval, summarize_seeds
+from paired_statistics import discordance_tests, evaluation_conditions, holm_four, make_pair, seed_interval, summarize_seeds
 
 
 PRIMARY = ("P", "R")
@@ -51,12 +51,9 @@ class ArmIndex:
         candidates = self.arms(validation["seed"], split, validation["method"], validation["donor"], validation["scoring"])
         # Stage 7 changes the split and checkpoint label. The evaluated backbone,
         # decoder, rubric and grader must still match the validation choice.
-        fields = ("rubric_sha256", "judge_template_sha256", "generation_config", "judge_config", "judge",
-                  "judge_max_completion_tokens")
-        base_model = validation["rows"][0]["checkpoint_identity"]["model"]
+        conditions = evaluation_conditions(validation, across_splits=True)
         matches = [a for a in candidates if a.get("adapter_sha256") == digest
-                   and a["rows"][0]["checkpoint_identity"]["model"] == base_model
-                   and all(a["protocol"].get(k) == validation["protocol"].get(k) for k in fields)]
+                   and evaluation_conditions(a, across_splits=True) == conditions]
         by_path = [a for a in matches if a.get("checkpoint") == validation.get("checkpoint")]
         return self.unique(by_path or matches)
 

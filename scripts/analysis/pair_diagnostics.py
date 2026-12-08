@@ -241,11 +241,42 @@ def _margins(seed, root, arm, reference, method, m, native, groups, issue):
                            **_metrics([initial[i] for i in indices], [current[i] for i in indices], beta))
 
 
-def write_pair_diagnostics(root, seeds, split_dir, out):
+SCHEDULE_FIELDS = ("seed", "run", "slot", "frozen_pairs", "microbatch", "accumulation", "drop_last")
+
+
+def training_schedule(seed, run, slot, m):
+    cfg = m["training_config"]
+    return dict(seed=seed, run=run, slot=slot, frozen_pairs=m["rows"],
+                microbatch=cfg.get("per_device_train_batch_size"), accumulation=cfg.get("gradient_accumulation_steps"),
+                drop_last=bool(cfg.get("dataloader_drop_last", False)))
+
+
+def add_training_exposure(rows, schedules):
+    by_slot = {(r["run"], r["slot"]): r for r in schedules}
+    for row in rows:
+        for prefix in ("native_v0", "fixed", "native"):
+            step = row[prefix + "_step"]
+            checkpoint = Path(row[prefix + "_checkpoint"] or "").parts
+            schedule = by_slot.get((checkpoint[0], checkpoint[2])) if len(checkpoint) >= 3 else None
+            n = int(schedule["frozen_pairs"]) if schedule else None
+            seen = None
+            if schedule and schedule["microbatch"] and schedule["accumulation"] and step is not None:
+                micro = int(schedule["microbatch"])
+                batch = micro * int(schedule["accumulation"])
+                per_epoch = n - (n % micro) if schedule["drop_last"] == "True" else n
+                if per_epoch > 0:
+                    epochs, updates = divmod(step, (per_epoch + batch - 1) // batch)
+                    seen = epochs * per_epoch + min(updates * batch, per_epoch)
+            row.update({prefix + "_frozen_pairs": n, prefix + "_examples_processed": seen,
+                        prefix + "_fraction_of_frozen_set": seen / n if n and seen is not None else None})
+
+
+def write_pair_diagnostics(root, seeds, split_dir, out, *, releases=None):
     """Write verifiable cohorts, donor intersections and stepwise common-pair metrics to tables_dir."""
     root, split_dir, out = map(Path, (root, split_dir, out))
-    releases = {split:_release(split_dir, split) for split in ("train", "validation")}
-    cohorts, overlap, margins, status = [], [], [], []
+    if releases is None:
+        releases = {split:_release(split_dir, split) for split in ("train", "validation")}
+    cohorts, overlap, margins, status, schedules = [], [], [], [], []
     errors = (OSError, ValueError, EOFError, KeyError, TypeError)
     for seed in seeds:
         manifests, answers = {}, {}
@@ -261,6 +292,8 @@ def write_pair_diagnostics(root, seeds, split_dir, out):
                 issue("cohort", e)
                 continue
             manifests[donor] = m
+            if m["method"] == "crsecpo":
+                schedules.append(training_schedule(seed, run.name, "crsecpo", m))
             for split, (groups, _) in releases.items():
                 try:
                     rows = list(_cohort(run, m, seed, donor, split, groups))
@@ -301,11 +334,17 @@ def write_pair_diagnostics(root, seeds, split_dir, out):
                 status.append(dict(seed=seed, donor="v0", arm=label, analysis=kind, detail=str(detail)))
             try:
                 m = json.loads((arm / "training_manifest.json").read_bytes())
+                if (label in ("v1", "v2", "v3", "v4") and m.get("method") == "crsecpo"
+                        and m.get("seed") == int(seed) and m.get("input_sha256") == base["input_sha256"]
+                        and m.get("ordered_ids") == base["ordered_ids"] and m.get("rows") == base["rows"]
+                        and (m["training_config"].get("reference_control") or {}).get("variant") == label):
+                    schedules.append(training_schedule(seed, arm.parents[1].name, label, m))
                 margins.extend(_margins(seed, root, arm, label, method, m, base, releases["validation"][0], margin_issue))
             except errors as e:
                 margin_issue("margin", e)
     out.mkdir(parents=True, exist_ok=True)
     for filename, columns, rows in (("pair_stage_counts.csv", COHORT_FIELDS, cohorts), ("donor_pair_overlap.csv", OVERLAP_FIELDS, overlap),
                                     ("fixed_v0_margin_diagnostics.csv", MARGIN_FIELDS, margins),
+                                    ("training_schedules.csv", SCHEDULE_FIELDS, schedules),
                                     ("pair_diagnostics_status.csv", STATUS_FIELDS, status)):
         _save(out / filename, columns, rows)

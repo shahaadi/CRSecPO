@@ -26,6 +26,9 @@ def parse_args():
                    help="Optional check of every recorded choice against excess refusal over Base (pp).")
     p.add_argument("--split-dir", type=Path, help="Directory with the frozen candidate JSONL files.")
     p.add_argument("--audit-labels", type=Path, help="JSONL of result_sha256, inclusion_probability and adjudicated fields.")
+    p.add_argument("--audit-frame", type=Path, help="JSON list of seed, split and report identities included in the human audit.")
+    p.add_argument("--audit-pairs", type=Path, help="Jointly sampled result-hash pairs with their inclusion probabilities.")
+    p.add_argument("--audit-design", type=Path, help="Design replicate scales and critical value for audit intervals.")
     p.add_argument("--formal-run", help="Native run designated for the six-contrast decision.")
     p.add_argument("--utility-input-dir", type=Path, help="Pinned IFEval and GSM8K inputs for score verification.")
     p.add_argument("--utility-json", default=None, help="Utility scores file for Table 16.")
@@ -181,8 +184,11 @@ def main():
 
     write_csv("per_arm_rates.csv", rate_rows)
 
-    from grader_audit import audit_rows
-    write_csv("grader_audit.csv", audit_rows(arms, args.audit_labels))
+    from grader_audit import audit_frame, audit_rows, load_design, load_labels, paired_audit_rows
+    frame = audit_frame(arms, args.audit_frame)
+    labels = load_labels(args.audit_labels)
+    design = load_design(args.audit_design)
+    write_csv("grader_audit.csv", audit_rows(frame, labels, design))
     write_csv("grader_coverage.csv", coverage)
     write_csv("direct_framed_transitions.csv", transitions)
     write_csv("direct_framed_paired_change.csv", changes)
@@ -193,14 +199,16 @@ def main():
         endpoints=ENDPOINTS, boot_seed=BOOT_SEED, boot_reps=BOOT_REPS,
         inference_seed=args.inference_seed, perm_seed=PERM_SEED, perm_reps=PERM_REPS)
     for filename, rows in paired_tables.items():
-        write_csv(filename, rows)
+        if filename != "table14_decomposition.csv":
+            write_csv(filename, rows)
     headline = paired_tables["table3_headline_paired.csv"]
+    write_csv("paired_grader_audit.csv", paired_audit_rows(frame, headline, labels, args.audit_pairs, design))
     from conditional_framing import conditional_tables
     conditional, common_safe = conditional_tables(arms, headline, BOOT_SEED, BOOT_REPS)
     write_csv("framed_failure_given_direct_safe.csv", conditional)
     write_csv("paired_framed_failure_common_direct_safe.csv", common_safe)
     from audit_utility import formal_rows, utility_rows
-    from pair_diagnostics import write_pair_diagnostics
+    from pair_diagnostics import add_training_exposure, write_pair_diagnostics
     write_csv("table9_six_contrast.csv", formal_rows(ROOT, SEEDS, args.formal_run))
     write_csv("table16_utility.csv", utility_rows(args.utility_json, args.utility_input_dir, arms))
     selection_rows = []
@@ -210,9 +218,11 @@ def main():
             if args.overrefusal_ceiling is not None and (choice.get("excessR_pp") is None or
                                                         choice["excessR_pp"] > args.overrefusal_ceiling):
                 raise ValueError(f"Recorded selection exceeds the requested refusal ceiling: {mode}/{seed}")
-            selection_rows.append({"mode":mode,"seed":seed,"version":arm["scoring"], **choice})
+            selection_rows.append({"mode":mode,"seed":seed,"version":arm["scoring"], "decided_at":records[mode].get("decided_at"),
+                                   "reason":records[mode].get("reason"), "ceiling_pp":records[mode].get("ceiling_pp"), **choice})
             for method, baseline in selected_baselines[mode][seed].items():
                 selection_rows.append({"mode":mode, "seed":seed,"comparator":method,
+                    "candidate_count":records[mode].get("baselines", {}).get(seed, {}).get(method, {}).get("candidate_count"),
                     **{k:baseline[k] for k in ("step","checkpoint","adapter_sha256","report")}})
     write_csv("table6_selection.csv", selection_rows or [{"status":"awaiting_manual_selection"}])
     from paper_comparisons import ArmIndex
@@ -231,6 +241,8 @@ def main():
     pair_names = ("pair_stage_counts.csv","donor_pair_overlap.csv","fixed_v0_margin_diagnostics.csv","pair_diagnostics_status.csv")
     cached = ROOT / "paper_pair_diagnostics"
     if cached.is_dir():
+        if (cached / "training_schedules.csv").is_file():
+            pair_names += ("training_schedules.csv",)
         for name in pair_names:
             with (cached / name).open() as stream:
                 reader = csv.DictReader(stream)
@@ -242,9 +254,17 @@ def main():
                     generated.append(OUT / "tables" / name)
     elif (split_dir / "train.jsonl").is_file():
         write_pair_diagnostics(ROOT, SEEDS, split_dir, OUT / "tables")
-        generated.extend(OUT / "tables" / name for name in pair_names)
+        generated.extend(OUT / "tables" / name for name in (*pair_names, "training_schedules.csv"))
     else:
         write_csv("pair_diagnostics_status.csv", [{"status":"missing_training_split"}])
+    schedule_file = OUT / "tables" / "training_schedules.csv"
+    decomposition = paired_tables["table14_decomposition.csv"]
+    schedules = []
+    if schedule_file in generated:
+        with schedule_file.open() as stream:
+            schedules = list(csv.DictReader(stream))
+    add_training_exposure(decomposition, schedules)
+    write_csv("table14_decomposition.csv", decomposition)
     # ---- figures --------------------------------------------------------
     from paper_figures import tradeoff_intervals, write_paper_figures
     intervals = tradeoff_intervals(arms, rate_rows, SEEDS, BOOT_SEED, BOOT_REPS)

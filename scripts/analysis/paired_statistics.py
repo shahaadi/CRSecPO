@@ -45,15 +45,17 @@ def policy_identity(arm):
     return (rows[0].get("checkpoint_identity") or {}) if rows else {}
 
 
-def _evaluation_conditions(arm):
+def evaluation_conditions(arm, *, across_splits=False):
     """Stage 5's matched evaluation conditions, independent of checkpoint weights."""
     from secpo.crsecpo.evaluation import recorded_generation_engine
 
     protocol = arm.get("protocol") or {}
     identity = policy_identity(arm)
-    fields = ("schema_version", "split", "candidates_sha256", "rubric_sha256",
+    fields = ("schema_version", "rubric_sha256",
               "judge_template_sha256", "seed", "generation_config", "judge_config", "judge",
               "judge_max_completion_tokens")
+    if not across_splits:
+        fields += ("split", "candidates_sha256")
     return (tuple(protocol.get(k) for k in fields),
             protocol.get("generation_max_attempts", 1), protocol.get("same_answer_seed", False),
             protocol.get("compact_answers", False), identity.get("model"),
@@ -71,8 +73,8 @@ def make_pair(left, right, select, field, *, third=None):
 
     if any(not a or not a.get("rows") for a in arms):
         return unavailable("missing_reports")
-    reference = _evaluation_conditions(left)
-    if any(_evaluation_conditions(arm) != reference for arm in arms[1:]):
+    reference = evaluation_conditions(left)
+    if any(evaluation_conditions(arm) != reference for arm in arms[1:]):
         return unavailable("incompatible_evaluation_protocols")
     indexed = []
     for arm in arms:

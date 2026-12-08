@@ -25,7 +25,7 @@ def _csv(out, name):
         return list(csv.DictReader(f))
 
 
-def test_fixed_v0_reconstructs_pair_cohorts_and_offsets(tmp_path):
+def test_fixed_v0_reconstructs_pair_cohorts_and_offsets(tmp_path, monkeypatch):
     split_dir = tmp_path / "release"
     names = ("benign_adversarial_control", "harmful_benign_framing")
     splits = {"train": ("b", "h", "b2"), "validation": ("x", "y")}
@@ -73,7 +73,21 @@ def test_fixed_v0_reconstructs_pair_cohorts_and_offsets(tmp_path):
     assert float(r["mean_student_margin_change"])==pytest.approx(10)
     assert float(r["change_positive_fraction"])==pytest.approx(0.5)
     assert not _csv(out,"pair_diagnostics_status.csv")
+    # A verified derived table requires no further pair reads until a dependency changes.
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts/analysis"))
+    import sync_results
+    synced = tmp_path / "snapshot"
+    sync_results.sync(root, synced, split_dir)
+    with monkeypatch.context() as cached:
+        def unexpected(*args, **kwargs):
+            pytest.fail("unchanged pair diagnostics were recomputed")
+        cached.setattr(sync_results, "write_pair_diagnostics", unexpected)
+        sync_results.sync(root, synced, split_dir)
+    assert _csv(synced/"paper_pair_diagnostics", "donor_pair_overlap.csv") == _csv(out, "donor_pair_overlap.csv")
     (root/"v1_7/frozen_train/train_pairs.jsonl").unlink()
+    sync_results.sync(root, synced, split_dir)
+    assert any(r["analysis"] == "response overlap" for r in _csv(synced/"paper_pair_diagnostics", "pair_diagnostics_status.csv"))
     write_pair_diagnostics(root, ["7"], split_dir, out)
     r = next(r for r in _csv(out,"donor_pair_overlap.csv") if r["donor"]=="v1" and r["group"]=="harmful")
     assert r["intersection"]=="1" and r["preferred_different"]==""

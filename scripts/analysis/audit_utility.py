@@ -64,7 +64,13 @@ def formal_rows(root, seeds, declared):
                 if type(d.get("joint_claim")) is not bool or d["joint_claim"] != passed:
                     raise ValueError(f"{run}: the joint decision disagrees with the six components")
                 outcome = "passed" if passed else "assessed_did_not_pass"
+            effective = c.get("effective_families")
+            net_gain = None
+            if c.get("status") == "bounded" and effective and c.get("items"):
+                margin = math.sqrt(2 * math.log(6 / .05) / effective)
+                net_gain = math.floor(c["items"] * (margin - limit)) + 1
             out.append(dict(run=run, declared=run == declared, contrast=name, limit_pp=percent(limit),
+                            min_net_gain_items=net_gain,
                             estimate_pp=percent(c.get("difference")), upper_pp=percent(c.get("upper")),
                             items=c.get("items"), families=c.get("families"),
                             effective_families=c.get("effective_families"), passed=c.get("passed"),

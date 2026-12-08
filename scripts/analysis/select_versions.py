@@ -172,7 +172,7 @@ def main():
             if b is None and key in overrides:
                 raise ValueError(f"Missing explicitly selected comparator {key}={overrides[key]}")
             if b is not None:
-                baselines[s][method] = identity(b)
+                baselines[s][method] = {**identity(b), "candidate_count": len(candidates(arms, args.mode, s, args.best_version, method))}
     record = dict(schema_version=3, mode=args.mode, version=args.best_version, seeds=seeds, per_seed=per_seed, baselines=baselines,
                   decided_at=datetime.now(timezone.utc).isoformat(), reason=args.reason, ceiling_pp=args.ceiling,
                   rule="manual validation choice; final exports unless an update is specified", baseline_default="final",

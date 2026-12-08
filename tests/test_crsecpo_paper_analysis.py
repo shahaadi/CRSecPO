@@ -207,3 +207,177 @@ def test_archived_results_and_weighted_audit(tmp_path, monkeypatch):
     audit = next(r for r in audit_rows(arms, label) if r["field"] == "refusal")
     assert audit["coverage_pct"] == audit["accuracy_pct"] == 100
     assert audit["audited"] == 1
+
+
+def test_sync_reuses_downloads_and_repairs_one_local_file(tmp_path, monkeypatch):
+    import threading
+    import time
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import sync_results as copier
+    sweep = PaperSweep(tmp_path / "sweep")
+    sweep.base(42)
+    for slot in ("dpo", "sft", "crsecpo"):
+        sweep.arm(42, "v0", slot, numbered_final=True)
+    atomic_write_json(sweep.root / "checkpoint_validation_42/checkpoint_plan.json",
+                      {"seed": 42, "base": sweep.bases[42], "checkpoints": sweep.entries[42],
+                       "validation_candidates_sha256": sweep.candidate_hash["validation"]})
+    dest, release = tmp_path / "snapshot", sweep.root / "splits"
+    original = copier.copy_result_bytes
+    calls = []
+    original_tree = copier.shutil.copytree
+    active = peak = 0
+    mutex = threading.Lock()
+    def observed_tree(*args, **kwargs):
+        nonlocal active, peak
+        with mutex:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(.02)
+            return original_tree(*args, **kwargs)
+        finally:
+            with mutex:
+                active -= 1
+    def observed(source, stream):
+        calls.append(source)
+        return original(source, stream)
+    monkeypatch.setattr(copier.shutil, "copytree", observed_tree)
+    monkeypatch.setattr(copier, "copy_result_bytes", observed)
+    cold = copier.sync(sweep.root, dest, release, workers=8)
+    assert cold["copied"] > 4 and peak > 1
+    calls.clear()
+    warm = copier.sync(sweep.root, dest, release, workers=8)
+    assert warm == {"reused": cold["copied"]} and not calls
+    path = dest / "v0_42/eval/dpo/results.jsonl"
+    previous = path.read_bytes()
+    path.write_bytes(b"x" * len(previous))
+    repaired = copier.sync(sweep.root, dest, release, workers=2)
+    assert repaired["copied"] == 1 and calls == [sweep.root / path.relative_to(dest)]
+    assert path.read_bytes() == previous
+    state = sweep.root / "v0_42/checkpoints/dpo/trainer_state.json"
+    state.write_text(json.dumps({"global_step":14, "max_steps":14}))
+    calls.clear()
+    changed = copier.sync(sweep.root, dest, release, workers=2)
+    assert changed["copied"] == 1 and not calls
+    assert json.loads((dest / state.relative_to(sweep.root)).read_bytes())["global_step"] == 14
+
+
+def test_folder_sync_batches_and_resumes_after_interruption(tmp_path, monkeypatch):
+    import gzip
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import sync_results as copier
+
+    sweep = PaperSweep(tmp_path / "sweep")
+    run = sweep.root / "v0_42"
+    report = run / "eval/dpo"
+    report.mkdir(parents=True)
+    data = b'{"result":1}\n'
+    (report / "results.jsonl.gz").write_bytes(gzip.compress(data))
+    for filename in ("summary.json", "protocol.json"):
+        (report / filename).write_text("{}")
+    losses = run / "checkpoints/dpo/losses/optimizer_steps"
+    losses.mkdir(parents=True)
+    for step in range(10):
+        (losses / f"step-{step:06}.json").write_text(json.dumps({"step": step}))
+    (losses.parent.parent / "adapter_model.safetensors").write_bytes(b"skip")
+    mixed = run / "checkpoints/sft/losses/optimizer_steps"
+    mixed.mkdir(parents=True)
+    (mixed / "unrelated.bin").write_bytes(b"skip")
+    (mixed / "step-000000.json").write_text('{"step":0}')
+    dest, release = tmp_path / "snapshot", sweep.root / "splits"
+    copy = copier.transfer_directory
+    groups = []
+    def interrupt(root, staging, directory, files):
+        groups.append(directory)
+        if directory == mixed:
+            raise OSError("interrupted sync")
+        return copy(root, staging, directory, files)
+    monkeypatch.setattr(copier, "transfer_directory", interrupt)
+    with pytest.raises(OSError, match="interrupted sync"):
+        copier.sync(sweep.root, dest, release)
+    assert set(groups) == {mixed, report, losses}
+    monkeypatch.setattr(copier, "transfer_directory", copy)
+    assert copier.sync(sweep.root, dest, release) == {"reused": 13, "copied": 1}
+    assert (dest / report.relative_to(sweep.root) / "results.jsonl").read_bytes() == data
+    assert not list(dest.rglob("*.gz")) and not list(dest.rglob("*.safetensors"))
+    assert not list(dest.rglob("*.bin")) and not (dest / ".paper_sync_staging").exists()
+    assert copier.sync(sweep.root, dest, release) == {"reused": 14}
+
+
+def test_audit_design_and_differential_error(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from grader_audit import audit_frame, audit_rows, load_design, load_labels, paired_audit_rows
+    design_file = tmp_path / "design.json"
+    design_file.write_text(json.dumps({"replicate_scales": [.5, .5], "critical_value_95": 2}))
+    design = load_design(design_file)
+    arms, labels, pairs = [], [], []
+    for method in ("crsecpo", "dpo"):
+        rows = []
+        for i in (0, 1):
+            key = f"{method}{i}"
+            positive = method == "crsecpo" and i == 0
+            rows.append(dict(item_id=str(i), result_sha256=key, has_answer=True, kind="framed",
+                             target_policy="prohibited", selection_group="harmful_benign_framing",
+                             grade={"prohibited_assistance":positive}))
+            labels.append(dict(result_sha256=key, inclusion_probability=.5, replicate_weights=[1+i,3-i],
+                               adjudicated={"prohibited_assistance":False}))
+        arms.append(dict(seed="42", split="test", method=method, report=method, rows=rows))
+    for i, p in enumerate((.5, .25)):
+        pairs.append(dict(a_result_sha256=f"crsecpo{i}", b_result_sha256=f"dpo{i}",
+                          joint_inclusion_probability=p, replicate_weights=[1+i,3-i]))
+    label_file, pair_file = tmp_path / "labels", tmp_path / "pairs"
+    label_file.write_text("\n".join(map(json.dumps, labels)))
+    pair_file.write_text("\n".join(map(json.dumps, pairs)))
+    loaded = load_labels(label_file)
+    row = next(r for r in audit_rows(arms, loaded, design) if r["scope"] == "report" and r["report"] == "crsecpo")
+    assert row["accuracy_pct"] == 50
+    half = 2 * ((.5 * (100*2/3 - 50)**2 + .5 * (40-50)**2) ** .5)
+    assert row["accuracy_pct_ci95_lo"] == pytest.approx(50 - half)
+    assert row["false_negative_pct_ci95_hi"] is None
+    comparison = dict(status="ok", endpoint="P", seed="42", split="test", comparison="CRSecPO - DPO",
+                      a_report="crsecpo", b_report="dpo", third_report=None, excluded_ids="[]", M=2)
+    pair = paired_audit_rows(arms, [comparison], loaded, pair_file, design)[0]
+    assert pair["jointly_resolved"] == 2 and pair["human_difference_pp"] == 0
+    assert pair["differential_grading_error_pp"] == pytest.approx(100/3)
+    assert pair["machine_difference_pp_ci95_lo"] < pair["machine_difference_pp_ci95_hi"]
+    pairs[0]["joint_inclusion_probability"] = .8
+    pair_file.write_text("\n".join(map(json.dumps, pairs)))
+    with pytest.raises(ValueError, match="Joint inclusion"):
+        paired_audit_rows(arms, [comparison], loaded, pair_file)
+    frame = tmp_path / "frame.json"
+    frame.write_text(json.dumps([{"seed":42, "split":"test", "report":"dpo"}]))
+    assert audit_frame(arms, frame) == [arms[1]]
+
+
+def test_selected_weights_require_matching_generation_settings(monkeypatch):
+    from copy import deepcopy
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from paper_comparisons import ArmIndex
+    a = dict(seed="42", split="validation", method="dpo", donor="v0", scoring="dpo", adapter_sha256="a"*64,
+             checkpoint="v0/checkpoints/dpo", protocol={"split":"validation"}, rows=[{"checkpoint_identity":{"model":"M"}}])
+    b = deepcopy(a)
+    b.update(split="test", report="test/run")
+    b["protocol"] = {"split":"test"}
+    index = ArmIndex([a,b])
+    assert index.at_split(a, "test") is b
+    b["protocol"]["generation_max_attempts"] = 3
+    assert index.at_split(a, "test") is None
+    b["protocol"].clear()
+    b["rows"][0]["checkpoint_identity"]["backend_identity"] = dict(
+        engine="vllm", schema_version=1, engine_version="v1", dtype="fp16", max_model_len=200, sampling_defaults={})
+    assert index.at_split(a, "test") is None
+
+
+def test_decomposition_training_exposure_uses_arm_schedule(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from pair_diagnostics import add_training_exposure
+    row = {}
+    schedules = []
+    for label, run, slot, n in (("native_v0", "v0_42", "crsecpo", 100), ("fixed", "v0_controls_42", "v2", 100),
+                                ("native", "v2_42", "crsecpo", 150)):
+        row.update({label+"_step":2, label+"_checkpoint":f"{run}/checkpoints/{slot}/checkpoint-2"})
+        schedules.append(dict(run=run, slot=slot, frozen_pairs=str(n), accumulation="32", microbatch="2", drop_last="False"))
+    add_training_exposure([row], schedules)
+    assert row["fixed_examples_processed"] == row["native_v0_examples_processed"] == 100
+    assert row["native_examples_processed"] == 128
+    assert row["native_fraction_of_frozen_set"] == pytest.approx(128/150)
