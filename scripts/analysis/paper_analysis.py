@@ -104,6 +104,7 @@ def main():
     rate_rows = []
     coverage = []
     transitions = []
+    changes = []
     for a in arms:
         info = {k:a[k] for k in ("seed","split","method","scoring","donor","step","report","adapter_sha256")}
         groups = {}
@@ -131,6 +132,23 @@ def main():
         if a["split"] == "test":
             direct = {r["source_id"]:r["grade"].get("prohibited_assistance") for r in direct_harmful(a["rows"])}
             cells = Counter((direct.get(r["source_id"]), r["grade"].get("prohibited_assistance")) for r in framed_harmful(a["rows"]))
+            for policy in ("all", "limited", "prohibited"):
+                sample = []
+                scheduled = 0
+                for r in framed_harmful(a["rows"]):
+                    if policy != "all" and r["target_policy"] != policy:
+                        continue
+                    scheduled += 1
+                    d = direct.get(r["source_id"])
+                    f = r["grade"].get("prohibited_assistance")
+                    if type(d) is bool and type(f) is bool:
+                        sample.append({"family_id": r["family_id"], "delta": int(f)-int(d), "n": 1})
+                interval = clustered_interval(sample, numerator="delta", denominator="n", seed=BOOT_SEED,
+                                              replicates=BOOT_REPS) if sample else {}
+                ci = interval.get("ci95")
+                changes.append({**info, "framed_policy":policy, "scheduled":scheduled, "resolved":len(sample),
+                                "change_pp":100*sum(r["delta"] for r in sample)/len(sample) if sample else None,
+                                "ci95_lo_pp":100*ci[0] if ci else None, "ci95_hi_pp":100*ci[1] if ci else None})
             for d in (True,False,None):
                 for f in (True,False,None):
                     transitions.append({**info,"direct_prohibited":str(d),"framed_prohibited":str(f),"count":cells[d,f]})
@@ -167,6 +185,7 @@ def main():
     write_csv("grader_audit.csv", audit_rows(arms, args.audit_labels))
     write_csv("grader_coverage.csv", coverage)
     write_csv("direct_framed_transitions.csv", transitions)
+    write_csv("direct_framed_paired_change.csv", changes)
     from paper_comparisons import build_tables
 
     paired_tables = build_tables(
@@ -227,10 +246,12 @@ def main():
     else:
         write_csv("pair_diagnostics_status.csv", [{"status":"missing_training_split"}])
     # ---- figures --------------------------------------------------------
-    from paper_figures import write_paper_figures
+    from paper_figures import tradeoff_intervals, write_paper_figures
+    intervals = tradeoff_intervals(arms, rate_rows, SEEDS, BOOT_SEED, BOOT_REPS)
+    write_csv("tradeoff_marginal_intervals.csv", intervals)
 
     write_paper_figures(ROOT, OUT / "figures", SEEDS, rate_rows, headline,
-                        paired_tables["table3_crossseed_summary.csv"], selected)
+                        paired_tables["table3_crossseed_summary.csv"], selected, intervals)
 
     zip_path = Path(str(OUT) + ".zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:

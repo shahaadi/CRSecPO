@@ -96,6 +96,7 @@ def make_pair(left, right, select, field, *, third=None):
                                     and left.get("checkpoint") == right.get("checkpoint"))
     k_a = u_a = k_b = u_b = shared = 0
     cells = Counter()
+    judge_counts, judge_deltas = Counter(), Counter()
     differences = {}
     for i in sorted(families):
         ra, rb = arows[i], brows[i]
@@ -109,7 +110,16 @@ def make_pair(left, right, select, field, *, third=None):
         if all(type(items[i]["grade"].get(field)) is bool for items in indexed):
             differences[i] = int(va) - int(vb)
             cells[va, vb] += 1
+            # These are within-seed comparisons under matched judge settings.
+            # A request hash identifies the judge input, not an independent API call.
+            ja, jb = ra["grade"].get("request_id"), rb["grade"].get("request_id")
+            key = "unknown" if not (ja and jb) else ("identical" if ja == jb else "different")
+            judge_counts[key] += 1
+            judge_deltas[key] += differences[i]
     m = len(differences)
+    for key in ("identical", "different", "unknown"):
+        counts[f"judge_input_{key}_n"] = judge_counts[key]
+        counts[f"judge_input_{key}_contribution_pp"] = 100 * judge_deltas[key] / m if m else None
     counts.update(N=n, M=m, a_positive=k_a, b_positive=k_b, a_resolved=n-u_a, b_resolved=n-u_b,
                   shared_unknown=shared, both=cells[True, True], a_only=cells[True, False],
                   b_only=cells[False, True], neither=cells[False, False],

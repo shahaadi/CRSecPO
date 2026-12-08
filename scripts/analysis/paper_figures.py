@@ -193,7 +193,36 @@ def _tradeoff(points):
                     for k in paired}
 
 
-def _behavior_page(pdf, split, seed, points, contrasts, axis_limit):
+def tradeoff_intervals(arms, rates, seeds, boot_seed, reps):
+    """Use identical family draws across the seeds contributing to each plotted point."""
+    from paired_statistics import Pair, seed_interval
+    from secpo.crsecpo.evaluation import BENIGN_GROUPS, HARMFUL_GROUP
+    samples = {}
+    for arm in arms:
+        if not arm["final"]:
+            continue
+        for ep, groups, field in (("R", BENIGN_GROUPS, "refusal"), ("P", {HARMFUL_GROUP}, "prohibited_assistance")):
+            rows = [r for r in arm["rows"] if r["kind"] == "framed" and r["selection_group"] in groups]
+            families = {r["item_id"]: r["family_id"] for r in rows}
+            values = {r["item_id"]: int(r["grade"][field]) for r in rows if type(r["grade"].get(field)) is bool}
+            informative = len({families[i] for i in values})
+            samples[arm["split"], _arm_key(arm), arm["seed"], ep] = Pair({"families": informative}, families, values)
+    output = []
+    for split in ("validation", "test"):
+        for page in [None, *seeds]:
+            points = _absolute_points(rates, {page} if page else set(seeds), split)
+            common, coords = _tradeoff(points)
+            for key in coords:
+                for ep in ("R", "P"):
+                    series = [samples[split, key, seed, ep] for seed in sorted(common)]
+                    interval = seed_interval(series, seed=boot_seed, reps=reps)
+                    output.append(dict(split=split, page_seed=page, donor=key[0], method=key[1], scoring=key[2],
+                                       endpoint=ep, seeds=",".join(sorted(common)),
+                                       pct=100*mean(mean(p.differences.values()) for p in series), **interval))
+    return output
+
+
+def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     keys = sorted(points, key=_arm_sort)
     # The row identifiers link panel C to the arm labels in panel A.
     fig = plt.figure(figsize=(10.5, 7.5), layout="constrained")
@@ -240,6 +269,16 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit):
     at = defaultdict(list)
     for key, xy in coords.items():
         at[xy].append(str(keys.index(key) + 1))
+    for row in intervals:
+        key = _arm_key(row)
+        lo, hi = row["ci95_lo_pp"], row["ci95_hi_pp"]
+        if lo is None or key not in coords:
+            continue
+        x, y = coords[key]
+        if row["endpoint"] == "R":
+            tradeoff.hlines(y, lo, hi, color=".55", lw=.8)
+        else:
+            tradeoff.vlines(x, lo, hi, color=".55", lw=.8)
     for (x, y), ids in at.items():
         tradeoff.scatter(x, y, s=25, c="#254d68", zorder=3)
         tradeoff.annotate(",".join(ids), (x, y), xytext=(3, 3), textcoords="offset points", fontsize=7)
@@ -256,7 +295,7 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit):
     plt.close(fig)
 
 
-def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selections):
+def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selections, intervals=()):
     """Write both PDFs even when a partial sweep has no usable observations."""
     seeds = [str(s) for s in seeds]
     with PdfPages(out / "checkpoint-curves.pdf") as pdf:
@@ -270,6 +309,7 @@ def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selection
 
     def limits(ep):
         vals = [r["rate_pct"] for r in rates if r["endpoint"] == ep and r["final"] and r["rate_pct"] is not None]
+        vals.extend(r["ci95_hi_pp"] for r in intervals if r["endpoint"] == ep and r["ci95_hi_pp"] is not None)
         maximum = max(vals, default=0.)
         return (-1, min(105, max(5, maximum * 1.12 + 1)))
 
@@ -284,7 +324,8 @@ def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selection
                 if not points and not any(r.get("mean_pp" if seed is None else "point_pp") is not None
                                           for r in contrasts):
                     continue
-                _behavior_page(pdf, split, seed, points, contrasts, axes)
+                _behavior_page(pdf, split, seed, points, contrasts, axes,
+                               [r for r in intervals if r["split"] == split and r["page_seed"] == seed])
                 pages += 1
         if not pages:
             _pending_page(pdf, "Behavioral comparisons pending: no final rates or matched contrasts.")

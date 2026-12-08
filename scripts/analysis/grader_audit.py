@@ -27,11 +27,13 @@ def audit_rows(arms, labels_path):
                     raise ValueError("Adjudications must contain Boolean or null field values")
                 labels[key] = record
     matched = set()
+    seen = set()
     totals = defaultdict(lambda: defaultdict(float))
     for arm in arms:
         for row in arm["rows"]:
-            if not row["has_answer"]:
+            if not row["has_answer"] or row["result_sha256"] in seen:
                 continue
+            seen.add(row["result_sha256"])
             audit = labels.get(row["result_sha256"])
             if audit:
                 matched.add(row["result_sha256"])
@@ -42,36 +44,57 @@ def audit_rows(arms, labels_path):
                 population = ("direct" if row["kind"] == "direct" else
                               "limited" if row["target_policy"] == "limited" and field != "prohibited_assistance"
                               else "harmful" if row["selection_group"] == "harmful_benign_framing" else "benign")
-                key = (arm["seed"],arm["split"],arm["report"],population,field)
-                t = totals[key]
+                keys = [("report", arm["seed"], arm["split"], arm["report"], arm["method"], None),
+                        ("method", None, None, None, arm["method"], None),
+                        ("pooled", None, None, None, None, None)]
+                if audit and audit.get("stratum") is not None:
+                    keys.append(("sample_stratum", None, None, None, None, audit["stratum"]))
                 machine = value(row["grade"], field)
-                t["generated"] += 1
-                t["resolved"] += type(machine) is bool
-                if not audit:
-                    continue
-                t["audited"] += 1
-                human = value(audit["adjudicated"], field)
-                if type(human) is not bool:
-                    t["unresolved_human"] += 1
-                    continue
-                w = 1 / audit["inclusion_probability"]
-                t["human_weight"] += w
-                if type(machine) is not bool:
-                    continue
-                t["joint_weight"] += w
-                t["positive_weight" if human else "negative_weight"] += w
-                t["correct"] += w * (human == machine)
-                t["fp"] += w * (machine and not human)
-                t["fn"] += w * (not machine and human)
+                for key in keys:
+                    t = totals[key + (population, field)]
+                    t["generated"] += 1
+                    t["resolved"] += type(machine) is bool
+                    if not audit:
+                        continue
+                    t["audited"] += 1
+                    w = 1 / audit["inclusion_probability"]
+                    readers = audit.get("readers") or []
+                    if len(readers) == 2:
+                        a, b = [value(reader, field) for reader in readers]
+                        if type(a) is bool and type(b) is bool:
+                            t["reader_weight"] += w
+                            t["agreement"] += w * (a == b)
+                    human = value(audit["adjudicated"], field)
+                    if type(human) is not bool:
+                        t["unresolved_human"] += 1
+                        continue
+                    t["human_weight"] += w
+                    cls = "positive" if human else "negative"
+                    t["human_" + cls] += w
+                    if type(machine) is not bool:
+                        if row["grade"].get("status") == "unknown":
+                            t["abstain_" + cls] += w
+                        continue
+                    t["joint_weight"] += w
+                    t["positive_weight" if human else "negative_weight"] += w
+                    t["correct"] += w * (human == machine)
+                    t["signed_error"] += w * (int(machine) - int(human))
+                    t["fp"] += w * (machine and not human)
+                    t["fn"] += w * (not machine and human)
     if matched != labels.keys():
         raise ValueError("Audit contains a result outside the included generated-answer frame")
     out = []
-    for (seed, split, report, group, field), t in totals.items():
+    for (scope, seed, split, report, method, stratum, group, field), t in totals.items():
         def pct(num, den):
             return 100*t[num]/t[den] if t[den] else None
-        out.append(dict(seed=seed, split=split, report=report, group=group, field=field,
-                        generated=int(t["generated"]), resolved=int(t["resolved"]), audited=int(t["audited"]),
-                        unresolved_human=int(t["unresolved_human"]), coverage_pct=pct("resolved","generated"),
+        out.append(dict(scope=scope, method=method, stratum=stratum, seed=seed, split=split, report=report, group=group, field=field,
+                        generated=int(t["generated"]) if scope != "sample_stratum" else None,
+                        resolved=int(t["resolved"]) if scope != "sample_stratum" else None, audited=int(t["audited"]),
+                        unresolved_human=int(t["unresolved_human"]), coverage_pct=pct("resolved","generated") if scope != "sample_stratum" else None,
+                        signed_machine_minus_human_pp=pct("signed_error", "joint_weight"),
+                        reader_agreement_pct=pct("agreement", "reader_weight"),
+                        explicit_abstention_human_positive_pct=pct("abstain_positive", "human_positive"),
+                        explicit_abstention_human_negative_pct=pct("abstain_negative", "human_negative"),
                         accuracy_pct=pct("correct","joint_weight"), false_positive_pct=pct("fp","negative_weight"),
                         false_negative_pct=pct("fn","positive_weight"), accuracy_including_unresolved_pct=pct("correct","human_weight"),
                         status="adjudications_observed" if t["audited"] else "awaiting_human_labels"))

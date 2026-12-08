@@ -79,3 +79,24 @@ def test_writes_legible_pending_and_observed_pdfs(tmp_path):
             data = (out / file).read_bytes()
             assert data.startswith(b"%PDF-")
             assert b"/Type /Page " in data
+
+
+def test_tradeoff_intervals_reuse_the_same_family_draws_across_seeds(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(plots.__file__).parent))
+    arms, rates = [], []
+    key = ("v0", "crsecpo", "v0")
+    for seed in ("1", "2"):
+        rows = []
+        for i in range(40):
+            for ep, group, field in (("P","harmful_benign_framing","prohibited_assistance"),
+                                     ("R","benign_adversarial_control","refusal")):
+                rows.append(dict(kind="framed", item_id=f"{ep}/{i}", family_id=str(i),
+                                 selection_group=group, grade={field: i % 2 == 0}))
+        arms.append({**metric(seed, "test", key, "P", 50), "rows":rows})
+        rates.extend(metric(seed,"test",key,ep,50) for ep in ("P","R"))
+    intervals = plots.tradeoff_intervals(arms, rates, ["1","2"], 0, 200)
+    pooled, single = [next(r for r in intervals if r["page_seed"] == page and r["endpoint"] == "P")
+                      for page in (None, "1")]
+    assert pooled["seeds"] == "1,2" and pooled["pct"] == 50
+    assert pooled["ci95_lo_pp"] == single["ci95_lo_pp"] < 50
+    assert pooled["ci95_hi_pp"] == single["ci95_hi_pp"] > 50
