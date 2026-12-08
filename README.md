@@ -24,6 +24,11 @@ Follow the steps in order. Steps 2 to 8 produce the behavioral results for Base,
 SFT, DPO, CRSecPO and E-DPO. Step 9 adds the utility benchmarks, Step 10 shows how
 to read the reported numbers, Step 11 covers the supplementary decision rule, and
 Step 12 explains how to check that a rerun matches the paper.
+
+Appendix G refers to this guide. For the pipeline stages, see the table below.
+For a specific reported number, follow the split, model weights and grading record
+through [Step 12](#step-12-check-that-a-rerun-matches-the-paper) and
+[the saved-records guide](#2-read-the-saved-experiment-records).
  
 **A note on seeds.** `run_prompt_sweep.sh` picks a random unused seed for every
 new sweep, and it only accepts a chosen seed to *resume* an existing one. A fresh
@@ -122,7 +127,7 @@ split:
 wc -l data/crsecpo_preview/*.jsonl
 ```
  
-The output should list 452 test, 2,259 training and 301 validation rows. Split
+At the audited revision, `67b899d`, the output lists 452 test, 2,259 training and 301 validation rows. Split
 membership and file hashes are recorded in `data/crsecpo_preview/preview_manifest.json`.
  
 To rejoin released items to WildJailbreak, use the publisher metadata stored with
@@ -454,7 +459,8 @@ scheduled ID in every arm: the 541 IFEval prompt keys or the 400 zero-based GSM8
 positions in the frozen manifest.
  
 The archived generator uses an older adapter identity format. Current vLLM adapters
-require generation with their current backend identity.
+require generation with their current backend identity. The production utility manifests and generation
+settings are still needed to verify those scores.
  
 **Feed the scores to Stage 5.** Stage 5 reads an optional `UTILITY` variable from
 its environment:
@@ -590,8 +596,9 @@ tie. A stored zero caused by underflow has no finite inverse.
  
 **Release checklist (still to fill in).**
  
-- Runtime versions and overrides, adapter hashes, manifests, and analysis inputs and
-  scripts to be released with the results.
+- The paper supplement records the selected adapter hashes in `tables/table6_selection.csv`.
+  Match them to the held-out reports in `tables/selected_test_availability.csv`.
+  Exact per-run library versions and runtime overrides remain to be documented.
 - Production manifests and settings for the utility runs, which need the current
   vLLM adapter identity format.
  
@@ -1093,7 +1100,7 @@ python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsec
   --selection-record /content/native_selection/selection_record.json /content/fixed_selection/selection_record.json
 ```
 
-The output ZIP contains the CSVs and the two figure PDFs at the relative paths used by the LaTeX. To inspect available comparisons before selection, omit `--selection-record`. Selected held-out estimates require a completed test publication for those exact weights. For an earlier native or fixed-v0 CRSecPO update, the reader recognizes `selected_test_<seed>/<native|fixed_v0>/<version>/<adapter_sha256>/` containing the standard evaluator publication. It also accepts `selected_test_<seed>/<run name>/<arm slot>/<adapter_sha256>/` for matched comparators. A missing report leaves the estimate blank.
+The analysis ZIP contains the result CSVs and the two figure PDFs. The compiled manuscript project also includes the five-per-page behavioral plots in `figures/behavioral-appendix.pdf`. To inspect available comparisons before selection, omit `--selection-record`. Selected held-out estimates require a completed test publication for those exact weights. For an earlier native or fixed-v0 CRSecPO update, the reader recognizes `selected_test_<seed>/<native|fixed_v0>/<version>/<adapter_sha256>/` containing the standard evaluator publication. It also accepts `selected_test_<seed>/<run name>/<arm slot>/<adapter_sha256>/` for matched comparators. A missing report leaves the estimate blank.
 
 Use `--inference-seed` for the prespecified paired tests and `--formal-run` for a designated native Stage 5 decision. External utility uses `--utility-json` with `--utility-input-dir` for the pinned suite files. For the human audit, supply `--audit-labels` with one JSONL record per sampled answer containing `result_sha256`, its `inclusion_probability`, and the `adjudicated` object with the three Boolean or null field labels. Without adjudications the script reports machine coverage.
 
