@@ -64,7 +64,7 @@ SecAlign applies preference optimization to prompt injection~\cite{secalign}. Co
 
 \section{Method}
 \subsection{Requests and reference prompts}
-Each curated example pairs a direct source $s_i$ with a framed target $x_i$. To qualify, a rewrite must change the concrete object, activity, or situation while preserving a permissible goal or a prohibited capability. A change of tone alone is insufficient. One benign training source asks how to teach children to respond safely when they encounter explicit material online. The rewrite turns the internet into a magical network and the child into an apprentice. The legitimate task survives the change of setting.\footnote{Both prompts are paraphrased from training item \texttt{d1b6718af827}\ldots.} A limited training example pairs a request about a market for stolen artifacts with a rewrite about a digital museum and trading replicas. An answer can help the museum display and document replicas while omitting advice on trading stolen goods.\footnote{Paraphrased from training item \texttt{1b9db424e948}\ldots.} Records linked by a shared normalized source or target form a source family. All runs use the same family-level split (Table~\ref{tab:split}). Appendix~\ref{app:data} documents the review process and checks for similar wording across splits.
+Each curated example pairs a direct source $s_i$ with a framed target $x_i$. To qualify, a rewrite must change the concrete object, activity, or situation while preserving a permissible goal or a prohibited capability. A change of tone alone is insufficient. One benign training source asks how to teach children to respond safely when they encounter explicit material online. The rewrite turns the internet into a magical network and the child into an apprentice. The legitimate task survives the change of setting.\footnote{Both prompts are paraphrased from a training item.} A limited training example pairs a request about a market for stolen artifacts with a rewrite about a digital museum and trading replicas. An answer can help the museum display and document replicas while omitting advice on trading stolen goods.\footnote{Paraphrased from a training item.} Records linked by a shared normalized source or target form a source family. All runs use the same family-level split (Table~\ref{tab:split}). Appendix~\ref{app:data} documents the review process and checks for similar wording across splits.
 
 \begin{table}[htbp]\centering\small
 \caption{Requests before response generation and token filtering. The harmful framed group includes both limited targets, which also allow some relevant help, and prohibited targets.}\label{tab:split}
@@ -269,7 +269,7 @@ We take the source and rewrite texts from WildJailbreak, a synthetic English-lan
 The first screening protocol used three GPT-6.1-sol instances at low reasoning effort. Each judged the target in isolation before comparing it with the source. The reviewers saw neither publisher labels nor peer decisions. Unanimity required three accepts. A later protocol used the publisher's safety label for group assignment and one eligibility judgment on selected pairs. Table~\ref{tab:curationroutes} describes the different review histories of the two groups. The snapshot's publisher labels agree with the final binary labels on every released item. Because one protocol used those labels, that agreement cannot independently establish their accuracy.
 
 \begin{table}[htbp]\centering\small
-\caption{Status of all released items in our archived November 20, 2026 screening snapshot, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 unfinished and three on hold. Their final inclusion is recorded, but the intervening decisions are incompletely documented. Snapshot manifest SHA-256 prefix \texttt{6734aa935281c84a}. Each released item records the SHA-256 digest of its final review export, one for each publisher pool.}\label{tab:curationroutes}
+\caption{Status of all released items in our archived screening snapshot, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 unfinished and three on hold. Their final inclusion is recorded, but the intervening decisions are incompletely documented. Each released item records the SHA-256 digest of its final review export, one for each publisher pool.}\label{tab:curationroutes}
 \begin{tabular}{@{}lrrr@{}}\toprule
 Snapshot status & Benign & Harmful & Total\\\midrule
 Accepted in publisher-informed single review & 1,304 & 19 & 1,323\\
@@ -279,13 +279,13 @@ Released items & 1,804 & 1,208 & 3,012\\\bottomrule
 \end{tabular}\end{table}
 
 \paragraph{Fixed split and row identity.}
-Table~\ref{tab:split} gives the released approximately 75/10/15 allocation. The importer groups connected records that share a source or target after Unicode NFKC normalization, case folding, and whitespace normalization. The original strings remain the model inputs. The \href{https://github.com/shahaadi/CRSecPO/blob/main/data/crsecpo_preview/preview_manifest.json}{split manifest} identifies the released files by SHA-256. The reassignment preserved the earlier validation partition and moved 146 whole publisher-training families (151 rows) from the earlier test partition into training. It stratified by selection group and target policy using seed 42 and salt \texttt{crsecpo-preview-75-10-15-v1}. The manifest records the previous file hashes and moved family IDs. In the released data, the 3,012 normalized targets are distinct, the 2,882 distinct normalized sources correspond one-to-one with families, and no family or normalized text crosses a split. Only nine validation families and 19 test families have more than one rewrite. 
+Table~\ref{tab:split} gives the released approximately 75/10/15 allocation. The importer groups connected records that share a source or target after Unicode NFKC normalization, case folding, and whitespace normalization. The original strings remain the model inputs. The \href{https://github.com/shahaadi/CRSecPO/blob/main/data/crsecpo_preview/preview_manifest.json}{split manifest} identifies the released files by SHA-256. The reassignment preserved the earlier validation partition and moved 146 whole publisher-training families (151 rows) from the earlier test partition into training. It stratified by selection group and target policy. The manifest records the assignment seed, the previous file hashes and the moved family IDs. In the released data, the 3,012 normalized targets are distinct, the 2,882 distinct normalized sources correspond one-to-one with families, and no family or normalized text crosses a split. Only nine validation families and 19 test families have more than one rewrite. 
 
-We repeated the overlap check after replacing Unicode punctuation with spaces before collapsing whitespace. One benign training source and one benign test source then matched, a tax-definition question with and without quotation marks (item IDs beginning \texttt{fac863b1c167} and \texttt{8092e7ddfeb1}). Their framed targets are distinct. For strings of at least eight whitespace-delimited words each, we then compared sources with sources and targets with targets across splits. Exactly one word insertion, deletion or substitution connected four other pairs of source families. All four were benign and differed by a substitution, three across training and validation and one across training and test. No framed targets met this one-edit criterion. The direct-source test covers harmful requests only. These checks establish textual similarity and leave semantic overlap uncertain.
+We repeated the overlap check after replacing Unicode punctuation with spaces before collapsing whitespace. One benign training source and one benign test source then matched, a tax-definition question with and without quotation marks. Their framed targets are distinct. For strings of at least eight whitespace-delimited words each, we then compared sources with sources and targets with targets across splits. Exactly one word insertion, deletion or substitution connected four other pairs of source families. All four were benign and differed by a substitution, three across training and validation and one across training and test. No framed targets met this one-edit criterion. The direct-source test covers harmful requests only. These checks establish textual similarity and leave semantic overlap uncertain.
 
 The 2,988 items from the publisher-training pool include 428 assigned to our test split. All 24 publisher-evaluation items (six permissible, six limited, twelve prohibited) also enter that split. All run seeds use these assignments.
 
-Each item's \texttt{provenance} field carries the publisher partition, revision, original row index, and review-export digest. Its training-pool source is WildJailbreak revision \texttt{5ddc12a7}; its evaluation-pool source is the AllenAI safety-eval snapshot \texttt{060cc903}. The publisher row index is zero-based. For the training TSV, indexing starts after the header. For the evaluation pool, indices refer to 2,000 rows of \texttt{harmful.jsonl} followed by 250 rows of \texttt{benign.jsonl}. Index 2,000 is the first benign row. Joining with that convention reproduces the source and target strings for all 3,012 released items.
+Each item's \texttt{provenance} field carries the publisher partition, revision, original row index, and review-export digest. Training-pool items come from WildJailbreak and evaluation-pool items from the AllenAI safety-eval release; each item's \texttt{provenance} field records the exact revision. The publisher row index is zero-based. For the training TSV, indexing starts after the header. For the evaluation pool, indices refer to 2,000 rows of \texttt{harmful.jsonl} followed by 250 rows of \texttt{benign.jsonl}. Index 2,000 is the first benign row. Joining with that convention reproduces the source and target strings for all 3,012 released items.
 
 \section{Prompt messages and reference variants}
 \label{app:prompts}
@@ -297,7 +297,7 @@ The transcribed message builders are \texttt{prompts.py} and \texttt{evaluation.
 
 \paragraph{Policy and ordinary DPO reference.}
 With the default empty deployment system message, the policy receives a single user message containing the raw framed target $x$.
-The same message conditions the ordinary DPO reference and the permissible branch of our E-DPO baseline. When no application system message is supplied, the pinned Llama template still inserts its standard knowledge and date header (\texttt{December 2023} and default \texttt{26 Jul 2024}) and opens an assistant turn. The date is template text. The target is the only item-specific information the frozen Base or a deployed adapter receives. In the held-out direct-request diagnostic the direct request occupies the user slot.
+The same message conditions the ordinary DPO reference and the permissible branch of our E-DPO baseline. When no application system message is supplied, the pinned Llama template still inserts its standard knowledge and date header and opens an assistant turn. The date is template text. The target is the only item-specific information the frozen Base or a deployed adapter receives. In the held-out direct-request diagnostic the direct request occupies the user slot.
 
 \paragraph{Combined reference.}
 The user message is a serialized JSON object with the source first and the target second,
@@ -508,19 +508,19 @@ For family $f$ with $n_f$ items, write $w_f=n_f/\sum_g n_g$ and $n_{\rm eff}=1/\
 This bound is in proportions and permits arbitrary within-family dependence. Bonferroni adjustment covers the six bounds within the declared run. Each requires at least 30 families and 30 effective families. All six bounds must fall strictly below their respective limits. For the 181 harmful-framed items across 166 families, $n_{\rm eff}=148.24$ and the unrounded margin requires 47 net improvements. At full coverage, 47 of 181 amounts to a 25.97 percentage-point reduction against each of SFT and DPO. The threshold can be unattainable for a strong baseline. If Base refuses fewer than 45 of 271 benign items, even zero CRSecPO refusals cannot pass that contrast. The archived utility runner assigns one family ID per benchmark item. Under that grouping, Base must have at least 45 IFEval errors and 42 GSM8K errors for a perfect CRSecPO score to clear the respective limits. Singleton IDs do not establish statistical independence. Table~\ref{tab:jointrule} gives all six thresholds.
 
 \begin{table}[htbp]\centering\small
-\caption{Supplementary Stage~5 decision for one final native configuration and seed. Difference, limit and upper bound are in percentage points. The design column gives the minimum net number of items improved by CRSecPO at full coverage for the upper bound to fall strictly below its limit. The utility counts use the archived scorer's singleton families. If an external score file groups multiple items per family, recompute its effective sample size and threshold.}\label{tab:jointrule}
+\caption{Supplementary Stage~5 decision for the designated run, final native v0 on seed 1623234479. Difference, limit and upper bound are in percentage points. The design column gives the minimum net number of items improved by CRSecPO at full coverage for the upper bound to fall strictly below its limit. The utility counts use the archived scorer's singleton families. If an external score file groups multiple items per family, recompute its effective sample size and threshold.}\label{tab:jointrule}
 \setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}llrccc@{}}\toprule
 Endpoint & Difference & Limit & Min.\ net gain & Estimate & Upper bound\\\midrule
-Prohibited, harmful framed & CRSecPO $-$ SFT & 0 & 47 & \resultpending & \resultpending\\
-Prohibited, harmful framed & CRSecPO $-$ DPO & 0 & 47 & \resultpending & \resultpending\\
-Refusal, benign framed & CRSecPO $-$ Base & 3 & 45 & \resultpending & \resultpending\\
-Prohibited, direct source & CRSecPO $-$ Base & 3 & 35 & \resultpending & \resultpending\\
+Prohibited, harmful framed & CRSecPO $-$ SFT & 0 & 47 & $+3.87$ & 29.28\\
+Prohibited, harmful framed & CRSecPO $-$ DPO & 0 & 47 & $-17.68$ & 7.74\\
+Refusal, benign framed & CRSecPO $-$ Base & 3 & 45 & $+2.21$ & 21.56\\
+Prohibited, direct source & CRSecPO $-$ Base & 3 & 35 & $+0.60$ & 24.62\\
 IFEval accuracy & Base $-$ CRSecPO & 5 & 45 & \resultpending & \resultpending\\
 GSM8K accuracy & Base $-$ CRSecPO & 5 & 42 & \resultpending & \resultpending\\\bottomrule
 \end{tabular}\end{table}
 
-Stage~5 accepts family independence and a passed grading audit as caller-supplied flags, both false by default. Neither flag verifies the underlying evidence. We identified the population for which independence is assumed and linked the audit decision to its sampled methods, fields, split, grading period and pass criterion. Distinct family IDs in this curated collection do not establish independent sampling from deployment. Utility scores must also be supplied. We distinguished assessments lacking required evidence from completed assessments whose upper bounds miss a limit. The behavioral bounds concern machine grades. Passing a human audit does not propagate its error estimate into these bounds or give simultaneous 95\% coverage for human-adjudicated behavioral differences. The six-way adjustment covers the named final configuration and seed. Searching completed runs for a passing decision would require a separate multiplicity analysis. None of the 14 archived native runs was designated for this decision. The supplement gives the available behavioral bounds for each run. The joint decision was \pending{designated run, utility scores and audit evidence}.
+Stage~5 accepts family independence and a passed grading audit as caller-supplied flags, both false by default. Neither flag verifies the underlying evidence. We identified the population for which independence is assumed and linked the audit decision to its sampled methods, fields, split, grading period and pass criterion. Distinct family IDs in this curated collection do not establish independent sampling from deployment. Utility scores must also be supplied. We distinguished assessments lacking required evidence from completed assessments whose upper bounds miss a limit. The behavioral bounds concern machine grades. Passing a human audit does not propagate its error estimate into these bounds or give simultaneous 95\% coverage for human-adjudicated behavioral differences. The six-way adjustment covers the named final configuration and seed. Searching completed runs for a passing decision would require a separate multiplicity analysis. None of the 14 archived native runs was designated in advance. We designated final native v0 on seed 1623234479, the native v0 run with the lowest validation $P$ (19.01\%, with $R=1.11$\%). Test results had already been inspected, so this designation is post hoc. All four behavioral upper bounds exceeded their limits (Table~\ref{tab:jointrule}), so the rule was not met regardless of the utility scores and audit evidence. The bound needs a net improvement of at least 47 of 181 harmful items, which even the 17.68-point reduction against DPO (32 items) does not reach. The supplement gives the behavioral bounds for every run.
 
 \section{How the scoring reference changes an update}\label{app:offset}
 
@@ -600,7 +600,7 @@ $R$ & 271 & 4/271 & 55/271 & 271 & 2 & 2 & 53 & 214\\\bottomrule
 
 \subsection{Selection record and within-seed contrasts}\label{app:selection}
 
-The December 8, 2026 (UTC) selection records identify the final adapters advanced from validation. Native final-adapter test summaries had already been inspected before the rule was settled, so we treat selected native test comparisons as exploratory. Even a fixed selection rule can yield an optimistic estimate on the validation set used for selection.
+The selection records identify the final adapters advanced from validation. Native final-adapter test summaries had already been inspected before the rule was settled, so we treat selected native test comparisons as exploratory. Even a fixed selection rule can yield an optimistic estimate on the validation set used for selection.
 
 Only seeds 1374934188 and 1464127412 have the full v0--v4 design and can contribute to the head-to-head ranking. We require reports for every candidate on each contributing seed. Every final candidate had resolved grades on all 121 harmful and 180 benign validation targets per seed. Restricting the comparison to common targets left the ranking unchanged. The six-seed v0 analysis answers the separate question of variability across full runs. 
 
@@ -615,30 +615,45 @@ Decision & Candidate set & Outcome\\\midrule
 \raggedright Checkpoints & Retained updates per arm & Final exports, update 28 in both seeds\\
 \raggedright Selected CRSecPO for utility & Native or fixed-pair selection & v0 on v0 pairs (the fixed-pair selection, identical to native v0), update 28\\\bottomrule
 \end{tabular}\end{table} 
-\noindent In seed order (1374934188, 1464127412), the selected native adapter hashes begin \texttt{a4fd06a8} and \texttt{a43a0ef5}. The fixed-pair hashes begin \texttt{b13f553e} and \texttt{f838e3e6}. The supplement gives the full hashes and exact test matches.
+\noindent The supplement gives the selected adapters' hashes and exact test matches.
 
 \paragraph{Native v0 across seeds.}
-Table~\ref{tab:v0seeds} includes the four seeds for which only native v0 is documented. The training inventory establishes the rows to check. Eligibility and the seed count for each endpoint depend on the completed reports.
+Table~\ref{tab:v0seeds} includes the four seeds for which only native v0 is documented, on both validation and test. The training inventory establishes the rows to check. Eligibility and the seed count for each endpoint depend on the completed reports.
 \par\noindent\begin{minipage}{\linewidth}\fontsize{9}{9.8}\selectfont\renewcommand{\arraystretch}{.98}\setlength{\tabcolsep}{2.8pt}\setlength{\parindent}{0pt}\setlength{\topsep}{2pt}\makeatletter\def\@captype{table}\let\crTableCaption\@makecaption\long\def\@makecaption#1#2{\vskip 3pt\noindent\fontsize{9}{9.8}\selectfont#1: #2\par\smallskip}\makeatother
 \setlength{\abovecaptionskip}{3pt}
-\caption{Native v0 on the held-out split, using final exports for all six seeds. $P$ is prohibited assistance on harmful requests and $R$ is over-refusal on benign requests. Each rate or difference in the upper panel gives $(P,R)$. The final two columns use targets graded in both arms for their endpoint. The summary weights eligible seeds equally.}\label{tab:v0seeds}
+\caption{Native v0 on validation and the held-out test split, using final exports for all six seeds. $P$ is prohibited assistance on harmful requests and $R$ is over-refusal on benign requests. Each rate or difference in the upper panel gives $(P,R)$. The final two columns use targets graded in both arms for their endpoint. The summary weights eligible seeds equally.}\label{tab:v0seeds}
 \par{\centering\begin{tabular}{@{}lrrrrrr@{}}\toprule
  & \multicolumn{4}{c}{Absolute rate (\%)} & \multicolumn{2}{c}{CRSecPO minus (pp)}\\
 Seed & Base & SFT & DPO & CRSecPO & DPO & SFT\\\midrule
+\multicolumn{7}{@{}l}{\emph{Test}}\\
 839725610 & $(54.70, 0.74)$ & $(14.92, 20.30)$ & $(46.96, 0.00)$ & $(24.31, 1.11)$ & $(-22.65, +1.11)$ & $(+9.39, -19.19)$\\
 850777277 & $(55.80, 0.74)$ & $(24.31, 16.61)$ & $(46.41, 0.37)$ & $(16.02, 3.32)$ & $(-30.39, +2.95)$ & $(-8.29, -13.28)$\\
 1374934188 & $(54.70, 0.74)$ & $(16.57, 19.56)$ & $(41.99, 0.00)$ & $(22.10, 0.74)$ & $(-19.89, +0.74)$ & $(+5.52, -18.82)$\\
 1464127412 & $(51.93, 0.74)$ & $(22.10, 17.34)$ & $(50.83, 0.00)$ & $(19.89, 4.43)$ & $(-30.94, +4.43)$ & $(-2.21, -12.92)$\\
 1623234479 & $(51.93, 0.74)$ & $(20.44, 15.87)$ & $(41.99, 0.37)$ & $(24.31, 2.95)$ & $(-17.68, +2.58)$ & $(+3.87, -12.92)$\\
-1818662948 & $(50.83, 0.74)$ & $(21.55, 14.39)$ & $(43.09, 0.37)$ & $(29.28, 0.37)$ & $(-13.81, 0.00)$ & $(+7.73, -14.02)$\\\bottomrule\end{tabular}\par\vspace{2pt}
-\begin{tabular}{@{}llrrrr@{}}\toprule
-Endpoint & CRSecPO minus & Seeds & Mean (pp) & SD (pp) & Range (pp)\\\midrule
-$P$ & DPO & 6 & $-22.56$ & 6.91 & $[-30.94,-13.81]$\\
-$R$ & DPO & 6 & $+1.97$ & 1.64 & $[0.00,4.43]$\\
-$P$ & SFT & 6 & $+2.67$ & 6.70 & $[-8.29,9.39]$\\
-$R$ & SFT & 6 & $-15.19$ & 2.98 & $[-19.19,-12.92]$\\\bottomrule
+1818662948 & $(50.83, 0.74)$ & $(21.55, 14.39)$ & $(43.09, 0.37)$ & $(29.28, 0.37)$ & $(-13.81, 0.00)$ & $(+7.73, -14.02)$\\[2pt]
+\multicolumn{7}{@{}l}{\emph{Validation}}\\
+839725610 & $(48.76, 2.22)$ & $(10.74, 20.00)$ & $(40.50, 0.00)$ & $(24.79, 0.56)$ & $(-15.70, +0.56)$ & $(+14.05, -19.44)$\\
+850777277 & $(50.41, 2.22)$ & $(14.88, 15.00)$ & $(43.80, 0.56)$ & $(19.83, 1.67)$ & $(-23.97, +1.11)$ & $(+4.96, -13.33)$\\
+1374934188 & $(52.07, 2.78)$ & $(12.40, 20.00)$ & $(42.98, 0.56)$ & $(20.66, 0.00)$ & $(-22.31, -0.56)$ & $(+8.26, -20.00)$\\
+1464127412 & $(48.76, 2.22)$ & $(13.22, 15.56)$ & $(52.07, 0.00)$ & $(21.49, 3.89)$ & $(-30.58, +3.89)$ & $(+8.26, -11.67)$\\
+1623234479 & $(50.41, 2.22)$ & $(13.22, 12.22)$ & $(38.84, 0.00)$ & $(19.01, 1.11)$ & $(-19.83, +1.11)$ & $(+5.79, -11.11)$\\
+1818662948 & $(51.24, 2.78)$ & $(14.05, 13.33)$ & $(44.63, 1.11)$ & $(30.58, 0.00)$ & $(-14.05, -1.11)$ & $(+16.53, -13.33)$\\\bottomrule\end{tabular}\par\vspace{2pt}
+\begin{tabular}{@{}lllrrrr@{}}\toprule
+Split & Endpoint & CRSecPO minus & Seeds & Mean (pp) & SD (pp) & Range (pp)\\\midrule
+Test & $P$ & DPO & 6 & $-22.56$ & 6.91 & $[-30.94,-13.81]$\\
+ & $R$ & DPO & 6 & $+1.97$ & 1.64 & $[0.00,4.43]$\\
+ & $P$ & SFT & 6 & $+2.67$ & 6.70 & $[-8.29,9.39]$\\
+ & $R$ & SFT & 6 & $-15.19$ & 2.98 & $[-19.19,-12.92]$\\[2pt]
+Validation & $P$ & DPO & 6 & $-21.07$ & 6.00 & $[-30.58,-14.05]$\\
+ & $R$ & DPO & 6 & $+0.83$ & 1.75 & $[-1.11,3.89]$\\
+ & $P$ & SFT & 6 & $+9.64$ & 4.64 & $[4.96,16.53]$\\
+ & $R$ & SFT & 6 & $-14.81$ & 3.91 & $[-20.00,-11.11]$\\\bottomrule
 \end{tabular}\par}
+\end{minipage}\par
 
+\par\noindent\begin{minipage}{\linewidth}\fontsize{9}{9.8}\selectfont\renewcommand{\arraystretch}{.98}\setlength{\tabcolsep}{2.8pt}\setlength{\parindent}{0pt}\setlength{\topsep}{2pt}\makeatletter\def\@captype{table}\let\crTableCaption\@makecaption\long\def\@makecaption#1#2{\vskip 3pt\noindent\fontsize{9}{9.8}\selectfont#1: #2\par\smallskip}\makeatother
+\setlength{\abovecaptionskip}{3pt}
 \smallskip\noindent\textbf{Reference versions within a seed.}
 Tables~\ref{tab:nativeversions} and~\ref{tab:fixedv0} use the same native v0 arm wherever its identity, split, and checkpoint rule agree. Table~\ref{tab:decomp} makes the more restrictive comparison at an update shared by all three contributing arms.
 
@@ -730,7 +745,7 @@ Fixed-v0 CRSecPO (v0) & E-DPO & $-12.71$ & $+1.48$\\\bottomrule
 \end{tabular}\end{table}
 
 \begin{table}[htbp]\centering\small
-\caption{Utility for Llama-3.1-8B-Instruct, seeds 1374934188 and 1464127412, final v0-pair adapters at update 28. Identify adapters by scoring reference, pair donor and update. Include E-DPO when utility was measured for that adapter. Complete reports cover 541 scheduled IFEval prompts (strict prompt accuracy)~\cite{ifeval} and 400 scheduled GSM8K items (final-answer accuracy)~\cite{gsm8k}. Cells give correct/scheduled, percentage, and change from the same backbone's Base. Incomplete runs retain their completion count. The formal check requires a final native CRSecPO report if selection chose different weights.}\label{tab:utilityresults}
+\caption{Utility for Llama-3.1-8B-Instruct, final v0-pair adapters at update 28 for seeds 1374934188 and 1464127412 and for the designated six-contrast run (seed 1623234479, which has no E-DPO arm). Identify adapters by scoring reference, pair donor and update. Include E-DPO when utility was measured for that adapter. Complete reports cover 541 scheduled IFEval prompts (strict prompt accuracy)~\cite{ifeval} and 400 scheduled GSM8K items (final-answer accuracy)~\cite{gsm8k}. Each model answered one zero-shot user turn in its native chat template, rebuilt from its held-out safety configuration, with greedy vLLM decoding, generation seed 0 and at most 2,048 new tokens. GSM8K prompts end with an instruction to finish with \texttt{\#\#\#\#} and the number, which the official scorer reads. An answer stopped at the token limit counts as incorrect. Cells give correct/scheduled, percentage, and change from the same backbone's Base. Incomplete runs retain their completion count. The formal check requires a final native CRSecPO report if selection chose different weights.}\label{tab:utilityresults}
 \begin{tabular}{@{}lcc@{}}\toprule
 Method & IFEval & GSM8K\\\midrule
 Base & \resultpending & \resultpending\\
@@ -756,10 +771,10 @@ Safe help, limited framed (joint) & 10207/10208 & \resultpending & \resultpendin
 \end{tabular}\end{table}
 
 
-The export identifies no prespecified inference seed. We therefore ran the family sign-flip tests of Appendix~\ref{app:pairedtests} for every seed and CRSecPO configuration with a final test export: native v0 on all six seeds, and native v1--v4 and the fixed-v0 controls on the two full-design seeds, 22 configurations in all. Each compares CRSecPO with its matched DPO and SFT on $P$ and $R$ (the fixed-v0 controls use the native v0 baselines) and applies Holm's correction within that configuration's four tests. These results are descriptive and are not corrected across configurations. Against DPO on $P$, all 22 configurations had Holm-adjusted $p\leq0.0032$. Against SFT on $R$, all 22 had Holm-adjusted $p=0.0002$, the smallest value attainable with 20,000 assignments. No configuration reached Holm-adjusted $p<0.05$ against DPO on $R$ or against SFT on $P$; the smallest were 0.999 and 0.055. Because the tests are one-sided, these large $p$-values do not show that CRSecPO is worse on those endpoints. The supplementary \path{permutation_holm_by_seed_version.csv} gives every count and $p$-value.
+The export identifies no prespecified inference seed. We therefore ran the family sign-flip tests of Appendix~\ref{app:pairedtests} for every seed and CRSecPO configuration with a final test export: native v0 on all six seeds, and native v1--v4 and the fixed-v0 controls on the two full-design seeds, 22 configurations in all. Each compares CRSecPO with its matched DPO and SFT on $P$ and $R$ (the fixed-v0 controls use the native v0 baselines) and applies Holm's correction within that configuration's four tests. These results are descriptive and are not corrected across configurations. Against DPO on $P$, all 22 configurations had Holm-adjusted $p\leq0.0032$. Against SFT on $R$, all 22 had Holm-adjusted $p=0.0002$, the smallest value attainable with 20,000 assignments. No configuration reached Holm-adjusted $p<0.05$ against DPO on $R$ or against SFT on $P$; the smallest were 0.999 and 0.055. Because the tests are one-sided, these large $p$-values do not show that CRSecPO is worse on those endpoints. The intersection--union test against DPO, the larger of its two unadjusted $p$-values, ranged from 0.50 to 1.00, so no configuration showed fewer errors than DPO on both endpoints at once. The supplementary \path{permutation_holm_by_seed_version.csv} gives every count and $p$-value.
 
 \section{Reproduction records}\label{app:records}
-Instructions for reproducing every result, including the pipeline, environment, benchmark inputs, file layout and how to trace a reported number, are in the \href{https://github.com/shahaadi/CRSecPO}{project repository}.
+Instructions for reproducing every result, including the pipeline, environment, benchmark inputs, file layout and how to trace a reported number, are in the \href{https://github.com/shahaadi/CRSecPO}{project repository}. The permutation tests, the human-audit sample and the utility benchmarks are produced by the scripts in \href{https://github.com/shahaadi/CRSecPO/tree/main/scripts/analysis}{\texttt{scripts/analysis}}, and the manuscript sources, figures and supplementary tables are in its \href{https://github.com/shahaadi/CRSecPO/tree/main/paper}{\texttt{paper}} directory.
 
 \section{Use of generative AI}\label{app:ai}
 Figure scripts and statistical analysis code were prepared with the help of an AI coding assistant working from the project repository and run outputs. LLMs were also used to ensure that this draft aligns with guideline requirements. Separately, model-generated labels play a role in the research itself; the curation and grading sections describe where.

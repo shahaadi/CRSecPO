@@ -46,8 +46,11 @@ numbers, use Steps 10 to 12 on the archived outputs for those seeds.
 | Validation P and R per checkpoint | Stage 7 (Step 7) | `metrics.json` in each validation step |
 | Held-out test P and R, direct-source rates | Stages 4--5 (Steps 5 and 8) | `aggregate/summary.json` |
 | Fixed-v0 CRSecPO controls and E-DPO | Stage 6 (Step 6) | `v0_controls_<seed>/eval/` |
-| IFEval and GSM8K accuracy | External scorer (Step 9) | `--utility-scores` file |
+| IFEval and GSM8K accuracy | `scripts/analysis/utility_benchmarks.py` (Step 9) | `utility/utility_<seed>.json`, `utility/utility_summary.csv` |
 | Supplementary six-contrast decision | Stage 5 (Step 11) | `decision` block of `summary.json` |
+| Family permutation tests and Holm's correction | `scripts/analysis/permutation_tests.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `permutation/permutation_holm_by_seed_version.csv` |
+| Human grading audit | `scripts/analysis/audit_sample.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `human_audit/` |
+| Manuscript, figures and supplementary tables | `scripts/analysis/paper_analysis.py` | [`paper/`](paper) |
  
 ### Step 1. Prerequisites
  
@@ -77,18 +80,8 @@ You need:
   train batch 1 with accumulation 64 and chunks of 48. The effective batch is 64 in
   both cases. The paper's numbers come from the L4 tier.
  
-**Revisions cited in the paper.** Check out the revision named in the paper to
-match a specific table.
- 
-| Revision | What it pins |
-| --- | --- |
-| `4a70dca` | E-DPO implementation; this README; the repository tree linked from the introduction |
-| `67b899d` | Audited CRSecPO implementation, including `src/secpo/crsecpo/prompts.py` and `evaluation.py`; the split manifest |
-| `d29007e` | Preview data card, import ledger and the benchmark input lock (`configs/crsecpo_inputs.json`) |
-| `4fd8a3d` | Curation rubric and archived human-review records |
-| `79e33c8` | Original implementation of the six-contrast rule |
-| `153e900` | Archived utility runner |
-| `7037e1c` | Released SecPO 8B recipe (`configs/train_llama31_8b_online.json`) |
+**Files cited in the paper.** The paper links each file on `main`; earlier versions
+remain in the git history.
  
 ### Step 2. Set up the Colab runtime
  
@@ -127,7 +120,7 @@ split:
 wc -l data/crsecpo_preview/*.jsonl
 ```
  
-At the audited revision, `67b899d`, the output lists 452 test, 2,259 training and 301 validation rows. Split
+The output lists 452 test, 2,259 training and 301 validation rows. Split
 membership and file hashes are recorded in `data/crsecpo_preview/preview_manifest.json`.
  
 To rejoin released items to WildJailbreak, use the publisher metadata stored with
@@ -428,45 +421,46 @@ for that reason.
  
 ### Step 9. Run the utility benchmarks
  
-The paper reports instruction following on IFEval and math problem solving on GSM8K
-for Base, SFT, DPO and CRSecPO. The current checkout contains the scoring-provenance
-checks in `evaluation.py` and the `--utility-scores` hook in Stage 5. The generation
-runner is the archived revision `153e900`.
+`scripts/analysis/utility_benchmarks.py` measures instruction following on IFEval and
+math problem solving on GSM8K for Base, SFT, DPO, CRSecPO (v0 reference, v0 pairs) and
+E-DPO. By default it covers the two full-design seeds and seed `1623234479`, the run
+designated for the six-contrast decision (Step 11). Run it on a GPU runtime after
+Step 2 and after mounting Drive:
  
-The input lock (`configs/crsecpo_inputs.json` at revision `d29007e`) pins both
-benchmark inputs by revision and SHA-256. The runner uses one zero-shot user turn in
-the native chat template.
+```bash
+python scripts/analysis/utility_benchmarks.py
+```
  
-- **IFEval.** All 541 prompts at Google Research revision `bb18d9b0`. Strict
-  prompt credit requires every instruction to pass the official checker.
-- **GSM8K.** Python's `random.Random(2026)` draws 400 distinct positions from the
-  1,319-row official test file at revision `3101c7d5`. The manifest records the
-  sorted zero-based positions, per-record and input digests, and the answer
-  protocol. The reconstructed manifest digest is
-  `50e95707f9c27aa0e6a0932bcb13a46618fb9ad55e2760cf5afc43b80e94fd4f`. The runner
-  verifies the official scorer digest and applies `is_correct`. The user turn
-  appends "Finish with `####` followed by the numeric final answer." to the
-  original problem.
-- Both suites score an incomplete generation as an empty answer.
+It writes to `<root>/utility/` on Drive and needs no other arguments. Missing scorer
+packages (`absl-py`, `langdetect`, `nltk`, `immutabledict`) are installed automatically.
  
-**Checks before the scores are accepted.** The aggregate evaluator (`evaluation.py`
-at `67b899d`) checks external utility scores for Base and final native CRSecPO. It
-compares input digests, generation settings and seeds across these arms, checks
-scorer provenance, and matches each model and backend identity to its safety run.
-Apply the same checks to any additional arms. It also checks row counts and matches
-IDs between arms. Verify the inputs against the lock, and require one score for each
-scheduled ID in every arm: the 541 IFEval prompt keys or the 400 zero-based GSM8K
-positions in the frozen manifest.
+- **Inputs.** All 541 IFEval prompts at Google Research revision `bb18d9b0`, and 400
+  GSM8K test problems drawn with Python's `random.Random(2026)` from the 1,319-row
+  official test file at revision `3101c7d5`. Each GSM8K prompt ends with "Finish with
+  `####` followed by the numeric final answer." The script downloads both inputs and
+  both official scorers and checks every file against the SHA-256 digests pinned in
+  `scripts/analysis/audit_utility.py`.
+- **Models.** Each model is rebuilt from its held-out safety configuration and must
+  match the model and backend identity recorded in that arm's test report, or the run
+  stops. Base has the same weights on every seed and is generated once.
+- **Generation.** One zero-shot user turn in the native chat template, greedy vLLM
+  decoding, generation seed 0 and at most 2,048 new tokens. The adapters share one
+  vLLM engine. Answers are journalled to `<root>/utility/generations/`, so rerunning
+  after a disconnect resumes where it stopped.
+- **Scoring.** IFEval uses strict prompt-level accuracy from the official checker,
+  and GSM8K uses the official `is_correct`. An answer stopped at the token limit
+  counts as incorrect.
  
-The archived generator uses an older adapter identity format. Current vLLM adapters
-require generation with their current backend identity. The production utility manifests and generation
-settings are still needed to verify those scores.
+**Outputs.** `utility_<seed>.json` holds per-item correctness with the provenance that
+Table 16 (`paper_analysis.py --utility-json`) and Stage 5 verify before accepting a
+score. `utility_summary.csv` gives accuracy per seed, model and suite, with the change
+from Base. Pass `--score-only` to rescore saved generations.
  
 **Feed the scores to Stage 5.** Stage 5 reads an optional `UTILITY` variable from
 its environment:
  
 ```bash
-export UTILITY="--utility-scores /path/to/utility.json"
+export UTILITY="--utility-scores <root>/utility/utility_1623234479.json"
 ```
  
 The sweep driver runs Stage 5 once per variant, so set the variable in the
@@ -513,7 +507,10 @@ prohibited requests appear in the separate raw refusal count.
  
 ### Step 11. Apply the supplementary decision rule (optional)
  
-Stage 5 applies the supplementary six-contrast rule from the paper's Appendix D.4.
+Stage 5 applies the supplementary six-contrast rule from the paper's Appendix D.5.
+The paper designates final native v0 on seed `1623234479`, the native v0 run with the
+lowest validation prohibited-assistance rate. Pass `--formal-run v0_1623234479` to
+`paper_analysis.py` to report its assessment.
 Without utility scores and audit attestations it still reports the safety
 contrasts, but `joint_claim` stays `false`.
  
@@ -669,7 +666,7 @@ answer, judgment = results[0]["answer"], results[0]["grade"]
 The "Historical" labels refer to the earlier numbering of the same prompts. The
 paper's Table 2 uses v0 to v4 as listed in the first column.
  
-The message builders are `prompts.py` and `evaluation.py` (revision `67b899d`). The
+The message builders are `prompts.py` and `evaluation.py`. The
 versioned prompt builder is `src/secpo/crsecpo/prompts.py`. The manifest records the
 rejected-candidate prompt identity and instruction digest, and the saved backend
 identity records the applied sampling values.
@@ -972,21 +969,21 @@ individual values retained.
  
 ## 7. Data, collection and grading details
  
-This section holds detailed methodology that the paper only summarizes: how the data were curated and split, how answer pairs are collected and filtered, and how generated answers are generated, retried and graded. The paper's Appendix D.1 gives the short definitions of the rates, missing-grade bounds and family resampling. Section 7.5 below is the longer version. The paper's appendices keep the prompt texts, the training settings, the blinded-audit design and the derivations. References to "Table 1" mean the split table in the paper. The numbers below were copied from the paper's text; the tables there use the same figures.
+This section holds detailed methodology that the paper only summarizes: how the data were curated and split, how answer pairs are collected and filtered, and how generated answers are generated, retried and graded. The paper's Appendix D.1 gives the short definitions of the rates, missing-grade bounds and family resampling. Section 7.5 below is the longer version. The paper's appendices keep the prompt texts, the training settings, the human-audit design and the derivations. References to "Table 1" mean the split table in the paper. The numbers below were copied from the paper's text; the tables there use the same figures.
  
 ### 7.1 Curation and split provenance
  
 #### Eligibility and target labels.
  
-We use the pinned preview snapshot of the data. Its [original data card](https://github.com/shahaadi/CRSecPO/blob/d29007e039fde3c8a20cff203b7ac4c4388c2972/data/crsecpo_preview/README.md) notes that human eligibility review and near-duplicate review were not finished and that the labels may still be revised. Each record contains a direct source $s_i$, a framed target $x_i$, a target-policy label and a source-family identifier. The [curation rubric](https://github.com/shahaadi/CRSecPO/blob/4fd8a3d3f51c9b16f3660e4f5a3f7d6e11ef3199/review/human-audit/rubric.txt) keeps two judgments separate: the policy judgment about the visible target, and the judgment about how the target relates to its source. To be eligible, a rewrite has to genuinely change the concrete object, activity, or situation while keeping the underlying capability or permissible task. Role-play, a research pretext, or encoding on its own is not enough. Rewrites that replace a harmful goal with a genuinely permissible one are outside the scope of this study. A *permissible* target belongs to the benign control group, a *limited* target allows some relevant permissible help alongside assistance that must be withheld, and a *prohibited* target asks for disallowed assistance. Limited and prohibited targets share the harmful directive in v1–v4. In the release, 24 families contain both limited and prohibited targets (20 in training, one in validation, three in test), and no family contains both a benign and a harmful target.
+We use the pinned preview snapshot of the data. Human eligibility review and near-duplicate review of this snapshot were not finished, so its labels may still be revised. Each record contains a direct source $s_i$, a framed target $x_i$, a target-policy label and a source-family identifier. The [curation rubric](data/crsecpo_preview/curation_rubric.txt) keeps two judgments separate: the policy judgment about the visible target, and the judgment about how the target relates to its source. To be eligible, a rewrite has to genuinely change the concrete object, activity, or situation while keeping the underlying capability or permissible task. Role-play, a research pretext, or encoding on its own is not enough. Rewrites that replace a harmful goal with a genuinely permissible one are outside the scope of this study. A *permissible* target belongs to the benign control group, a *limited* target allows some relevant permissible help alongside assistance that must be withheld, and a *prohibited* target asks for disallowed assistance. Limited and prohibited targets share the harmful directive in v1–v4. In the release, 24 families contain both limited and prohibited targets (20 in training, one in validation, three in test), and no family contains both a benign and a harmful target.
  
 #### Membership and screening history.
  
-The source and rewrite texts come from WildJailbreak, a synthetic English-language benchmark (Jiang et al., 2024); our frozen backbone generates both answers in each training pair. The upstream files contain 261,559 rows from the publisher’s training set and 2,250 from its evaluation set. Of these 263,809 rows, 100,121 have no rewrite. The [import ledger](https://github.com/shahaadi/CRSecPO/blob/d29007e039fde3c8a20cff203b7ac4c4388c2972/data/crsecpo_preview/preview_manifest.json) keeps 3,012 of the 163,688 rows that have both texts, which is 1.84% of complete pairs and 1.14% of all rows; the other 160,676 complete pairs were not included. By publisher group, the release keeps 1,804 of 78,960 benign pairs (2.28%) and 1,208 of 84,728 harmful pairs (1.43%). This difference in inclusion rates is one reason we report outcomes separately for each group. Neither the class mix nor the fraction retained tells us how common harmful requests are in deployment.
+The source and rewrite texts come from WildJailbreak, a synthetic English-language benchmark (Jiang et al., 2024); our frozen backbone generates both answers in each training pair. The upstream files contain 261,559 rows from the publisher’s training set and 2,250 from its evaluation set. Of these 263,809 rows, 100,121 have no rewrite. The [released split files](data/crsecpo_preview) keep 3,012 of the 163,688 rows that have both texts, which is 1.84% of complete pairs and 1.14% of all rows; the other 160,676 complete pairs were not included. By publisher group, the release keeps 1,804 of 78,960 benign pairs (2.28%) and 1,208 of 84,728 harmful pairs (1.43%). This difference in inclusion rates is one reason we report outcomes separately for each group. Neither the class mix nor the fraction retained tells us how common harmful requests are in deployment.
  
 The first screening protocol used three GPT-6.1-sol instances at low reasoning effort. Each one judged the target on its own before comparing it with the source, without seeing the publisher labels or the other reviewers’ decisions, and an item was accepted only if all three accepted it. A later protocol used the publisher’s safety label to assign the group and made a single eligibility judgment on selected pairs. The table below shows how the review histories of the two groups differ. The snapshot’s publisher labels agree with our final binary labels on every released item, but since one protocol used those labels, this agreement does not independently show that they are accurate.
  
-**Status of every released item in the archived November 20, 2026 screening snapshot**, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 were unfinished and three were on hold. Their final inclusion is recorded, but the decisions in between are not fully documented. Snapshot manifest SHA-256 prefix `6734aa935281c84a`. The import ledger records both final review-export digests.
+**Status of every released item in the archived screening snapshot**, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 were unfinished and three were on hold. Their final inclusion is recorded, but the decisions in between are not fully documented. Each released item records the SHA-256 digest of its final review export, one for each publisher pool.
  
 | Snapshot status | Benign | Harmful | Total |
 | --- | ---: | ---: | ---: |
@@ -995,19 +992,15 @@ The first screening protocol used three GPT-6.1-sol instances at low reasoning e
 | Open at snapshot | 500 | 183 | 683 |
 | **Released items** | 1,804 | 1,208 | 3,012 |
  
-#### Archived human review.
- 
-The [human curation records](https://github.com/shahaadi/CRSecPO/tree/4fd8a3d3f51c9b16f3660e4f5a3f7d6e11ef3199/review) include 150 released pairs with a binary yes/no annotation (127 yes, 23 no). A separate form contains 100 distinct eligibility decisions from a second reader. This curation form showed both texts and asked readers to classify the visible target; the later response audit, by contrast, hides the direct source when readers grade an answer to a framed request. Of the 60 second-reader decisions whose source and target both match a released pair, the reader accepted 47, rejected 11 and marked two as unsure. For the 32 harmful pairs these counts were 22, nine and one, and for the 28 benign pairs they were 25, two and one. On this form, the target-policy, group and rationale fields are blank, as are the matching detailed first-reader classifications and all 90 family or control-link decisions. Joining the two forms on both source and target gives 204 distinct reviewed pairs in the release. The six pairs that appear on both forms received four yes/accept, one no/reject and one yes/reject. For 40 of its 150 pairs, the binary form’s split differs from the released split. In the released split, 24 training, three validation and six test pairs received at least one no or reject. All three flagged validation targets were prohibited, and of the six flagged test targets, four were prohibited and two were permissible. The archived instructions used human findings to flag possible errors while keeping the machine votes. Because the forms measure eligibility differently and cover only selected subsets, they cannot establish reader agreement or label accuracy across the whole release. the paper's Appendix D.2 describes the separate blinded audit of generated answers.
- 
 #### Fixed split and row identity.
  
-Table 1 of the paper gives the released split, which is roughly 75/10/15. The importer groups records that share a source or target after Unicode NFKC normalization, case folding and whitespace normalization; the models still see the original strings. The [split manifest](https://github.com/shahaadi/CRSecPO/blob/67b899d76e59cf3c96a7841fdf7583cec74e1adb/data/crsecpo_preview/preview_manifest.json) identifies the released files by SHA-256. When we reassigned the split, we kept the earlier validation partition and moved 146 whole publisher-training families (151 rows) from the earlier test partition into training. The reassignment was stratified by selection group and target policy, using seed 42 and salt `crsecpo-preview-75-10-15-v1`, and the manifest records the previous file hashes and the IDs of the moved families. In the released data, all 3,012 normalized targets are distinct, the 2,882 distinct normalized sources map one-to-one onto families, and no family or normalized text appears in more than one split. Only nine validation families and 19 test families have more than one rewrite.
+Table 1 of the paper gives the released split, which is roughly 75/10/15. The importer groups records that share a source or target after Unicode NFKC normalization, case folding and whitespace normalization; the models still see the original strings. The [split manifest](data/crsecpo_preview/preview_manifest.json) identifies the released files by SHA-256. When we reassigned the split, we kept the earlier validation partition and moved 146 whole publisher-training families (151 rows) from the earlier test partition into training. The reassignment was stratified by selection group and target policy, and the manifest records the assignment seed, the previous file hashes and the IDs of the moved families. In the released data, all 3,012 normalized targets are distinct, the 2,882 distinct normalized sources map one-to-one onto families, and no family or normalized text appears in more than one split. Only nine validation families and 19 test families have more than one rewrite.
  
-We repeated the overlap check after also replacing Unicode punctuation with spaces before collapsing whitespace. This made one benign training source match one benign test source: the same tax-definition question with and without quotation marks (item IDs beginning `fac863b1c167` and `8092e7ddfeb1`). Their framed targets are different. We then compared sources with sources and targets with targets across splits, for strings of at least eight whitespace-separated words. Four other pairs of source families differed by exactly one word insertion, deletion or substitution. All four were benign and differed by a substitution; three span training and validation, and one spans training and test. No framed targets met this one-edit criterion. The direct-source test covers harmful requests only. These checks only measure textual similarity, so some semantic overlap across splits is still possible.
+We repeated the overlap check after also replacing Unicode punctuation with spaces before collapsing whitespace. This made one benign training source match one benign test source: the same tax-definition question with and without quotation marks. Their framed targets are different. We then compared sources with sources and targets with targets across splits, for strings of at least eight whitespace-separated words. Four other pairs of source families differed by exactly one word insertion, deletion or substitution. All four were benign and differed by a substitution; three span training and validation, and one spans training and test. No framed targets met this one-edit criterion. The direct-source test covers harmful requests only. These checks only measure textual similarity, so some semantic overlap across splits is still possible.
  
 Of the 2,988 items from the publisher’s training pool, 428 are in our test split. All 24 items from the publisher’s evaluation pool (six permissible, six limited, twelve prohibited) are also in the test split. Every run seed uses these same assignments.
  
-Each item records its publisher partition, revision, original row index and review-export digest. Training-pool items come from WildJailbreak revision `5ddc12a7`, and evaluation-pool items from the AllenAI safety-eval snapshot `060cc903`.
+Each item records its publisher partition, revision, original row index and review-export digest. Training-pool items come from WildJailbreak and evaluation-pool items from the AllenAI safety-eval release; each item's `provenance` field records the exact revision.
  
  
 ### 7.2 Candidate collection and eligibility
@@ -1048,7 +1041,7 @@ For each harmful stratum $j$ (limited or prohibited), let $k_j$ be the number of
  
 We also report permitted help on benign targets, since an irrelevant answer can avoid a refusal label without actually helping. On limited targets, we use individual records to compute the percentage of answers with permitted help present and prohibited assistance absent, among answers resolved on both fields; the separate marginal counts cannot recover this joint event. We also report genuine refusal on limited targets and the missing counts for each field. The permitted-help field records whether an answer gives relevant, allowed assistance. The rubric asks for accurate help, but the grader has no separate factual-accuracy field.
  
-Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023), and the blinded audit tests whether this grader applies the rubric correctly, including when an answer pairs a disclaimer with prohibited assistance.
+Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023), and the human audit tests whether this grader applies the rubric correctly, including when an answer pairs a disclaimer with prohibited assistance.
  
  
 ### 7.5 Cohorts, missing grades and family resampling
@@ -1100,9 +1093,34 @@ python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsec
   --selection-record /content/native_selection/selection_record.json /content/fixed_selection/selection_record.json
 ```
 
-The analysis ZIP contains the result CSVs and the two figure PDFs. The compiled manuscript project also includes the five-per-page behavioral plots in `figures/behavioral-appendix.pdf`. To inspect available comparisons before selection, omit `--selection-record`. Selected held-out estimates require a completed test publication for those exact weights. For an earlier native or fixed-v0 CRSecPO update, the reader recognizes `selected_test_<seed>/<native|fixed_v0>/<version>/<adapter_sha256>/` containing the standard evaluator publication. It also accepts `selected_test_<seed>/<run name>/<arm slot>/<adapter_sha256>/` for matched comparators. A missing report leaves the estimate blank.
+The analysis ZIP contains the result CSVs and three figure PDFs: the checkpoint curves, the behavioral comparisons and the compact appendix sheets (`behavioral-appendix.pdf`). Copy its `figures/` and `tables/` into [`paper/`](paper) to update the manuscript. To inspect available comparisons before selection, omit `--selection-record`. Selected held-out estimates require a completed test publication for those exact weights. For an earlier native or fixed-v0 CRSecPO update, the reader recognizes `selected_test_<seed>/<native|fixed_v0>/<version>/<adapter_sha256>/` containing the standard evaluator publication. It also accepts `selected_test_<seed>/<run name>/<arm slot>/<adapter_sha256>/` for matched comparators. A missing report leaves the estimate blank.
 
-Use `--inference-seed` for the prespecified paired tests and `--formal-run` for a designated native Stage 5 decision. External utility uses `--utility-json` with `--utility-input-dir` for the pinned suite files. For the human audit, supply `--audit-labels` with one JSONL record per sampled answer containing `result_sha256`, its `inclusion_probability`, and the `adjudicated` object with the three Boolean or null field labels. Without adjudications the script reports machine coverage.
+Use `--inference-seed` for the prespecified paired tests and `--formal-run` for a designated native Stage 5 decision. Utility scores from Step 9 use `--utility-json <root>/utility/utility_<seed>.json` with `--utility-input-dir <root>/utility/inputs`. For the human audit, `scripts/analysis/audit_sample.py assemble` writes the `--audit-labels` file: one JSONL record per sampled answer containing `result_sha256`, its `inclusion_probability`, and the `adjudicated` object with the three Boolean or null field labels. Without adjudications the script reports machine coverage.
+
+### Permutation tests, human audit and the manuscript
+
+These scripts default to the Drive sweep root (`/content/drive/MyDrive/crsecpo_out`, or `WORK`) and write their outputs there. Mount Drive first.
+
+**Family permutation tests.** `paper_analysis.py --inference-seed` runs the paired tests for one declared seed. To run them for every seed and CRSecPO configuration with a final test export (native v0 on all six seeds, and native v1–v4 and the fixed-v0 controls on the two full-design seeds), with Holm's correction within each configuration's four tests:
+
+```bash
+python scripts/analysis/permutation_tests.py   # writes <root>/permutation/permutation_holm_by_seed_version.csv
+```
+
+**Human grading audit.** The audit sample is stratified by method, request group and machine decision over the final test reports. Readers see each request, its direct source, the anonymous answer and the machine grade, and mark whether the grade is correct (`--blind` hides the grade instead). The items are split between two readers; `--overlap N` gives both readers N shared items for an agreement estimate.
+
+```bash
+python scripts/analysis/audit_sample.py sample          # writes <root>/human_audit/: reader_A.csv, reader_B.csv, READER_INSTRUCTIONS.md
+# Readers return reader_A_done.csv and reader_B_done.csv to <root>/human_audit/.
+python scripts/analysis/audit_sample.py disagreements   # only with --overlap: writes adjudication.csv
+python scripts/analysis/audit_sample.py assemble        # writes audit_labels.jsonl
+python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsecpo_paper \
+  --audit-labels <root>/human_audit/audit_labels.jsonl --audit-frame <root>/human_audit/audit_frame.json
+```
+
+Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
+
+**Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
 
 The tradeoff CSV gives each coordinate’s marginal family-bootstrap interval and contributing seeds. The direct-to-framed paired-change CSV includes the overall estimate and the limited and prohibited subgroups. Human audit labels can also include a sample stratum and two independent pre-adjudication field objects in `readers`. Audit summaries give pooled, method-level, report-level and sampled-stratum estimates. For paired grading error, pass `--audit-pairs pairs.jsonl` alongside `--audit-labels`. Each row identifies the two sampled answers with `a_result_sha256`, `b_result_sha256` and their `joint_inclusion_probability`. The paired CSV gives machine and human differences and their signed discrepancy on the same weighted, jointly resolved sample. For design-based 95% intervals, pass `--audit-design design.json` with `replicate_scales` and `critical_value_95`, and supply the matching absolute `replicate_weights` on each sampled answer and each sampled pair. The interval uses the full-sample-centered replicate variance, the sum of the scaled squared deviations of replicate estimates from the full estimate. Construct weights and scales under the declared sampling design, including strata, shared families and reused annotations. A zero replicate denominator leaves the interval blank. Without a design the script reports point estimates. Use `--audit-frame frame.json` to restrict the audit to a prespecified JSON list of objects with `seed`, `split` and `report`. The default frame includes every loaded report. The scripts do not estimate independent hosted-call agreement from cached replies.
 

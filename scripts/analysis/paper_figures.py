@@ -129,14 +129,14 @@ def _empty(ax, message, fontsize=6):
 def _label_points(ax, items, fontsize, marker_pt=2.2):
     """Label (x, y, text) points so every number is legible, each joined to its point by a line.
 
-    1. Only points whose markers overlap heavily (centres within 1.5 marker radii of every
-       other point in the group) share one label, listing their IDs from left to right, with
-       its line to the group. Every other point gets its own label and line.
-    2. Dense clusters (four or more labels linked within 12 pt) list their labels in a column
-       beside the cluster, in the same top-to-bottom order as the points, so the lines run in
-       parallel and do not cross. A column too tall for the panel alternates between two.
-    3. Every other label goes just beside its point, never within 3 pt of another point and
-       never with a line crossing another line; failing that, the nearest such spot.
+    Points whose markers overlap heavily (centres within 1.5 marker radii of every other
+    point in the group) share one label listing their IDs from left to right; every other
+    point gets its own label. Each label considers spots all around its point at increasing
+    distances. A layout may not overlap labels or cover any marker, and its cost adds the
+    line lengths plus heavy penalties for a line crossing another line, a line passing
+    through another point or label, and a label sitting nearer another point than its own.
+    Starting from each label's best spot alone, labels are re-placed one at a time given the
+    others until nothing improves; several orders are tried and the cheapest layout is kept.
     """
     import numpy as np
     if not items:
@@ -146,9 +146,11 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
     scale = fig.dpi / 72
     frame = ax.get_window_extent(renderer)
     pad, radius = .7 * scale, marker_pt * scale
-    markers = [np.asarray(ax.transData.transform((x, y)), float) for x, y, _ in items]
+    markers = np.array([ax.transData.transform((x, y)) for x, y, _ in items], float)
+    obstacles = [(ax.transData.transform(a), ax.transData.transform(b))
+                 for a, b in getattr(ax, "_label_obstacles", [])]
 
-    # 1. Merge indistinguishable points.
+    # Shared labels only for heavily overlapping markers.
     groups = []
     for k, xy in enumerate(markers):
         for g in groups:
@@ -162,30 +164,154 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
         names = []  # left to right, then top to bottom; exact ties keep numeric order
         for k in sorted(g, key=lambda k: (round(items[k][0], 6), -items[k][1])):
             names.extend(n for n in sorted(items[k][2].split(","), key=lambda s: (len(s), s)) if n not in names)
-        labels.append(dict(anchor=np.mean([markers[k] for k in g], axis=0), text=",".join(names), members=set(g),
-                           data=(mean(items[k][0] for k in g), mean(items[k][1] for k in g))))
-    for lab in labels:
-        probe = ax.text(0, 0, lab["text"], fontsize=fontsize)
+        probe = ax.text(0, 0, ",".join(names), fontsize=fontsize)
         extent = probe.get_window_extent(renderer)
         probe.remove()
-        lab["w"], lab["h"] = extent.width, extent.height
+        labels.append(dict(anchor=markers[g].mean(axis=0), text=",".join(names), members=set(g),
+                           w=extent.width + 1.0 * scale, h=extent.height,
+                           data=(mean(items[k][0] for k in g), mean(items[k][1] for k in g))))
 
-    placed = []
+    def box_point_distance(box, p):
+        return math.hypot(max(box[0] - p[0], 0, p[0] - box[2]), max(box[1] - p[1], 0, p[1] - box[3]))
 
-    def clear(box):
+    def segment_point_distance(a, b, p):
+        d = b - a
+        u = min(max(np.dot(p - a, d) / max(np.dot(d, d), 1e-9), 0.), 1.)
+        return float(np.hypot(*(a + u * d - p)))
+
+    def crosses(a, b, c, d):
+        def side(p, q, r):
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+    def segment_hits_box(a, b, box):
         x0, y0, x1, y1 = box
-        if x0 < frame.x0 + pad or x1 > frame.x1 - pad or y0 < frame.y0 + pad or y1 > frame.y1 - pad:
-            return False
-        if any(x0 < b[2] + pad and x1 > b[0] - pad and y0 < b[3] + pad and y1 > b[1] - pad for b in placed):
-            return False
-        for px, py in markers:
-            nx, ny = min(max(px, x0), x1), min(max(py, y0), y1)
-            if (nx - px) ** 2 + (ny - py) ** 2 < (radius + pad) ** 2:
-                return False
-        return True
+        if x0 <= a[0] <= x1 and y0 <= a[1] <= y1:
+            return True
+        corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+        return any(crosses(a, b, corners[k], corners[(k + 1) % 4]) for k in range(4))
 
-    def draw(lab, cx, cy):
-        ax.annotate(lab["text"], lab["data"], xytext=ax.transData.inverted().transform((cx, cy)),
+    def segment_in_box(a, b, box, margin):
+        """Does an axis-aligned whisker a-b pass through the box (grown by margin)?"""
+        x0, y0, x1, y1 = box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin
+        return min(a[0], b[0]) <= x1 and max(a[0], b[0]) >= x0 and min(a[1], b[1]) <= y1 and max(a[1], b[1]) >= y0
+
+    def boxes_overlap(p, q, gap):
+        return p[0] < q[2] + gap and p[2] > q[0] - gap and p[1] < q[3] + gap and p[3] > q[1] - gap
+
+    # Candidate spots: 32 directions x distances, each with its fixed (layout-independent) cost.
+    angles = np.radians(np.arange(0, 360, 11.25))
+    distances = [d * scale for d in (2.5, 4, 6, 8.5, 11.5, 15, 19, 24, 30, 37, 45, 55, 66)]
+    candidates = []
+    for i, lab in enumerate(labels):
+        a, w, h = lab["anchor"], lab["w"], lab["h"]
+        options = []
+        for d in distances:
+            for th in angles:
+                u = np.array((math.cos(th), math.sin(th)))
+                edge = u / max(abs(u[0]), abs(u[1]))  # direction -> point on the box boundary
+                centre = a + u * (radius + d) + edge * (w / 2, h / 2)
+                box = (centre[0] - w / 2, centre[1] - h / 2, centre[0] + w / 2, centre[1] + h / 2)
+                if (box[0] < frame.x0 + pad or box[2] > frame.x1 - pad
+                        or box[1] < frame.y0 + pad or box[3] > frame.y1 - pad):
+                    continue
+                if any(box_point_distance(box, m) < radius + pad for m in markers):
+                    continue  # a label never covers a marker
+                end = np.array((min(max(a[0], box[0]), box[2]), min(max(a[1], box[1]), box[3])))
+                length = float(np.hypot(*(end - a))) / scale
+                cost = length + .02 * length ** 2  # long lines grow expensive quickly
+                dx, dy = abs(end[0] - a[0]), abs(end[1] - a[1])
+                if max(dx, dy) > 1.5 * scale and min(dx, dy) < .18 * max(dx, dy):
+                    cost += 5  # diagonal leaders stay distinct from whiskers
+                steps = max(8, int(length))  # about one sample per point of line
+                samples = [a + (end - a) * f for f in np.linspace(0, 1, steps + 1)]
+                for s, e in obstacles:
+                    if segment_in_box(s, e, box, .3 * scale):
+                        cost += 8  # the number sits on an interval whisker
+                    elif crosses(a, end, s, e):
+                        cost += 2   # the line crosses a whisker (often unavoidable)
+                    overlap = sum(segment_point_distance(s, e, q) < 1.3 * scale for q in samples) * length / steps
+                    if overlap >= 2.5:  # more than 2.5 pt of the line lies on a whisker
+                        cost += 25  # the line runs along a whisker
+                near = math.inf  # distance from the label to the nearest other point
+                for k, m in enumerate(markers):
+                    if k in lab["members"]:
+                        continue
+                    through = segment_point_distance(a, end, m)
+                    if np.hypot(*(m - a)) < 2.6 * radius:
+                        # A neighbour touching the start: any line grazes it, so only a line
+                        # running over its centre counts.
+                        if through < .7 * radius:
+                            cost += 120
+                    elif through < radius + 1.0 * scale:
+                        cost += 120  # the line passes through, or brushes, another point
+                    near = min(near, box_point_distance(box, m))
+                own = box_point_distance(box, a)
+                # A label right beside a different point reads as that point's, whatever the line
+                # says. Further away the line settles which point it names.
+                if near < own and near < 2.5 * scale:
+                    cost += 35
+                options.append((cost, box, end))
+        options.sort(key=lambda o: o[0])
+        candidates.append(options[:220] or [(1e6, (a[0], a[1], a[0] + w, a[1] + h), a.copy())])
+
+    def pair_cost(i, oi, j, oj):
+        """Interaction cost between label i at option oi and label j at option oj."""
+        _, bi, ei = candidates[i][oi]
+        _, bj, ej = candidates[j][oj]
+        ai, aj = labels[i]["anchor"], labels[j]["anchor"]
+        cost = 0.
+        if boxes_overlap(bi, bj, .6 * scale):
+            cost += 1000  # overlapping labels are not allowed
+        elif boxes_overlap(bi, bj, 2 * scale):
+            cost += 15    # labels nearly touching read as one
+        if crosses(ai, ei, aj, ej):
+            cost += 70
+        elif min(segment_point_distance(ai, ei, aj), segment_point_distance(ai, ei, ej),
+                 segment_point_distance(aj, ej, ai), segment_point_distance(aj, ej, ei)) < 1.5 * scale:
+            cost += 40  # two lines running together are as confusing as a crossing
+        grown_i = (bi[0] - .8 * scale, bi[1] - .8 * scale, bi[2] + .8 * scale, bi[3] + .8 * scale)
+        grown_j = (bj[0] - .8 * scale, bj[1] - .8 * scale, bj[2] + .8 * scale, bj[3] + .8 * scale)
+        if segment_hits_box(ai, ei, grown_j) or segment_hits_box(aj, ej, grown_i):
+            cost += 160  # a line through, or grazing, another number
+        return cost
+
+    def total(choice):
+        c = sum(candidates[i][o][0] for i, o in enumerate(choice))
+        n = len(choice)
+        return c + sum(pair_cost(i, choice[i], j, choice[j]) for i in range(n) for j in range(i + 1, n))
+
+    def improve(order):
+        choice = [0] * len(labels)
+        for _ in range(25):
+            changed = False
+            for i in order:
+                best, best_cost = choice[i], None
+                for o in range(len(candidates[i])):
+                    cost = candidates[i][o][0]
+                    if best_cost is not None and cost >= best_cost:
+                        break  # options are sorted by fixed cost; nothing later can win
+                    cost += sum(pair_cost(i, o, j, choice[j]) for j in range(len(labels)) if j != i)
+                    if best_cost is None or cost < best_cost:
+                        best, best_cost = o, cost
+                if best != choice[i]:
+                    choice[i], changed = best, True
+            if not changed:
+                break
+        return choice
+
+    crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 15 * scale for b in labels) for a in labels]
+    base = sorted(range(len(labels)), key=lambda k: (-crowd[k], k))
+    rng = np.random.RandomState(0)
+    orders = [base, base[::-1], sorted(range(len(labels)), key=lambda k: -labels[k]["anchor"][1])]
+    orders += [list(rng.permutation(len(labels))) for _ in range(12)]
+    choice = min((improve(order) for order in orders), key=total)
+
+
+    for i, lab in enumerate(labels):
+        _, box, _ = candidates[i][choice[i]]
+        centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        ax.annotate(lab["text"], lab["data"], xytext=ax.transData.inverted().transform(centre),
                     textcoords="data", ha="center", va="center", fontsize=fontsize, color=_POINT_COLOR,
                     zorder=5, annotation_clip=False,
                     # A white backing lets a line pass behind a label without crossing its text.
@@ -194,168 +320,11 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
                     arrowprops=dict(arrowstyle="-", lw=.45, color=_POINT_COLOR, alpha=.85, shrinkA=.5,
                                     shrinkB=0))
 
-    # Geometry shared by both passes. Every placed leader is recorded, so later labels can
-    # neither cross it nor sit where they would be read as belonging to another point.
-    segments = []
-
-    def crosses(a, b, c, d):
-        def side(p, q, r):
-            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-        return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
-
-    def hits_box(a, b, box):
-        x0, y0, x1, y1 = box
-        corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
-        return any(crosses(a, b, corners[k], corners[(k + 1) % 4]) for k in range(4))
-
-    def box_distance(box, point):
-        return math.hypot(max(box[0] - point[0], 0, point[0] - box[2]), max(box[1] - point[1], 0, point[1] - box[3]))
-
-    def through(a, b, m):  # does segment a-b pass within a marker radius of point m?
-        d = b - a
-        u = np.clip(np.dot(m - a, d) / max(np.dot(d, d), 1e-9), 0, 1)
-        return np.hypot(*(a + u * d - m)) < radius + .3 * scale
-
-    def acceptable(lab, box, *, allow_crossing=False):
-        """A free spot nearer this label's own point than any other, with an unobstructed line."""
-        if not clear(box):
-            return None
-        anchor = lab["anchor"]
-        own = box_distance(box, anchor)
-        # Never beside another point: anything nearer than this label's own point must still be
-        # at least 3 pt away, so the leader line, not proximity, decides which point it names.
-        if any(box_distance(box, m) <= min(own + .5 * scale, 3 * scale)
-               for k, m in enumerate(markers) if k not in lab["members"]):
-            return None
-        end = np.asarray((min(max(anchor[0], box[0]), box[2]), min(max(anchor[1], box[1]), box[3])))
-        if allow_crossing:
-            return end
-        if any(crosses(anchor, end, s, e) for s, e in segments):
-            return None
-        if any(hits_box(anchor, end, other) for other in placed):
-            return None
-        if any(through(anchor, end, m) for k, m in enumerate(markers) if k not in lab["members"]):
-            return None
-        return end
-
-    step = 1.2 * scale
-    grid = [(x, y) for x in np.arange(frame.x0 + pad, frame.x1 - pad, step)
-            for y in np.arange(frame.y0 + pad, frame.y1 - pad, step)]
-
-    def spot(lab):
-        """Nearest acceptable spot: just beside the point if possible, else anywhere in the panel."""
-        (px, py), w, h = lab["anchor"], lab["w"], lab["h"]
-        for c, s in ((.7, .7), (1, 0), (.7, -.7), (-.7, .7), (0, 1), (-1, 0), (0, -1), (-.7, -.7)):
-            # Leave a visible gap so the leader line is always drawn.
-            cx = px + c * (radius + 4 * scale) + (w / 2 * math.copysign(1, c) if abs(c) > .3 else 0)
-            cy = py + s * (radius + 4 * scale) + (h / 2 * math.copysign(1, s) if abs(s) > .3 else 0)
-            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
-            end = acceptable(lab, box)
-            if end is not None:
-                return cx, cy, box, end
-        ranked = sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py))
-        for allow_crossing in (False, True):  # relax line crossings only if nothing else fits
-            for gx, gy in ranked:
-                if math.hypot(max(abs(gx - px) - w / 2, 0), max(abs(gy - py) - h / 2, 0)) < radius + 3 * scale:
-                    continue
-                box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
-                end = acceptable(lab, box, allow_crossing=allow_crossing)
-                if end is not None:
-                    return gx, gy, box, end
-        return None
-
-    chosen, layer = {}, {}
-
-    # 2. Dense clusters: ordered columns beside the cluster.
-    linked = [[n] for n in range(len(labels))]
-    merged = True
-    while merged:  # single-linkage clusters of label anchors within 12 pt
-        merged = False
-        for a in range(len(linked)):
-            for b in range(a + 1, len(linked)):
-                if any(np.hypot(*(labels[x]["anchor"] - labels[y]["anchor"])) < 12 * scale
-                       for x in linked[a] for y in linked[b]):
-                    linked[a] += linked.pop(b)
-                    merged = True
-                    break
-            if merged:
-                break
-    for cluster in (c for c in linked if len(c) >= 4):
-        cluster.sort(key=lambda n: -labels[n]["anchor"][1])
-        h = max(labels[n]["h"] for n in cluster) + .8 * scale
-        top, bottom = frame.y1 - pad - h / 2, frame.y0 + pad + h / 2
-        capacity = max(1, int((top - bottom) // h) + 1)
-        def spread(desired, spacing):  # keep order, separate by `spacing`, stay inside the panel
-            ys = [min(max(y, bottom), top) for y in desired]
-            for k in range(1, len(ys)):
-                ys[k] = min(ys[k], ys[k - 1] - spacing)
-            if ys and ys[-1] < bottom:
-                ys[-1] = bottom
-                for k in range(len(ys) - 2, -1, -1):
-                    ys[k] = max(ys[k], ys[k + 1] + spacing)
-            return ys
-
-        desired = [labels[n]["anchor"][1] for n in cluster]
-        if len(cluster) <= capacity:
-            columns = [list(zip(cluster, spread(desired, h)))]
-        else:
-            # Interleave two columns on one set of heights, half a label apart, so each outer
-            # label's line runs through the gap between two inner labels.
-            # Compress to the panel height if needed; labels in one column stay a full label apart.
-            gap = min(h / 2 + 1.2 * scale, (top - bottom) / max(len(cluster) - 1, 1))
-            ys = spread(desired, max(gap, h / 2))
-            columns = [list(zip(cluster, ys))[0::2], list(zip(cluster, ys))[1::2]]
-        x = max(labels[n]["anchor"][0] for n in cluster) + radius + 5 * scale
-        for column in columns:
-            width = max(labels[n]["w"] for n, _ in column)
-            for n, y in column:
-                w = labels[n]["w"]
-                box = (x, y - h / 2, x + w, y + h / 2)
-                end = np.asarray((x, y))
-                chosen[n] = x + w / 2, y, box, end
-                layer[n] = len(columns) - columns.index(column)  # outer columns are drawn first
-                placed.append(box)
-                segments.append((labels[n]["anchor"], end))
-            x += width + 3 * scale
-
-    # 3. Everyone else: beside the point. If any label then has no acceptable spot, start again
-    #    with those labels first, so the most constrained points claim space early.
-    rest = [n for n in range(len(labels)) if n not in chosen]
-    fixed_boxes, fixed_segments = list(placed), list(segments)
-    crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 14 * scale for b in labels) for a in labels]
-    order = sorted(rest, key=lambda k: (crowd[k], k))
-    for _ in range(6):
-        placed[:] = fixed_boxes
-        segments[:] = fixed_segments
-        attempt, failed = {}, []
-        for n in order:
-            found = spot(labels[n])
-            if found is None:
-                failed.append(n)
-                continue
-            attempt[n] = found
-            placed.append(found[2])
-            segments.append((labels[n]["anchor"], found[3]))
-        if not failed:
-            break
-        order = failed + [n for n in order if n not in failed]
-    chosen.update(attempt)
-    for n in failed:  # still nothing acceptable: the nearest free spot
-        (px, py), w, h = labels[n]["anchor"], labels[n]["w"], labels[n]["h"]
-        for gx, gy in sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py)):
-            box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
-            if clear(box):
-                chosen[n] = gx, gy, box, None
-                placed.append(box)
-                break
-    for n in sorted(chosen, key=lambda n: -layer.get(n, 0)):
-        cx, cy, _, _ = chosen[n]
-        draw(labels[n], cx, cy)
-
 
 def _tradeoff_panel(ax, coords, ids, intervals, axis_limit, fontsize, marker_size):
     """Points with marginal intervals; coincident estimates share one label."""
     at = defaultdict(list)
+    whiskers = ax._label_obstacles = []  # interval whiskers, which labels should not cover
     for key, xy in coords.items():
         at[xy].append(str(ids[key]))
     for row in intervals:
@@ -366,11 +335,13 @@ def _tradeoff_panel(ax, coords, ids, intervals, axis_limit, fontsize, marker_siz
         x, y = coords[key]
         if row["endpoint"] == "R":
             ax.hlines(y, lo, hi, color=".78", lw=.45, zorder=1)
+            whiskers.append(((lo, y), (hi, y)))
         else:
             ax.vlines(x, lo, hi, color=".78", lw=.45, zorder=1)
+            whiskers.append(((x, lo), (x, hi)))
     for (x, y) in at:
         ax.scatter(x, y, s=marker_size, c=_POINT_COLOR, zorder=3, linewidths=0)
-    ax.set(xlim=axis_limit[0], ylim=axis_limit[1])
+    ax.set(xlim=(min(axis_limit[0][0], -.1 * axis_limit[0][1]), axis_limit[0][1]), ylim=axis_limit[1])
     return [(x, y, ",".join(ids_)) for (x, y), ids_ in at.items()]
 
 def _pending_page(pdf, message):
