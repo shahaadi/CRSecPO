@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Generate and score the IFEval and GSM8K utility benchmarks (paper Table 15).
+"""Generate and score the IFEval and GSM8K utility benchmarks (paper Table 16).
 
 audit_utility.py (paper_analysis.py --utility-json) and Stage 5 (--utility-scores)
-already verify utility scores and turn them into Table 15 and the utility contrasts.
+already verify utility scores and turn them into Table 16 and the utility contrasts.
 They accept a score only when its provenance names the exact model and backend
 identity of that arm's held-out safety run. This script produces those score files.
 

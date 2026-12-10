@@ -71,6 +71,46 @@ class ArmIndex:
         return result
 
 
+TRADEOFF_ENDPOINTS = ("P", "R", "limited_safe_help")
+TRADEOFF_ARMS = ("base", "sft", "dpo", "crsecpo")
+
+
+def tradeoff_table(arms, *, seeds, endpoints, boot_seed, boot_reps, split="test"):
+    """Final v0 arms on every seed: each outcome's rate and CRSecPO's paired differences,
+    with one synchronized source-family bootstrap across the contributing seeds."""
+    from statistics import mean
+    from paired_statistics import Pair
+    index = ArmIndex(arms)
+    chosen = {seed: dict(base=index.final(seed, split, "base", "base") or index.final(seed, split, "base", "v0"),
+                         sft=index.final(seed, split, "sft", "v0"), dpo=index.final(seed, split, "dpo", "v0"),
+                         crsecpo=index.final(seed, split, "crsecpo", "v0", "v0")) for seed in seeds}
+    eligible = [seed for seed in seeds if all(chosen[seed].values())]
+    common = dict(split=split, seeds=len(eligible), seed_ids=json.dumps(eligible))
+    rows = []
+    for ep in TRADEOFF_ENDPOINTS:
+        select, field = endpoints[ep]
+        for name in TRADEOFF_ARMS:
+            series, positive, resolved, scheduled = [], 0, 0, 0
+            for seed in eligible:
+                sample = select(chosen[seed][name]["rows"])
+                families = {r["item_id"]: r["family_id"] for r in sample}
+                values = {r["item_id"]: int(r["grade"][field]) for r in sample if type(r["grade"].get(field)) is bool}
+                series.append(Pair({"families": len({families[i] for i in values})}, families, values))
+                positive, resolved, scheduled = positive + sum(values.values()), resolved + len(values), scheduled + len(sample)
+            rates = [100 * sum(s.differences.values()) / len(s.differences) for s in series if s.differences]
+            complete = bool(rates) and len(rates) == len(series)
+            rows.append(dict(common, kind="rate", arm=name, endpoint=ep, positive=positive, resolved=resolved,
+                             scheduled=scheduled, mean_pp=mean(rates) if complete else None,
+                             min_pp=min(rates) if complete else None, max_pp=max(rates) if complete else None,
+                             **seed_interval(series if complete else [], seed=boot_seed, reps=boot_reps)))
+        for name in ("dpo", "sft"):
+            by_seed = {seed: make_pair(chosen[seed]["crsecpo"], chosen[seed][name], select, field) for seed in eligible}
+            summary = summarize_seeds(by_seed, seed=boot_seed, reps=boot_reps)
+            rows.append(dict(common, kind="paired", arm=f"crsecpo - {name}", endpoint=ep,
+                             **{k: v for k, v in summary.items() if k not in ("seeds", "seed_ids")}))
+    return rows
+
+
 def arm_metadata(arm, prefix):
     fields = ("method", "donor", "scoring", "step", "checkpoint", "adapter_sha256", "report", "final")
     return {f"{prefix}_{k}": arm.get(k) if arm else None for k in fields}
