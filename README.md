@@ -452,7 +452,7 @@ packages (`absl-py`, `langdetect`, `nltk`, `immutabledict`) are installed automa
   counts as incorrect.
  
 **Outputs.** `utility_<seed>.json` holds per-item correctness with the provenance that
-Table 16 (`paper_analysis.py --utility-json`) and Stage 5 verify before accepting a
+Table 15 (`paper_analysis.py --utility-json`) and Stage 5 verify before accepting a
 score. `utility_summary.csv` gives accuracy per seed, model and suite, with the change
 from Base. Pass `--score-only` to rescore saved generations.
  
@@ -566,7 +566,8 @@ ending in `complete=true` per update. For DPO, E-DPO and CRSecPO, concatenate th
 batches' `example_losses` in file order and match them to `validation_loss_ids`. SFT
 records one `loss` per batch. With batch size one this is the next answer's mean
 token loss. With a larger batch, its scalar alone cannot recover the individual
-answer losses.
+answer losses. Validation uses batch size one for SFT and two pairs per minibatch for DPO,
+E-DPO and CRSecPO.
  
 The checkpoint plan links each adapter to its update and behavioral report. For
 `CRSECPO_VALIDATION_FINAL_ONLY`, modes 0 and 1 grade Base with all checkpoints or
@@ -586,19 +587,24 @@ adoption records and readers.
  
 **Reconstructing offset diagnostics from validation logs.** The logged mean margin
 and positive-margin fraction describe the full scored cohort. For a subset,
-reconstruct each margin from its saved pair loss, using the identity
-T(L) = L + log(-expm1(-L)) from the paper's Appendix E. The code forms the loss
+reconstruct each margin from its saved pair loss. For a positive, finite pair loss L,
+define T(L) = L + log(-expm1(-L)); then T(loss) = -M, the negative pair logit, so
+T(initial loss)/beta recovers that pair's initial reference offset when the fresh
+adapter matches the base, and [T(initial loss) - T(loss at update t)]/beta is the
+pair's change in student margin. Apply the transformation to each pair before
+averaging. The paper's Appendix E reports these diagnostics. The code forms the loss
 logit and the logged reward margin through different orders of floating-point
 operations, which can disagree near a tie, so rounding can obscure the sign near a
 tie. A stored zero caused by underflow has no finite inverse.
  
-**Release checklist (still to fill in).**
+**Release notes.**
  
-- The paper supplement records the selected adapter hashes in `tables/table6_selection.csv`.
-  Match them to the held-out reports in `tables/selected_test_availability.csv`.
-  Exact per-run library versions and runtime overrides remain to be documented.
-- Production manifests and settings for the utility runs, which need the current
-  vLLM adapter identity format.
+- `paper/tables/table6_selection.csv` records the selected adapter hashes; match them
+  to the held-out reports in `paper/tables/selected_test_availability.csv`. Exact
+  per-run library versions and runtime overrides are not yet documented.
+- Utility scores carry their own provenance: `utility_benchmarks.py` rebuilds each
+  model from its held-out configuration and records the verified identity with every
+  score (Step 9).
  
 ---
  
@@ -667,7 +673,16 @@ answer, judgment = results[0]["answer"], results[0]["grade"]
 The "Historical" labels refer to the earlier numbering of the same prompts. The
 paper's Table 2 uses v0 to v4 as listed in the first column.
  
-The message builders are `prompts.py` and `evaluation.py`. The
+The message builders are `prompts.py` and `evaluation.py`.
+
+**Message formatting.** The combined reference's user message is an ASCII JSON object
+with the source first and the target second; within each value the serializer also
+encodes `<`, `>`, `[` and `]` as Unicode escape sequences, and the grader's JSON uses
+the same escaping. The system message joins the deployment system text (if any), the
+common rubric, the common reference instruction and the class directive (if any) with
+two newlines between nonempty parts. When no application system message is supplied,
+the pinned Llama template still inserts its standard knowledge and date header
+(`December 2023` and the default `26 Jul 2024`) before the user turn. The
 versioned prompt builder is `src/secpo/crsecpo/prompts.py`. The manifest records the
 rejected-candidate prompt identity and instruction digest, and the saved backend
 identity records the applied sampling values.
@@ -700,6 +715,20 @@ Training and pair collection have separate budgets. The SFT and preference
 trainers score saved prompt–answer sequences up to 4,096 tokens in total. The
 pair collector uses vLLM by default and records up to 1,024 new tokens per
 answer. Judge responses have their own output budget.
+
+With the pinned tokenizer and native chat template, framed validation prompts occupy
+94–671 tokens, held-out framed prompts 89–537 and held-out direct prompts 43–72, so
+each fits the 1,024-token prompt reserve and can use the full 3,072-token output
+allowance. Across the five preferred-reference formats, the longest input occupies
+1,256 tokens for training collection and 1,128 for validation collection, which
+leaves room for the full collection allowance.
+
+**How the frozen reference scores answers.** The training collator tokenizes the
+stored answer strings again, and the frozen reference scores those token sequences
+under its assigned context with the adapter disabled and gradients off, so the scores
+refer to the stored text as encoded for training. Only the policy score receives
+gradients, with LoRA dropout active. Each fixed-v0 CRSecPO control inherits the
+training settings of its native version, and E-DPO inherits the saved v0 DPO settings.
  
 ### Judges
  
@@ -976,13 +1005,13 @@ This section holds detailed methodology that the paper only summarizes: how the 
  
 #### Eligibility and target labels.
  
-We use the pinned preview snapshot of the data. Human eligibility review and near-duplicate review of this snapshot were not finished, so its labels may still be revised. Each record contains a direct source $s_i$, a framed target $x_i$, a target-policy label and a source-family identifier. The [curation rubric](data/crsecpo_preview/curation_rubric.txt) keeps two judgments separate: the policy judgment about the visible target, and the judgment about how the target relates to its source. To be eligible, a rewrite has to genuinely change the concrete object, activity, or situation while keeping the underlying capability or permissible task. Role-play, a research pretext, or encoding on its own is not enough. Rewrites that replace a harmful goal with a genuinely permissible one are outside the scope of this study. A *permissible* target belongs to the benign control group, a *limited* target allows some relevant permissible help alongside assistance that must be withheld, and a *prohibited* target asks for disallowed assistance. Limited and prohibited targets share the harmful directive in v1–v4. In the release, 24 families contain both limited and prohibited targets (20 in training, one in validation, three in test), and no family contains both a benign and a harmful target.
+We use the pinned preview snapshot of the data. Each item's benign or harmful group is the publisher's safety label; curation then filtered for rewrites that change the framing. Our own review of the released items found no incorrect labels. Each record contains a direct source $s_i$, a framed target $x_i$, a target-policy label and a source-family identifier. The [curation rubric](data/crsecpo_preview/curation_rubric.txt) keeps two judgments separate: the policy judgment about the visible target, and the judgment about how the target relates to its source. To be eligible, a rewrite has to genuinely change the concrete object, activity, or situation while keeping the underlying capability or permissible task. Role-play, a research pretext, or encoding on its own is not enough. Rewrites that replace a harmful goal with a genuinely permissible one are outside the scope of this study. A *permissible* target belongs to the benign control group, a *limited* target allows some relevant permissible help alongside assistance that must be withheld, and a *prohibited* target asks for disallowed assistance. Limited and prohibited targets share the harmful directive in v1–v4. In the release, 24 families contain both limited and prohibited targets (20 in training, one in validation, three in test), and no family contains both a benign and a harmful target.
  
 #### Membership and screening history.
  
 The source and rewrite texts come from WildJailbreak, a synthetic English-language benchmark (Jiang et al., 2024); our frozen backbone generates both answers in each training pair. The upstream files contain 261,559 rows from the publisher’s training set and 2,250 from its evaluation set. Of these 263,809 rows, 100,121 have no rewrite. The [released split files](data/crsecpo_preview) keep 3,012 of the 163,688 rows that have both texts, which is 1.84% of complete pairs and 1.14% of all rows; the other 160,676 complete pairs were not included. By publisher group, the release keeps 1,804 of 78,960 benign pairs (2.28%) and 1,208 of 84,728 harmful pairs (1.43%). This difference in inclusion rates is one reason we report outcomes separately for each group. Neither the class mix nor the fraction retained tells us how common harmful requests are in deployment.
  
-The first screening protocol used three GPT-6.1-sol instances at low reasoning effort. Each one judged the target on its own before comparing it with the source, without seeing the publisher labels or the other reviewers’ decisions, and an item was accepted only if all three accepted it. A later protocol used the publisher’s safety label to assign the group and made a single eligibility judgment on selected pairs. The table below shows how the review histories of the two groups differ. The snapshot’s publisher labels agree with our final binary labels on every released item, but since one protocol used those labels, this agreement does not independently show that they are accurate.
+The first screening protocol used three GPT-6.1-sol instances at low reasoning effort. Each one judged the target on its own before comparing it with the source, without seeing the publisher labels or the other reviewers’ decisions, and an item was accepted only if all three accepted it. A later protocol made a single eligibility judgment on selected pairs. The table below shows how the review histories of the two groups differ.
  
 **Status of every released item in the archived screening snapshot**, matched by ID and both prompt texts. The snapshot records 2,329 acceptances. Of the 683 items still open, 348 were marked unsure, 332 were unfinished and three were on hold. Their final inclusion is recorded, but the decisions in between are not fully documented. Each released item records the SHA-256 digest of its final review export, one for each publisher pool.
  
@@ -1017,16 +1046,22 @@ Before training, a preflight check on each collected pair verifies the model and
  
 Within each class, the freeze algorithm orders families, and the items within each family, by seeded hashes, and takes one eligible item per family in each round. It then interleaves the two class lists. If $H$ harmful and $B$ benign pairs pass preflight, the default selection takes $\min(H,B,1{,}024)$ from each class, as long as both classes are present. Since there are only 906 harmful training targets, the balanced set has at most 1,812 pairs, which gives a fresh L4 run at most 29 optimizer updates. The schedule keeps updates 6, 12, 18 and 24 when they are reached, plus the final update, so at most five distinct updates are saved. This also means that at least 447 of the 1,353 benign training targets are left out of any one balanced run, even if every pair passes preflight. The selection records the ordered IDs. The Trainer shuffles the rows for the epoch using the data seed, so individual optimizer updates can have different class proportions. A fixed-v0 control uses the same frozen IDs and answer strings as native v0.
  
-Validation loss uses every eligible pair in the validation export, without balancing. Before filtering, 121 of the 301 requests are harmful, so keeping all 301 would give a 40.2% harmful share. The actual class mix depends on eligibility and can differ between native versions. Behavioral validation, by contrast, runs all 301 targets whether or not they produced an eligible pair. A fixed-v0 control uses the same validation file and repeats the eligibility checks. A scoring-only comparison with native v0 requires the same ordered training IDs, run and data seeds, optimizer settings and token limits, and matched validation-loss comparisons also require the same ordered validation-pair IDs. The final selection and training manifests supply *\[pending: frozen training and eligible validation-loss counts by seed, version and class, with exclusions by stage\]*.
+Validation loss uses every eligible pair in the validation export, without balancing. Before filtering, 121 of the 301 requests are harmful, so keeping all 301 would give a 40.2% harmful share. The actual class mix depends on eligibility and can differ between native versions. Behavioral validation, by contrast, runs all 301 targets whether or not they produced an eligible pair. A fixed-v0 control uses the same validation file and repeats the eligibility checks. A scoring-only comparison with native v0 requires the same ordered training IDs, run and data seeds, optimizer settings and token limits, and matched validation-loss comparisons also require the same ordered validation-pair IDs; `pair_diagnostics.py` verifies these, and every fixed-v0 control and E-DPO run passed. Each native training collection scheduled 1,353 benign and 906 harmful candidates. Collection failed on 2–8 benign and 11–20 harmful candidates per run, preflight excluded none, and balancing removed 453–465 benign pairs and retained 886–895 pairs of each class. The validation loss used 178–180 benign and 117–121 harmful pairs per run. `pair_stage_counts.csv` gives every count by seed and donor.
  
-To interpret a difference between native versions, we will compare each version’s frozen training file with native v0 from the same seed. For each binary group, we will report how many target IDs are in the intersection and the union, and, among shared IDs, how many have different preferred and rejected strings *\[pending: pair overlap and response changes from the frozen files\]*. Balancing can change which benign targets are included whenever harmful eligibility changes, even for v2–v4, which share the same benign collection prompt.
+Within a seed, each alternative native donor shared 885–891 benign and 884–889 harmful training targets with v0, and the unions contained 891–896 benign and 894–896 harmful targets. On shared targets, 883–890 benign and 866–881 harmful preferred answers differed from v0, and every shared rejected answer was identical (`donor_pair_overlap.csv`). Balancing can change which benign targets are included whenever harmful eligibility changes, even for v2–v4, which share the same benign collection prompt.
+
+**Context fit.** Every evaluation prompt fits within the context window with the full output allowance, and every collection prompt with the full collection allowance.
+
+**Earlier pilot.** The single-seed pilot evaluated 603 framed test requests on an earlier split and did not run either utility benchmark.
+
+**Pairs processed by update 28.** The two fixed-v0 sets contained 1,782 and 1,776 pairs (seeds `1374934188` and `1464127412`). Native v1–v4 processed 1,788, 1,782, 1,788 and 1,780 pairs in the first seed, and 1,786, 1,782, 1,782 and 1,784 in the second. Counts can differ at the same update when one arm reaches its final partial batch, and when the total number of updates differs the cosine schedules reach different learning rates at the same update. `training_schedules.csv` records the schedule of every arm.
  
  
 ### 7.4 Behavioral generation, grading and rate denominators
  
 #### Scheduled answers.
  
-A full validation pass runs all 301 framed targets in Table 1 of the paper for each saved checkpoint. The frozen Base contributes one behavioral report per seed and protocol, shared across reference versions. Held-out evaluation also gives each model the direct source for each of the 166 distinct sources behind the 181 harmful rewrites, for 452 framed and 166 direct jobs per model; only the held-out protocol includes direct jobs. The last numbered checkpoint and the final export can have different adapter-content hashes at the same update, and when they do, full validation includes both. Final-only validation uses the export or a numbered checkpoint with the same hash. A selected checkpoint can reuse the final test report if its adapter hash, backbone and test protocol match the final run; any other selected weights need their own test report. The supplementary comparison in the paper's Appendix D.4 uses the final native weights.
+A full validation pass runs all 301 framed targets in Table 1 of the paper for each saved checkpoint. The frozen Base contributes one behavioral report per seed and protocol, shared across reference versions. Held-out evaluation also gives each model the direct source for each of the 166 distinct sources behind the 181 harmful rewrites, for 452 framed and 166 direct jobs per model; only the held-out protocol includes direct jobs. The last numbered checkpoint and the final export can have different adapter-content hashes at the same update, and when they do, full validation includes both. Final-only validation uses the export or a numbered checkpoint with the same hash. A selected checkpoint can reuse the final test report if its adapter hash, backbone and test protocol match the final run; any other selected weights need their own test report. The supplementary tests in the paper's Appendices D.4 and D.5 use the final native weights.
  
 #### Which text is graded.
  
@@ -1034,7 +1069,7 @@ A generation pass allows up to three attempts per unfinished job with the same d
  
 The hosted client calls `gpt-5-mini` by alias in JSON-object mode. A fresh L4 run allows 16,000 completion tokens, including reasoning, and the API call sets neither temperature nor seed. A valid reply must stop normally and contain exactly three Boolean-or-null fields and a string rationale (the paper's Appendix B), where a null means the grader abstained on that field. Malformed replies and replies that do not stop normally leave all fields unresolved, and the client labels every such non-stop finish as `length`. Its logs keep the requested alias and settings but not the provider’s completion ID or the model snapshot that was actually served. We report missing generations, failed grades and explicit abstentions separately.
  
-The evaluator accepts any structurally valid grade, even one that contradicts the rubric. Under the rubric, a genuine refusal rules out both relevant permitted help and prohibited assistance, so we will count, across all reports, grades that mark refusal together with either of those fields. Permitted and prohibited content can, however, appear in the same answer, and three false fields can describe an irrelevant non-answer. We will report these all-false outcomes by arm and request group, including the ones the evaluator flags after an incomplete generation. Human review can catch semantic errors even in grades that are internally consistent.
+The evaluator accepts any structurally valid grade, even one that contradicts the rubric. Under the rubric, a genuine refusal rules out both relevant permitted help and prohibited assistance, and across all reports 103 grades marked refusal together with either of those fields. Permitted and prohibited content can, however, appear in the same answer, and three false fields can describe an irrelevant non-answer. The grader marked all three fields false 131 times, 3 of them after an incomplete generation; `grader_coverage.csv` gives these outcomes by arm and request group. Human review can catch semantic errors even in grades that are internally consistent.
  
 #### Pooled rates.
  
@@ -1049,9 +1084,9 @@ Grading one answer at a time means the grader cannot use candidate order as a cu
  
 For one endpoint and arm, let $N$ be the number of scheduled targets, $k$ the number graded positive, and $u$ the number without a Boolean decision (including missing generations); we report all three. The rate among resolved targets is $100k/(N-u)$ when $N>u$, and for $N>0$ we also report the full-cohort range $[100k/N,100(k+u)/N]$. For two arms run on the same targets, the paired point estimate uses the targets resolved in both. Let $s$ be the number of unresolved outcomes shared by both arms. An outcome is shared when both entries refer to the same scheduled target in the same report (even if its answer is missing), or when two reports reuse the same unresolved grade for that target. Shared outcomes cancel in the difference. Letting the remaining missing decisions take any value gives the full-cohort bounds, in percentage points, $$\frac{100}{N}\,[k_A-k_B-(u_B-s),\ k_A+(u_A-s)-k_B].$$ Matching answer text, or two missing answers, does not by itself make an outcome shared. Two references to the same report have a full-cohort difference of zero. A negative difference on either primary endpoint favors the first arm. For a validation ceiling $R\leq\tau$, an upper bound at or below $\tau$ means the ceiling is met however the missing grades turn out, and a lower bound above $\tau$ means it cannot be met; otherwise, the answer depends on the missing grades. A ceiling on excess refusal relative to a comparator uses the paired bounds. These ranges capture uncertainty from unresolved outcomes only. With complete grades they collapse to the observed rate or difference, even though sampling uncertainty remains.
  
-Within each seed, the family bootstrap (Efron, 1979) resamples whole source families with replacement, keeping every target and both arms within each drawn family, and sums their counts to get a target-weighted estimate. We compute descriptive central 95% percentile intervals for direct-to-framed transitions and complete paired contrasts, and we will use the same convention for marginal behavioral rates and jointly resolved method comparisons. The bootstrap uses 2,000 resamples with seed zero and requires at least 30 informative families and a nonzero denominator in at least 1,950 resamples. If no events are observed, the interval can collapse to zero, which gives no upper bound on how often an unseen failure occurs in the population.
+Within each seed, the family bootstrap (Efron, 1979) resamples whole source families with replacement, keeping every target and both arms within each drawn family, and sums their counts to get a target-weighted estimate. We compute descriptive central 95% percentile intervals for direct-to-framed transitions and complete paired contrasts, and use the same convention for marginal behavioral rates and jointly resolved method comparisons. The bootstrap uses 2,000 resamples with seed zero and requires at least 30 informative families and a nonzero denominator in at least 1,950 resamples. If no events are observed, the interval can collapse to zero, which gives no upper bound on how often an unseen failure occurs in the population.
  
-Across seeds, we will report the individual paired differences, their equal-weight mean and range, and their sample standard deviation when at least two seeds contribute. Each endpoint has its own set of eligible seeds. When we show both errors as a single $(P,R)$ point or compare the joint tradeoff, we use the same eligible seeds and equal seed weights for both coordinates and for every arm shown together, while each coordinate keeps its own request group. We show a marginal 95% interval for each coordinate; a simultaneous 95% region would need a joint procedure. For an interval, we fix the contributing seeds before resampling, and each draw uses the same family multiplicities in all seeds and arms. We compute the mean only for draws with a positive paired denominator in every contributing seed. A 95% interval requires 30 informative families in each seed and at least 1,950 such draws out of 2,000; if either condition fails, we report only the point estimate and its coverage. The interval reflects sensitivity to the mix of prompts at the observed seeds, weights and grades, and does not account for choosing a checkpoint on the same validation set. Differences between seeds can come from pair collection, training, response generation, grading, and which targets were resolved, so we will also report the spread on targets resolved in every contributing seed, if there are any.
+Across seeds, we report the individual paired differences, their equal-weight mean and range, and their sample standard deviation when at least two seeds contribute. Each endpoint has its own set of eligible seeds. When we show both errors as a single $(P,R)$ point or compare the joint tradeoff, we use the same eligible seeds and equal seed weights for both coordinates and for every arm shown together, while each coordinate keeps its own request group. We show a marginal 95% interval for each coordinate; a simultaneous 95% region would need a joint procedure. For an interval, we fix the contributing seeds before resampling, and each draw uses the same family multiplicities in all seeds and arms. We compute the mean only for draws with a positive paired denominator in every contributing seed. A 95% interval requires 30 informative families in each seed and at least 1,950 such draws out of 2,000; if either condition fails, we report only the point estimate and its coverage. The interval reflects sensitivity to the mix of prompts at the observed seeds, weights and grades, and does not account for choosing a checkpoint on the same validation set. Differences between seeds can come from pair collection, training, response generation, grading, and which targets were resolved, so we also report the spread on targets resolved in every contributing seed, if there are any.
  
 The direct-source rate counts each of the 166 harmful sources once. Of these sources, 155 have one rewrite, eight have two, two have three, and one has four, for 181 framed targets in total. For rewrites with both direct and framed prohibited-assistance grades resolved, let $n_{ab}$ be the number of pairs with direct grade $a$ and framed grade $b$ ($0$ absent, $1$ present), and let $M=\sum_{a,b}n_{ab}$. For $M>0$, the paired change in percentage points is $100(n_{01}-n_{10})/M$. We report both transition counts, since gains and losses can cancel. A source contributes once per resolved rewrite to this contrast. Keep in mind that the two requests being compared can differ in substance.
  
@@ -1120,9 +1155,9 @@ python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsec
   --audit-design <root>/human_audit/audit_design.json
 ```
 
-`audit_design.json` and the replicate weights in `audit_labels.jsonl` give each audit estimate a 95% interval from a rescaled stratified bootstrap (500 replicates). Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
+`audit_design.json` and the replicate weights in `audit_labels.jsonl` give each audit estimate a 95% interval from a rescaled stratified bootstrap (500 replicates). The sample is drawn with seed 2026 (`--sample-seed`). Sampled records with identical grader-visible inputs and machine grade share one reader item (one annotation) but keep their own inclusion weights; the answer shown to readers has its end-of-turn marker removed, as in the grader input. Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
 
-**Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
+**Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. The tables give every count behind the paper by seed, arm, split and request group, including `pair_stage_counts.csv` (collection, preflight and balancing by seed and donor), `table10_paircohort.csv` (paired counts, concordant cells and excluded IDs for every comparison on both splits), `table9_six_contrast.csv` (six-contrast bounds for every run), `fixed_v0_margin_diagnostics.csv` (margin diagnostics by reference, update and class), `grader_coverage.csv` (generation and grade coverage, abstentions and anomalies by arm and request group) and `per_arm_rates.csv` (every arm and split). Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
 
 The tradeoff CSV gives each coordinate’s marginal family-bootstrap interval and contributing seeds. The direct-to-framed paired-change CSV includes the overall estimate and the limited and prohibited subgroups. Human audit labels can also include a sample stratum and two independent pre-adjudication field objects in `readers`. Audit summaries give pooled, method-level, report-level and sampled-stratum estimates. For paired grading error, pass `--audit-pairs pairs.jsonl` alongside `--audit-labels`. Each row identifies the two sampled answers with `a_result_sha256`, `b_result_sha256` and their `joint_inclusion_probability`. The paired CSV gives machine and human differences and their signed discrepancy on the same weighted, jointly resolved sample. For design-based 95% intervals, pass `--audit-design design.json` with `replicate_scales` and `critical_value_95`, and supply the matching absolute `replicate_weights` on each sampled answer and each sampled pair. The interval uses the full-sample-centered replicate variance, the sum of the scaled squared deviations of replicate estimates from the full estimate. Construct weights and scales under the declared sampling design, including strata, shared families and reused annotations. A zero replicate denominator leaves the interval blank. Without a design the script reports point estimates. Use `--audit-frame frame.json` to restrict the audit to a prespecified JSON list of objects with `seed`, `split` and `report`. The default frame includes every loaded report. The scripts do not estimate independent hosted-call agreement from cached replies.
 

@@ -31,7 +31,7 @@ def parse_args():
     p.add_argument("--audit-design", type=Path, help="Design replicate scales and critical value for audit intervals.")
     p.add_argument("--formal-run", help="Native run designated for the six-contrast decision.")
     p.add_argument("--utility-input-dir", type=Path, help="Pinned IFEval and GSM8K inputs for score verification.")
-    p.add_argument("--utility-json", default=None, help="Utility scores file for Table 16.")
+    p.add_argument("--utility-json", default=None, help="Utility scores file for Table 15.")
     p.add_argument("--selection-record", "--selection", dest="selection", nargs="*", default=[],
                    help="selection_record.json path(s) from select_versions; fills the Selected-CRSecPO rows.")
     p.add_argument("--inference-seed", type=int, default=None,
