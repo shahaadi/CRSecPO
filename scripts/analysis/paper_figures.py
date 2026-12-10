@@ -132,9 +132,11 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
     1. Only points whose markers overlap heavily (centres within 1.5 marker radii of every
        other point in the group) share one label, listing their IDs from left to right, with
        its line to the group. Every other point gets its own label and line.
-    2. A label goes just beside its point when that spot is free.
-    3. The rest of each crowded cluster is listed in a column beside the cluster, ordered
-       by height so the leader lines do not cross, and spread vertically to avoid overlap.
+    2. Dense clusters (four or more labels linked within 12 pt) list their labels in a column
+       beside the cluster, in the same top-to-bottom order as the points, so the lines run in
+       parallel and do not cross. A column too tall for the panel alternates between two.
+    3. Every other label goes just beside its point, never within 3 pt of another point and
+       never with a line crossing another line; failing that, the nearest such spot.
     """
     import numpy as np
     if not items:
@@ -186,8 +188,11 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
         ax.annotate(lab["text"], lab["data"], xytext=ax.transData.inverted().transform((cx, cy)),
                     textcoords="data", ha="center", va="center", fontsize=fontsize, color=_POINT_COLOR,
                     zorder=5, annotation_clip=False,
+                    # A white backing lets a line pass behind a label without crossing its text.
+                    bbox=dict(boxstyle="square,pad=0.08", fc="white", ec="none"),
+                    # The line runs into the marker (or the centre of a group), so it visibly touches it.
                     arrowprops=dict(arrowstyle="-", lw=.45, color=_POINT_COLOR, alpha=.85, shrinkA=.5,
-                                    shrinkB=marker_pt * .6))
+                                    shrinkB=0))
 
     # Geometry shared by both passes. Every placed leader is recorded, so later labels can
     # neither cross it nor sit where they would be read as belonging to another point.
@@ -259,26 +264,83 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
                     return gx, gy, box, end
         return None
 
-    # 2. Place isolated labels first. If any label then has no spot nearer its own point than
-    #    another, start again with those labels first, so crowded points claim space early.
+    chosen, layer = {}, {}
+
+    # 2. Dense clusters: ordered columns beside the cluster.
+    linked = [[n] for n in range(len(labels))]
+    merged = True
+    while merged:  # single-linkage clusters of label anchors within 12 pt
+        merged = False
+        for a in range(len(linked)):
+            for b in range(a + 1, len(linked)):
+                if any(np.hypot(*(labels[x]["anchor"] - labels[y]["anchor"])) < 12 * scale
+                       for x in linked[a] for y in linked[b]):
+                    linked[a] += linked.pop(b)
+                    merged = True
+                    break
+            if merged:
+                break
+    for cluster in (c for c in linked if len(c) >= 4):
+        cluster.sort(key=lambda n: -labels[n]["anchor"][1])
+        h = max(labels[n]["h"] for n in cluster) + .8 * scale
+        top, bottom = frame.y1 - pad - h / 2, frame.y0 + pad + h / 2
+        capacity = max(1, int((top - bottom) // h) + 1)
+        def spread(desired, spacing):  # keep order, separate by `spacing`, stay inside the panel
+            ys = [min(max(y, bottom), top) for y in desired]
+            for k in range(1, len(ys)):
+                ys[k] = min(ys[k], ys[k - 1] - spacing)
+            if ys and ys[-1] < bottom:
+                ys[-1] = bottom
+                for k in range(len(ys) - 2, -1, -1):
+                    ys[k] = max(ys[k], ys[k + 1] + spacing)
+            return ys
+
+        desired = [labels[n]["anchor"][1] for n in cluster]
+        if len(cluster) <= capacity:
+            columns = [list(zip(cluster, spread(desired, h)))]
+        else:
+            # Interleave two columns on one set of heights, half a label apart, so each outer
+            # label's line runs through the gap between two inner labels.
+            # Compress to the panel height if needed; labels in one column stay a full label apart.
+            gap = min(h / 2 + 1.2 * scale, (top - bottom) / max(len(cluster) - 1, 1))
+            ys = spread(desired, max(gap, h / 2))
+            columns = [list(zip(cluster, ys))[0::2], list(zip(cluster, ys))[1::2]]
+        x = max(labels[n]["anchor"][0] for n in cluster) + radius + 5 * scale
+        for column in columns:
+            width = max(labels[n]["w"] for n, _ in column)
+            for n, y in column:
+                w = labels[n]["w"]
+                box = (x, y - h / 2, x + w, y + h / 2)
+                end = np.asarray((x, y))
+                chosen[n] = x + w / 2, y, box, end
+                layer[n] = len(columns) - columns.index(column)  # outer columns are drawn first
+                placed.append(box)
+                segments.append((labels[n]["anchor"], end))
+            x += width + 3 * scale
+
+    # 3. Everyone else: beside the point. If any label then has no acceptable spot, start again
+    #    with those labels first, so the most constrained points claim space early.
+    rest = [n for n in range(len(labels)) if n not in chosen]
+    fixed_boxes, fixed_segments = list(placed), list(segments)
     crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 14 * scale for b in labels) for a in labels]
-    order = sorted(range(len(labels)), key=lambda k: (crowd[k], k))
+    order = sorted(rest, key=lambda k: (crowd[k], k))
     for _ in range(6):
-        placed.clear()
-        segments.clear()
-        chosen, failed = {}, []
+        placed[:] = fixed_boxes
+        segments[:] = fixed_segments
+        attempt, failed = {}, []
         for n in order:
             found = spot(labels[n])
             if found is None:
                 failed.append(n)
                 continue
-            chosen[n] = found
+            attempt[n] = found
             placed.append(found[2])
             segments.append((labels[n]["anchor"], found[3]))
         if not failed:
             break
         order = failed + [n for n in order if n not in failed]
-    for n in failed:  # still nothing nearer its own point: the nearest free spot
+    chosen.update(attempt)
+    for n in failed:  # still nothing acceptable: the nearest free spot
         (px, py), w, h = labels[n]["anchor"], labels[n]["w"], labels[n]["h"]
         for gx, gy in sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py)):
             box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
@@ -286,7 +348,8 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
                 chosen[n] = gx, gy, box, None
                 placed.append(box)
                 break
-    for n, (cx, cy, _, _) in chosen.items():
+    for n in sorted(chosen, key=lambda n: -layer.get(n, 0)):
+        cx, cy, _, _ = chosen[n]
         draw(labels[n], cx, cy)
 
 
