@@ -168,7 +168,7 @@ def model_job(root, seed, model):
     from secpo.crsecpo.heldout_config import heldout_config_for_arm
 
     if model == "base":
-        settings, _ = _base_evaluation(root, seed)
+        settings, _ = _base_evaluation(root, int(seed))  # saved configs record the seed as an integer
         report, label = root / f"base_{seed}" / "eval" / "base", "base"
     else:
         run = f"v0_controls_{seed}" if model == "edpo" else f"v0_{seed}"
@@ -176,7 +176,7 @@ def model_job(root, seed, model):
         arm = root / run / "checkpoints" / slot
         if not arm.is_dir():
             return None
-        settings = heldout_config_for_arm(arm, seed)
+        settings = heldout_config_for_arm(arm, int(seed))
         settings["adapter_path"] = str(arm)  # the applied path may name a previous Colab VM
         report, label = root / run / "eval" / slot, ("E-DPO" if model == "edpo" else model)
     identity = _verify_protocol(report)["checkpoints"][label]

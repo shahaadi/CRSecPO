@@ -217,7 +217,10 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
             return None
         anchor = lab["anchor"]
         own = box_distance(box, anchor)
-        if any(box_distance(box, m) <= own + .5 * scale for k, m in enumerate(markers) if k not in lab["members"]):
+        # Never beside another point: anything nearer than this label's own point must still be
+        # at least 3 pt away, so the leader line, not proximity, decides which point it names.
+        if any(box_distance(box, m) <= min(own + .5 * scale, 3 * scale)
+               for k, m in enumerate(markers) if k not in lab["members"]):
             return None
         end = np.asarray((min(max(anchor[0], box[0]), box[2]), min(max(anchor[1], box[1]), box[3])))
         if allow_crossing:
