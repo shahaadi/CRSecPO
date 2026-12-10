@@ -6,8 +6,7 @@ already verify utility scores and turn them into Table 16 and the utility contra
 They accept a score only when its provenance names the exact model and backend
 identity of that arm's held-out safety run. This script produces those score files.
 
-For each seed (by default the two full-design seeds and the designated six-contrast run,
-1623234479) it evaluates the v0-pair models: Base, SFT, DPO, CRSecPO (v0 pairs, v0
+For each seed (by default the two full-design seeds) it evaluates the v0-pair models: Base, SFT, DPO, CRSecPO (v0 pairs, v0
 reference) and E-DPO.
 
   * Inputs are the pinned files (README Step 9): all 541 IFEval prompts at Google
@@ -318,9 +317,9 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default=os.environ.get("WORK", "/content/drive/MyDrive/crsecpo_out"))
     p.add_argument("--out", help="Output directory (default: ROOT/utility).")
-    # The two full-design seeds, plus the run designated for the six-contrast decision.
-    p.add_argument("--seeds", nargs="+", default=["1374934188", "1464127412", "1623234479"],
-                   help="Seeds to evaluate (default: the two full-design seeds and the designated run).")
+    # The two full-design seeds, which are also the designated six-contrast runs.
+    p.add_argument("--seeds", nargs="+", default=["1374934188", "1464127412"],
+                   help="Seeds to evaluate (default: the two full-design seeds).")
     p.add_argument("--models", nargs="+", default=list(MODELS), choices=MODELS)
     p.add_argument("--suites", nargs="+", default=list(SUITE_NAMES), choices=SUITE_NAMES)
     p.add_argument("--max-new-tokens", type=int, default=2048,

@@ -423,9 +423,9 @@ for that reason.
  
 `scripts/analysis/utility_benchmarks.py` measures instruction following on IFEval and
 math problem solving on GSM8K for Base, SFT, DPO, CRSecPO (v0 reference, v0 pairs) and
-E-DPO. By default it covers the two full-design seeds and seed `1623234479`, the run
-designated for the six-contrast decision (Step 11). Run it on a GPU runtime after
-Step 2 and after mounting Drive:
+E-DPO. By default it covers the two full-design seeds, `1374934188` and `1464127412`,
+which are also the runs designated for the six-contrast decision (Step 11). Run it on a
+GPU runtime after Step 2 and after mounting Drive:
  
 ```bash
 python scripts/analysis/utility_benchmarks.py
@@ -460,7 +460,7 @@ from Base. Pass `--score-only` to rescore saved generations.
 its environment:
  
 ```bash
-export UTILITY="--utility-scores <root>/utility/utility_1623234479.json"
+export UTILITY="--utility-scores <root>/utility/utility_<seed>.json"
 ```
  
 The sweep driver runs Stage 5 once per variant, so set the variable in the
@@ -508,9 +508,10 @@ prohibited requests appear in the separate raw refusal count.
 ### Step 11. Apply the supplementary decision rule (optional)
  
 Stage 5 applies the supplementary six-contrast rule from the paper's Appendix D.5.
-The paper designates final native v0 on seed `1623234479`, the native v0 run with the
-lowest validation prohibited-assistance rate. Pass `--formal-run v0_1623234479` to
-`paper_analysis.py` to report its assessment.
+The paper designates final native v0, the configuration that performed best on
+validation with v0 pairs, on both full-design seeds. Run `paper_analysis.py` with
+`--formal-run v0_1374934188` and again with `--formal-run v0_1464127412` to report each
+assessment.
 Without utility scores and audit attestations it still reports the safety
 contrasts, but `joint_claim` stays `false`.
  
