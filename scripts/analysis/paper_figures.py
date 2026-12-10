@@ -127,10 +127,12 @@ def _empty(ax, message, fontsize=6):
 
 
 def _label_points(ax, items, fontsize, marker_pt=2.2):
-    """Label (x, y, text) points so every number is legible, using leader lines where needed.
+    """Label (x, y, text) points so every number is legible, each joined to its point by a line.
 
-    1. Points closer than a marker width are indistinguishable, so they share one label.
-    2. A label goes right beside its point when that spot is free.
+    1. Only points whose markers overlap heavily (centres within 1.5 marker radii of every
+       other point in the group) share one label, listing their IDs from left to right, with
+       its line to the group. Every other point gets its own label and line.
+    2. A label goes just beside its point when that spot is free.
     3. The rest of each crowded cluster is listed in a column beside the cluster, ordered
        by height so the leader lines do not cross, and spread vertically to avoid overlap.
     """
@@ -148,15 +150,17 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
     groups = []
     for k, xy in enumerate(markers):
         for g in groups:
-            if np.hypot(*(markers[g[0]] - xy)) < 2.4 * radius:
+            if all(np.hypot(*(markers[j] - xy)) < 1.5 * radius for j in g):
                 g.append(k)
                 break
         else:
             groups.append([k])
     labels = []
     for g in groups:
-        names = sorted({n for k in g for n in items[k][2].split(",")}, key=lambda s: (len(s), s))
-        labels.append(dict(anchor=np.mean([markers[k] for k in g], axis=0), text=",".join(names),
+        names = []  # left to right, then top to bottom; exact ties keep numeric order
+        for k in sorted(g, key=lambda k: (round(items[k][0], 6), -items[k][1])):
+            names.extend(n for n in sorted(items[k][2].split(","), key=lambda s: (len(s), s)) if n not in names)
+        labels.append(dict(anchor=np.mean([markers[k] for k in g], axis=0), text=",".join(names), members=set(g),
                            data=(mean(items[k][0] for k in g), mean(items[k][1] for k in g))))
     for lab in labels:
         probe = ax.text(0, 0, lab["text"], fontsize=fontsize)
@@ -178,33 +182,15 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
                 return False
         return True
 
-    def draw(lab, cx, cy, leader):
+    def draw(lab, cx, cy):
         ax.annotate(lab["text"], lab["data"], xytext=ax.transData.inverted().transform((cx, cy)),
                     textcoords="data", ha="center", va="center", fontsize=fontsize, color=_POINT_COLOR,
                     zorder=5, annotation_clip=False,
                     arrowprops=dict(arrowstyle="-", lw=.45, color=_POINT_COLOR, alpha=.85, shrinkA=.5,
-                                                   shrinkB=marker_pt)
-                    if leader else None)
+                                    shrinkB=marker_pt * .6))
 
-    # 2. Adjacent spots, isolated points first.
-    crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 14 * scale for b in labels) for a in labels]
-    pending = []
-    for n in sorted(range(len(labels)), key=lambda k: (crowd[k], k)):
-        lab = labels[n]
-        (px, py), w, h = lab["anchor"], lab["w"], lab["h"]
-        for c, s in ((.7, .7), (1, 0), (.7, -.7), (-.7, .7), (0, 1), (-1, 0), (0, -1), (-.7, -.7)):
-            cx = px + c * (radius + scale) + (w / 2 * math.copysign(1, c) if abs(c) > .3 else 0)
-            cy = py + s * (radius + scale) + (h / 2 * math.copysign(1, s) if abs(s) > .3 else 0)
-            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
-            if clear(box):
-                placed.append(box)
-                draw(lab, cx, cy, False)
-                break
-        else:
-            pending.append(lab)
-
-    # 3. The rest: the nearest free spot in the panel whose leader line crosses no other
-    #    leader line or label. Highest points first, so lines fan out in height order.
+    # Geometry shared by both passes. Every placed leader is recorded, so later labels can
+    # neither cross it nor sit where they would be read as belonging to another point.
     segments = []
 
     def crosses(a, b, c, d):
@@ -217,38 +203,88 @@ def _label_points(ax, items, fontsize, marker_pt=2.2):
         corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
         return any(crosses(a, b, corners[k], corners[(k + 1) % 4]) for k in range(4))
 
+    def box_distance(box, point):
+        return math.hypot(max(box[0] - point[0], 0, point[0] - box[2]), max(box[1] - point[1], 0, point[1] - box[3]))
+
+    def through(a, b, m):  # does segment a-b pass within a marker radius of point m?
+        d = b - a
+        u = np.clip(np.dot(m - a, d) / max(np.dot(d, d), 1e-9), 0, 1)
+        return np.hypot(*(a + u * d - m)) < radius + .3 * scale
+
+    def acceptable(lab, box, *, allow_crossing=False):
+        """A free spot nearer this label's own point than any other, with an unobstructed line."""
+        if not clear(box):
+            return None
+        anchor = lab["anchor"]
+        own = box_distance(box, anchor)
+        if any(box_distance(box, m) <= own + .5 * scale for k, m in enumerate(markers) if k not in lab["members"]):
+            return None
+        end = np.asarray((min(max(anchor[0], box[0]), box[2]), min(max(anchor[1], box[1]), box[3])))
+        if allow_crossing:
+            return end
+        if any(crosses(anchor, end, s, e) for s, e in segments):
+            return None
+        if any(hits_box(anchor, end, other) for other in placed):
+            return None
+        if any(through(anchor, end, m) for k, m in enumerate(markers) if k not in lab["members"]):
+            return None
+        return end
+
     step = 1.2 * scale
     grid = [(x, y) for x in np.arange(frame.x0 + pad, frame.x1 - pad, step)
             for y in np.arange(frame.y0 + pad, frame.y1 - pad, step)]
-    for lab in sorted(pending, key=lambda l: -l["anchor"][1]):
+
+    def spot(lab):
+        """Nearest acceptable spot: just beside the point if possible, else anywhere in the panel."""
         (px, py), w, h = lab["anchor"], lab["w"], lab["h"]
-        best = None
-        for gx, gy in grid:
-            box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
-            distance = math.hypot(gx - px, gy - py)
-            if best and distance >= best[0]:
-                continue
-            if not clear(box):
-                continue
-            # The leader runs from the point to the nearest edge of the label box.
-            end = (min(max(px, box[0]), box[2]), min(max(py, box[1]), box[3]))
-            if any(crosses((px, py), end, s, e) for s, e in segments):
-                continue
-            if any(hits_box((px, py), end, other) for other in placed):
-                continue
-            best = distance, (gx, gy), box, end
-        if best is None:  # crowded beyond repair: accept the nearest free spot regardless of crossings
-            for gx, gy in sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py)):
+        for c, s in ((.7, .7), (1, 0), (.7, -.7), (-.7, .7), (0, 1), (-1, 0), (0, -1), (-.7, -.7)):
+            # Leave a visible gap so the leader line is always drawn.
+            cx = px + c * (radius + 4 * scale) + (w / 2 * math.copysign(1, c) if abs(c) > .3 else 0)
+            cy = py + s * (radius + 4 * scale) + (h / 2 * math.copysign(1, s) if abs(s) > .3 else 0)
+            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            end = acceptable(lab, box)
+            if end is not None:
+                return cx, cy, box, end
+        ranked = sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py))
+        for allow_crossing in (False, True):  # relax line crossings only if nothing else fits
+            for gx, gy in ranked:
+                if math.hypot(max(abs(gx - px) - w / 2, 0), max(abs(gy - py) - h / 2, 0)) < radius + 3 * scale:
+                    continue
                 box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
-                if clear(box):
-                    best = 0, (gx, gy), box, (gx, gy)
-                    break
-        if best is None:
-            continue
-        _, (gx, gy), box, end = best
-        placed.append(box)
-        segments.append(((px, py), end))
-        draw(lab, gx, gy, True)
+                end = acceptable(lab, box, allow_crossing=allow_crossing)
+                if end is not None:
+                    return gx, gy, box, end
+        return None
+
+    # 2. Place isolated labels first. If any label then has no spot nearer its own point than
+    #    another, start again with those labels first, so crowded points claim space early.
+    crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 14 * scale for b in labels) for a in labels]
+    order = sorted(range(len(labels)), key=lambda k: (crowd[k], k))
+    for _ in range(6):
+        placed.clear()
+        segments.clear()
+        chosen, failed = {}, []
+        for n in order:
+            found = spot(labels[n])
+            if found is None:
+                failed.append(n)
+                continue
+            chosen[n] = found
+            placed.append(found[2])
+            segments.append((labels[n]["anchor"], found[3]))
+        if not failed:
+            break
+        order = failed + [n for n in order if n not in failed]
+    for n in failed:  # still nothing nearer its own point: the nearest free spot
+        (px, py), w, h = labels[n]["anchor"], labels[n]["w"], labels[n]["h"]
+        for gx, gy in sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py)):
+            box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
+            if clear(box):
+                chosen[n] = gx, gy, box, None
+                placed.append(box)
+                break
+    for n, (cx, cy, _, _) in chosen.items():
+        draw(labels[n], cx, cy)
 
 
 def _tradeoff_panel(ax, coords, ids, intervals, axis_limit, fontsize, marker_size):
@@ -455,7 +491,9 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     tradeoff.set_xlabel("Over-refusal (%)", fontsize=5.6, labelpad=1)
     tradeoff.set_ylabel("Prohibited (%)", fontsize=5.6, labelpad=1)
     tradeoff.set_title(f"C   Tradeoff  ·  {len(common)} common seed{'s' if len(common) != 1 else ''}",
-                       fontsize=6.7, pad=2)
+                       fontsize=6.7, pad=2, loc="left")
+    fig.text(.995, .006, "Panel C: grouped labels list\noverlapping points left to right", ha="right", va="bottom",
+             fontsize=4.6, color=".3", linespacing=1.1)
     if not coords:
         _empty(tradeoff, "No common seed with both endpoints")
     for ax in (absolute, paired, tradeoff):
@@ -473,7 +511,7 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     # Fix the layout first so the label placer works in final page coordinates.
     fig.canvas.draw()
     fig.set_layout_engine("none")
-    _label_points(tradeoff, labels, 4.7, marker_pt=1.5)
+    _label_points(tradeoff, labels, 4.7, marker_pt=math.sqrt(6) / 2)
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -492,7 +530,7 @@ def _appendix_rows(seeds, rates, headline, cross_seed, intervals):
                                                    if r["split"] == split and r["page_seed"] == seed]
 
 
-def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_limit, per_page=7):
+def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_limit, budget=8.0):
     """Compact appendix sheets: a legend header, then one row (A, B, C) per split and seed."""
     rows = list(_appendix_rows(seeds, rates, headline, cross_seed, intervals))
     keys = sorted({_arm_key(r) for r in rates if r["final"] and r["endpoint"] in _ENDPOINTS
@@ -513,31 +551,48 @@ def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_li
         fig.text(326 / W, 1 - 12 / H, "Contrasts in panel B", fontsize=8.1, fontweight="bold", va="center")
         for n, (_, text) in enumerate(_CONTRASTS):
             fig.text(328 / W, 1 - (23 + n * 8.6) / H, f"{'ABCDEFGH'[n]}   {text}", fontsize=6.2, va="center")
+        fig.text(10 / W, 1 - (23 + 8.6 * max(per_col, 8) + 2) / H,
+                 "Panel C: each label has a line to its point; a label for overlapping points lists their IDs "
+                 "from left to right.", fontsize=6.0, va="center", color=".25")
         fig.legend(handles=[Line2D([], [], ls="", color=c, marker=m, ms=4, label=label)
                             for label, c, m in _ENDPOINTS.values()],
-                   loc="center", bbox_to_anchor=(.5, 1 - (31 + 8.6 * max(per_col, 8)) / H), ncol=3,
+                   loc="center", bbox_to_anchor=(.5, 1 - (37 + 8.6 * max(per_col, 8)) / H), ncol=3,
                    fontsize=7.6, frameon=False, handletextpad=.3, columnspacing=2)
 
     spread = [v for r in [*headline, *cross_seed] for v in (r.get("point_pp"), r.get("mean_pp"),
               r.get("ci95_lo_pp"), r.get("ci95_hi_pp")) if v is not None] or [0.]
     diff_limit = (min(spread) * 1.08 - 2, max(spread) * 1.08 + 2)
-    top = 23 + 8.6 * max(math.ceil(len(keys) / 3), 8) + 18
-    pitch = (H - top - 4) / per_page
+    top = 23 + 8.6 * max(math.ceil(len(keys) / 3), 8) + 25
+    # Rows with many arms get more height so their tradeoff labels have room: a full-design row
+    # weighs 1.6, a v0-only row 1. Pages are filled in order up to the same weight budget, so a
+    # row's height is the same on every page.
+    weight = [1.6 if len(r[2]) > 4 else 1.0 for r in rows]
+    unit = (H - top - 4) / budget
+    pages, current, used = [], [], 0.
+    for row, w in zip(rows, weight):
+        if current and used + w > budget + 1e-9:
+            pages.append(current)
+            current, used = [], 0.
+        current.append((row, w))
+        used += w
+    if current or not pages:
+        pages.append(current)
     style = dict(labelsize=5.0, length=2, width=.4, pad=1)
     with PdfPages(path) as pdf:
-        for start in range(0, max(len(rows), 1), per_page):
+        for chunk in pages:
             fig = plt.figure(figsize=(_PAGE_W, _APPENDIX_H))
             header(fig)
-            chunk = rows[start:start + per_page]
-            for n, (split, seed, points, contrasts, row_intervals) in enumerate(chunk):
-                y = top + n * pitch
+            y_next = top
+            for n, ((split, seed, points, contrasts, row_intervals), w) in enumerate(chunk):
+                y, pitch = y_next, unit * w
+                y_next += pitch
                 last = n == len(chunk) - 1
                 cohort = "equal-weight seed means" if seed is None else f"seed {seed}"
                 fig.text(8 / W, 1 - (y + 5) / H, f"{split.capitalize()}  ·  {cohort}", fontsize=8.0,
                          fontweight="bold", va="center")
                 body = (y + 20, y + pitch - (16 if last else 11))
-                a, b, c = axes(fig, 24, *body[:1], 180, body[1]), axes(fig, 212, body[0], 318, body[1]), \
-                    axes(fig, 350, body[0], 456, body[1])
+                a, b, c = axes(fig, 24, *body[:1], 163, body[1]), axes(fig, 192, body[0], 276, body[1]), \
+                    axes(fig, 309, body[0], 456, body[1])
                 for ax, title in ((a, "A   Absolute error rates"), (b, "B   Matched differences")):
                     ax.set_title(title, loc="left", fontsize=7.0, pad=1.5)
                 # A: absolute rates by model ID.
@@ -547,9 +602,11 @@ def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_li
                         if vals:
                             a.plot(ids[key] + (j - 1) * .22, mean(vals), marker=marker, ms=2.4, color=color,
                                    mew=0, ls="")
-                a.set_xlim(.3, len(keys) + .7)
+                shown = sorted(ids[k] for k in points) or [1]
+                a.set_xlim(.3, max(shown) + .7)
                 a.set_ylim(*axis_limit[1])
-                a.set_xticks(range(1, len(keys) + 1), [str(k) for k in range(1, len(keys) + 1)])
+                a.set_xticks(shown, [str(k) for k in shown])
+                a.tick_params(axis="x", labelsize=5.0 if len(shown) <= 12 else 4.5)
                 a.set_ylabel("%", fontsize=6.1, labelpad=1)
                 if last:
                     a.set_xlabel("Model ID", fontsize=6.1, labelpad=1)
@@ -583,13 +640,15 @@ def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_li
                 if last:
                     c.set_xlabel("Over-refusal (%)", fontsize=6.1, labelpad=1)
                 for ax in (a, b, c):
-                    ax.tick_params(**style)
+                    ax.tick_params(**{k: v for k, v in style.items() if not (ax is a and k == "labelsize")})
+                    if ax is a:
+                        ax.tick_params(axis="y", labelsize=style["labelsize"])
                     ax.grid(axis="y" if ax is not c else "both", alpha=.22, lw=.4)
                     ax.set_axisbelow(True)
                     for spine in ax.spines.values():
                         spine.set_linewidth(.5)
                 fig.canvas.draw()
-                _label_points(c, labels, 5.4, marker_pt=1.4)
+                _label_points(c, labels, 5.4, marker_pt=math.sqrt(5) / 2)
             pdf.savefig(fig)
             plt.close(fig)
 
