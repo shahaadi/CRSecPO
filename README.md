@@ -1114,12 +1114,13 @@ python scripts/analysis/permutation_tests.py   # writes <root>/permutation/permu
 python scripts/analysis/audit_sample.py sample          # writes <root>/human_audit/: reader_A.csv, reader_B.csv, READER_INSTRUCTIONS.md
 # Readers return reader_A_done.csv and reader_B_done.csv to <root>/human_audit/.
 python scripts/analysis/audit_sample.py disagreements   # only with --overlap: writes adjudication.csv
-python scripts/analysis/audit_sample.py assemble        # writes audit_labels.jsonl
+python scripts/analysis/audit_sample.py assemble        # writes audit_labels.jsonl and audit_design.json
 python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsecpo_paper \
-  --audit-labels <root>/human_audit/audit_labels.jsonl --audit-frame <root>/human_audit/audit_frame.json
+  --audit-labels <root>/human_audit/audit_labels.jsonl --audit-frame <root>/human_audit/audit_frame.json \
+  --audit-design <root>/human_audit/audit_design.json
 ```
 
-Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
+`audit_design.json` and the replicate weights in `audit_labels.jsonl` give each audit estimate a 95% interval from a rescaled stratified bootstrap (500 replicates). Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
 
 **Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
 

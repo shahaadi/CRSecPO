@@ -64,7 +64,7 @@ import json
 import os
 import random
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -162,6 +162,41 @@ def check_coverage(out, a, b):
             missing, extra = expected - sheet.keys(), sheet.keys() - expected
             raise SystemExit(f"Reader {reader}'s sheet does not match its assignment "
                              f"({len(missing)} missing, {len(extra)} unexpected audit_ids).")
+
+
+BOOTSTRAP_REPLICATES = 500
+
+
+def add_replicate_weights(labels, key_rows, *, replicates=BOOTSTRAP_REPLICATES, seed=2026):
+    """Rescaled stratified bootstrap (Rao and Wu) for design-based 95% audit intervals.
+
+    Each replicate redraws n_h - 1 sampled records with replacement within stratum h and
+    rescales by n_h / (n_h - 1), so the replicate variance estimates the stratified
+    sampling variance. A stratum taken whole (inclusion probability 1) has no sampling
+    variance, and a stratum with one sampled record cannot estimate it; both keep their
+    base weight in every replicate. The interval ignores source-family clustering and
+    reused annotations, so it is descriptive.
+    """
+    rng = random.Random(seed)
+    members = defaultdict(list)
+    for k, row in enumerate(key_rows):
+        members[row["stratum"]].append(k)
+    multipliers = [[1.0] * replicates for _ in key_rows]
+    for stratum in sorted(members):
+        rows = members[stratum]
+        n = len(rows)
+        if n < 2 or all(key_rows[k]["inclusion_probability"] >= 1 for k in rows):
+            continue
+        for r in range(replicates):
+            counts = Counter(rng.choices(range(n), k=n - 1))
+            for j, k in enumerate(rows):
+                multipliers[k][r] = counts.get(j, 0) * n / (n - 1)
+    for label, row, factors in zip(labels, key_rows, multipliers):
+        base = 1 / row["inclusion_probability"]
+        label["replicate_weights"] = [base * f for f in factors]
+    return {"replicate_scales": [1 / replicates] * replicates, "critical_value_95": 1.959963984540054,
+            "method": "rescaled stratified bootstrap over sampled records (Rao and Wu)",
+            "replicates": replicates, "seed": seed}
 
 
 def write_csv(path, rows, fields):
@@ -470,15 +505,19 @@ def command_assemble(args):
         raise SystemExit(f"{len(unresolved)} disagreeing fields have no adjudicated value, e.g. "
                          f"{', '.join(unresolved[:5])}. Resolve them in adjudication.csv, or pass "
                          "--allow-unresolved to record them as null (counted as unresolved human labels).")
+    design = add_replicate_weights(labels, key_rows)
     path = out / "audit_labels.jsonl"
     with path.open("w") as f:
         for label in labels:
             f.write(json.dumps(label) + "\n")
-    from grader_audit import load_labels
+    design_path = out / "audit_design.json"
+    design_path.write_text(json.dumps(design, indent=2) + "\n")
+    from grader_audit import load_design, load_labels
     load_labels(path)  # the analysis loader's own validation
-    print(f"Wrote {len(labels)} labelled records to {path}")
+    load_design(design_path)
+    print(f"Wrote {len(labels)} labelled records to {path} and the interval design to {design_path}")
     print("Next: python scripts/analysis/paper_analysis.py --root ROOT "
-          f"--audit-labels {path} --audit-frame {out / 'audit_frame.json'}")
+          f"--audit-labels {path} --audit-frame {out / 'audit_frame.json'} --audit-design {design_path}")
 
 
 def require_root(root):
