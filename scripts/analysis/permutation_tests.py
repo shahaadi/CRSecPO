@@ -17,9 +17,8 @@ The statistics come from paired_statistics (make_pair, discordance_tests, holm_f
 they use the paper's conventions: seed 0 and 20,000 sign assignments by default.
 CPU only; nothing loads model weights or calls the grader.
 
-Usage (Colab, same root as the experiment scripts):
-    python scripts/analysis/permutation_tests.py \\
-        --root /content/drive/MyDrive/crsecpo_out --out /content/crsecpo_permutation
+Usage (Colab, after mounting Drive; writes ROOT/permutation/ on Drive):
+    python scripts/analysis/permutation_tests.py
 """
 from __future__ import annotations
 
@@ -46,7 +45,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default=os.environ.get("WORK", "/content/drive/MyDrive/crsecpo_out"),
                    help="Sweep output root (same as paper_analysis.py).")
-    p.add_argument("--out", default="/content/crsecpo_permutation", help="Directory for the CSV output.")
+    p.add_argument("--out", help="Directory for the CSV output (default: ROOT/permutation).")
     p.add_argument("--seeds", nargs="*", default=None, help="Restrict to these seeds (default: all discovered).")
     p.add_argument("--full-design-seeds", nargs="*", default=["1374934188", "1464127412"],
                    help="Seeds with the v1-v4 design and fixed-v0 controls.")
@@ -56,6 +55,14 @@ def parse_args():
     p.add_argument("--perm-seed", type=int, default=0)
     p.add_argument("--perm-reps", type=int, default=20000)
     return p.parse_args()
+
+
+def require_root(root):
+    """Stop with a clear message when the sweep root (normally on Google Drive) is absent."""
+    if not Path(root).is_dir():
+        raise SystemExit(f"{root} does not exist. In Colab, mount Drive first:\n"
+                         "    from google.colab import drive; drive.mount('/content/drive')\n"
+                         "or pass --root / set WORK to the sweep output directory.")
 
 
 def endpoints():
@@ -133,7 +140,9 @@ def main():
     from paper_comparisons import ArmIndex
     from paper_inputs import discover_seeds, load_arms, split_directory
 
-    root, out = Path(args.root), Path(args.out)
+    require_root(args.root)
+    root = Path(args.root)
+    out = Path(args.out or root / "permutation")
     seeds = args.seeds or discover_seeds(root)
     arms = load_arms(root, seeds, splits=tuple(dict.fromkeys(["validation", *args.splits])),
                      split_dir=split_directory(root, args.split_dir))

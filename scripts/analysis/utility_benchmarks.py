@@ -37,8 +37,11 @@ Then, per seed:
         --utility-json OUT/utility_<seed>.json --utility-input-dir OUT/inputs
     UTILITY="--utility-scores OUT/utility_<seed>.json"  # Stage 5 (05_aggregate.sh)
 
-Requires (Colab): vllm and the repo's inference stack, plus
-    pip install absl-py langdetect nltk immutabledict
+Usage (Colab L4 GPU, after 00_setup.sh and mounting Drive; writes ROOT/utility/ on Drive):
+    python scripts/analysis/utility_benchmarks.py
+
+Requires vllm and the repo's inference stack. Missing scorer packages (absl-py,
+langdetect, nltk, immutabledict) are pip-installed automatically.
 """
 from __future__ import annotations
 
@@ -89,7 +92,7 @@ def prepare_inputs(folder, *, fetch):
         path = folder / name
         if not path.exists():
             if not fetch:
-                raise SystemExit(f"Missing {path}. Rerun with --fetch to download the pinned files.")
+                raise SystemExit(f"Missing {path}. Rerun without --no-fetch to download the pinned files.")
             path.parent.mkdir(parents=True, exist_ok=True)
             with urllib.request.urlopen(url, timeout=120) as response:
                 path.write_bytes(response.read())
@@ -124,7 +127,10 @@ def load_scorers(folder):
     """The official IFEval checker and GSM8K is_correct from the verified files."""
     missing = [m for m in ("absl", "langdetect", "nltk", "immutabledict") if importlib.util.find_spec(m) is None]
     if missing:
-        raise SystemExit(f"IFEval scorer needs: pip install {' '.join(missing).replace('absl', 'absl-py')}")
+        packages = [m.replace("absl", "absl-py") for m in missing]
+        print(f"Installing scorer packages: {' '.join(packages)}", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *packages], check=True)
+        importlib.invalidate_caches()
     import nltk
     for resource in ("punkt", "punkt_tab"):
         try:
@@ -299,6 +305,14 @@ def score(plan, scorers):
 
 
 # ---------------------------------------------------------------- driver
+def require_root(root):
+    """Stop with a clear message when the sweep root (normally on Google Drive) is absent."""
+    if not Path(root).is_dir():
+        raise SystemExit(f"{root} does not exist. In Colab, mount Drive first:\n"
+                         "    from google.colab import drive; drive.mount('/content/drive')\n"
+                         "or pass --root / set WORK to the sweep output directory.")
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default=os.environ.get("WORK", "/content/drive/MyDrive/crsecpo_out"))
@@ -311,7 +325,8 @@ def parse_args():
                    help="Answer budget; prompt plus budget must fit the held-out vLLM context (4,096 on L4).")
     p.add_argument("--gen-seed", type=int, default=0, help="Generation seed shared by every arm (greedy).")
     p.add_argument("--batch-size", type=int, default=64, help="Requests per journalled vLLM batch.")
-    p.add_argument("--fetch", action="store_true", help="Download missing pinned inputs and scorers.")
+    p.add_argument("--no-fetch", dest="fetch", action="store_false",
+                   help="Do not download missing pinned inputs and scorers (they are fetched by default).")
     p.add_argument("--score-only", action="store_true", help="Skip generation; score existing journals.")
     p.add_argument("--_generate-group", dest="generate_group", help=argparse.SUPPRESS)
     p.add_argument("--_plan", dest="plan", help=argparse.SUPPRESS)
@@ -323,6 +338,7 @@ def main():
     if args.generate_group:
         generate_group(args.plan, args.generate_group)
         return
+    require_root(args.root)
     root = Path(args.root)
     out = Path(args.out or root / "utility")
     folder = out / "inputs"

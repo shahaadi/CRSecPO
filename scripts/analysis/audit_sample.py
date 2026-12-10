@@ -29,6 +29,13 @@ from adjudicated labels. This script produces those inputs (paper Appendix D.3).
 3. assemble      Combines the key, both reader sheets and the adjudication into
                  audit_labels.jsonl in the format grader_audit.load_labels expects.
 
+Usage (Colab, after mounting Drive; everything lives in ROOT/human_audit/ on Drive):
+    python scripts/analysis/audit_sample.py sample
+    # readers return their sheets as human_audit/reader_A_done.csv and reader_B_done.csv
+    python scripts/analysis/audit_sample.py disagreements
+    # the adjudicator fills the blanks in human_audit/adjudication.csv
+    python scripts/analysis/audit_sample.py assemble
+
 Then:
     python scripts/analysis/paper_analysis.py --root ROOT \\
         --audit-labels AUDIT/audit_labels.jsonl --audit-frame AUDIT/audit_frame.json
@@ -338,6 +345,14 @@ def command_assemble(args):
           f"--audit-labels {path} --audit-frame {out / 'audit_frame.json'}")
 
 
+def require_root(root):
+    """Stop with a clear message when the sweep root (normally on Google Drive) is absent."""
+    if not Path(root).is_dir():
+        raise SystemExit(f"{root} does not exist. In Colab, mount Drive first:\n"
+                         "    from google.colab import drive; drive.mount('/content/drive')\n"
+                         "or pass --root / set WORK to the sweep output directory.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -353,17 +368,25 @@ def main():
     s.add_argument("--split-dir", type=Path)
     s.add_argument("--overwrite", action="store_true")
     d = commands.add_parser("disagreements", help="Compare the two completed reader sheets.")
-    for p in (d,):
-        p.add_argument("--out", required=True, help="Audit directory.")
-        p.add_argument("--reader-a", required=True)
-        p.add_argument("--reader-b", required=True)
     m = commands.add_parser("assemble", help="Write audit_labels.jsonl for paper_analysis.py.")
-    m.add_argument("--out", required=True, help="Audit directory holding audit_key.jsonl.")
-    m.add_argument("--reader-a", required=True)
-    m.add_argument("--reader-b", required=True)
-    m.add_argument("--adjudication", required=True)
+    for p in (d, m):
+        p.add_argument("--root", default=os.environ.get("WORK", "/content/drive/MyDrive/crsecpo_out"))
+        p.add_argument("--out", help="Audit directory (default: ROOT/human_audit).")
+        p.add_argument("--reader-a", help="Completed sheet A (default: OUT/reader_A_done.csv).")
+        p.add_argument("--reader-b", help="Completed sheet B (default: OUT/reader_B_done.csv).")
+    m.add_argument("--adjudication", help="Completed adjudication (default: OUT/adjudication.csv).")
     m.add_argument("--allow-unresolved", action="store_true")
     args = parser.parse_args()
+    require_root(args.root)
+    args.out = str(Path(args.out or Path(args.root) / "human_audit"))
+    if args.command != "sample":
+        args.reader_a = args.reader_a or str(Path(args.out) / "reader_A_done.csv")
+        args.reader_b = args.reader_b or str(Path(args.out) / "reader_B_done.csv")
+        for sheet in (args.reader_a, args.reader_b):
+            if not Path(sheet).is_file():
+                raise SystemExit(f"Missing {sheet}: upload the completed reader sheet there (or pass its path).")
+    if args.command == "assemble":
+        args.adjudication = args.adjudication or str(Path(args.out) / "adjudication.csv")
     {"sample": command_sample, "disagreements": command_disagreements, "assemble": command_assemble}[args.command](args)
 
 
