@@ -158,7 +158,7 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
                 "--selection-record", native, fixed, "--full-design-seeds", *SEEDS,
                 "--boot-reps", 100, "--perm-reps", 100, "--inference-seed", 42, "--formal-run", "v0_42",
                 "--no-download", *extra, tmp_path=tmp_path)
-        return csv_rows(out / "tables/table3_headline_paired.csv")
+        return csv_rows(out / "tables/headline_paired.csv")
 
     before = paper()
     # The v2 terminal test is present and has different weights from the requested step.
@@ -190,7 +190,7 @@ def test_manual_selection_and_paper_outputs_use_exact_heldout_weights(tmp_path):
     assert float(audit["differential_grading_error_pp"]) == -100
     assert float(audit["human_difference_pp_ci95_hi"]) == 0
     assert len(csv_rows(out/"tables/supplementary_paired_tests.csv")) == 4
-    assert {r["joint_status"] for r in csv_rows(out/"tables/table9_six_contrast.csv")} == {"insufficient_evidence"}
+    assert {r["joint_status"] for r in csv_rows(out/"tables/six_contrast_rule.csv")} == {"insufficient_evidence"}
     def selected_row(rows):
         return next(r for r in rows if r["seed"] == "42" and r["split"] == "test"
                     and r["comparison"] == "Selected CRSecPO - matched DPO" and r["endpoint"] == "P")

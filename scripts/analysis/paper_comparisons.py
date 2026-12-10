@@ -256,7 +256,7 @@ def build_tables(arms, selected, selected_baselines, *, seeds, design_seeds, end
         other = paired_groups[split,label,"P" if ep=="R" else "R"]
         joint[split,label,ep] = {s:p for s,p in values.items() if other[s].summary["point_pp"] is not None}
     holm_four(inference)
-    return {"table3_headline_paired.csv":headline,"table10_paircohort.csv":headline,
-            "table3_crossseed_summary.csv":crossseed,"table3_joint_endpoint_seed_summary.csv":aggregate(joint),
-            "table11_v0_across_seeds.csv":v0seeds,"tables12_13_versions.csv":versions,
-            "table14_decomposition.csv":decomposition,"supplementary_paired_tests.csv":inference}
+    return {"headline_paired.csv":headline,"paired_cohorts.csv":headline,
+            "crossseed_summary.csv":crossseed,"joint_endpoint_seed_summary.csv":aggregate(joint),
+            "v0_across_seeds.csv":v0seeds,"version_comparisons.csv":versions,
+            "scoring_donor_decomposition.csv":decomposition,"supplementary_paired_tests.csv":inference}

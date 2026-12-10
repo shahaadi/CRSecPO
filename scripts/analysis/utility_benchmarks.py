@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Generate and score the IFEval and GSM8K utility benchmarks (paper Table 16).
+"""Generate and score the IFEval and GSM8K utility benchmarks (paper Tables 17 and 18).
 
 audit_utility.py (paper_analysis.py --utility-json) and Stage 5 (--utility-scores)
-already verify utility scores and turn them into Table 16 and the utility contrasts.
+already verify utility scores and turn them into Table 17 and the utility contrasts.
 They accept a score only when its provenance names the exact model and backend
 identity of that arm's held-out safety run. This script produces those score files.
 
@@ -334,7 +334,7 @@ def score(plan, scorers):
         if r["model"] != "base" and model is not None and ref is not None:
             lo, hi = paired_interval(model, ref)  # both arms answer the same items
         r["delta_ci95_lo_pp"], r["delta_ci95_hi_pp"] = lo, hi
-        # Exploratory GSM8K rescoring that ignores the requested format (paper Table 17).
+        # Exploratory GSM8K rescoring that ignores the requested format (paper Table 18).
         model, ref = lenient_by.get((r["seed"], r["model"])), lenient_by.get((r["seed"], "base"))
         r.update(last_number_correct=None, last_number_pct=None, last_number_delta_vs_base_pp=None,
                  last_number_ci95_lo_pp=None, last_number_ci95_hi_pp=None)

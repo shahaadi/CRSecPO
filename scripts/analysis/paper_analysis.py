@@ -31,7 +31,7 @@ def parse_args():
     p.add_argument("--audit-design", type=Path, help="Design replicate scales and critical value for audit intervals.")
     p.add_argument("--formal-run", help="Native run designated for the six-contrast decision.")
     p.add_argument("--utility-input-dir", type=Path, help="Pinned IFEval and GSM8K inputs for score verification.")
-    p.add_argument("--utility-json", default=None, help="Utility scores file for Table 16.")
+    p.add_argument("--utility-json", default=None, help="Utility scores file for Table 17.")
     p.add_argument("--selection-record", "--selection", dest="selection", nargs="*", default=[],
                    help="selection_record.json path(s) from select_versions; fills the Selected-CRSecPO rows.")
     p.add_argument("--inference-seed", type=int, default=None,
@@ -202,12 +202,12 @@ def main():
         endpoints=ENDPOINTS, boot_seed=BOOT_SEED, boot_reps=BOOT_REPS,
         inference_seed=args.inference_seed, perm_seed=PERM_SEED, perm_reps=PERM_REPS)
     for filename, rows in paired_tables.items():
-        if filename != "table14_decomposition.csv":
+        if filename != "scoring_donor_decomposition.csv":
             write_csv(filename, rows)
     from paper_comparisons import tradeoff_table
-    write_csv("table5_tradeoff.csv", tradeoff_table(arms, seeds=SEEDS, endpoints=ENDPOINTS,
+    write_csv("outcome_tradeoff.csv", tradeoff_table(arms, seeds=SEEDS, endpoints=ENDPOINTS,
                                                     boot_seed=BOOT_SEED, boot_reps=BOOT_REPS))
-    headline = paired_tables["table3_headline_paired.csv"]
+    headline = paired_tables["headline_paired.csv"]
     write_csv("paired_grader_audit.csv", paired_audit_rows(frame, headline, labels, args.audit_pairs, design))
     from conditional_framing import conditional_tables
     conditional, common_safe = conditional_tables(arms, headline, BOOT_SEED, BOOT_REPS)
@@ -216,8 +216,8 @@ def main():
     from audit_utility import formal_rows, utility_rows
     from pair_diagnostics import add_training_exposure, write_pair_diagnostics
     utility = utility_rows(args.utility_json, args.utility_input_dir, arms)
-    write_csv("table9_six_contrast.csv", formal_rows(ROOT, SEEDS, args.formal_run, utility))
-    write_csv("table16_utility.csv", utility)
+    write_csv("six_contrast_rule.csv", formal_rows(ROOT, SEEDS, args.formal_run, utility))
+    write_csv("utility_verified.csv", utility)
     selection_rows = []
     for mode, picks in selected.items():
         for seed, arm in picks.items():
@@ -231,7 +231,7 @@ def main():
                 selection_rows.append({"mode":mode, "seed":seed,"comparator":method,
                     "candidate_count":records[mode].get("baselines", {}).get(seed, {}).get(method, {}).get("candidate_count"),
                     **{k:baseline[k] for k in ("step","checkpoint","adapter_sha256","report")}})
-    write_csv("table6_selection.csv", selection_rows or [{"status":"awaiting_manual_selection"}])
+    write_csv("validation_selection.csv", selection_rows or [{"status":"awaiting_manual_selection"}])
     from paper_comparisons import ArmIndex
     index = ArmIndex(arms)
     availability = []
@@ -265,7 +265,7 @@ def main():
     else:
         write_csv("pair_diagnostics_status.csv", [{"status":"missing_training_split"}])
     schedule_file = OUT / "tables" / "training_schedules.csv"
-    decomposition = paired_tables["table14_decomposition.csv"]
+    decomposition = paired_tables["scoring_donor_decomposition.csv"]
     schedules = []
     if schedule_file in generated:
         with schedule_file.open() as stream:
@@ -275,14 +275,14 @@ def main():
     write_csv("checkpoint_validation_coverage.csv", checkpoint_coverage(
         ROOT, arms, schedules, SEEDS, sha256(split_dir / "validation.jsonl")))
     add_training_exposure(decomposition, schedules)
-    write_csv("table14_decomposition.csv", decomposition)
+    write_csv("scoring_donor_decomposition.csv", decomposition)
     # ---- figures --------------------------------------------------------
     from paper_figures import tradeoff_intervals, write_paper_figures
     intervals = tradeoff_intervals(arms, rate_rows, SEEDS, BOOT_SEED, BOOT_REPS)
     write_csv("tradeoff_marginal_intervals.csv", intervals)
 
     write_paper_figures(ROOT, OUT / "figures", SEEDS, rate_rows, headline,
-                        paired_tables["table3_crossseed_summary.csv"], selected, intervals)
+                        paired_tables["crossseed_summary.csv"], selected, intervals)
 
     FIGURES = [OUT / "figures" / name for name in
                ("checkpoint-curves.pdf", "behavioral-comparisons.pdf", "behavioral-appendix.pdf")]
