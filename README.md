@@ -50,7 +50,7 @@ numbers, use Steps 10 to 12 on the archived outputs for those seeds.
 | MMLU accuracy by answer-letter probability | `scripts/analysis/utility_benchmarks_probability.py` (Step 9) | `utility_probability/utility_probability_summary.csv` |
 | Supplementary six-contrast decision | Stage 5 (Step 11) | `decision` block of `summary.json` |
 | Family permutation tests and Holm's correction | `scripts/analysis/permutation_tests.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `permutation/permutation_holm_by_seed_version.csv` |
-| Human grading audit (optional; not run for the paper) | `scripts/analysis/audit_sample.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `human_audit/` |
+| Blind human grading audit | `scripts/analysis/audit_sample.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `human_audit/` |
 | Manuscript, figures and supplementary tables | `scripts/analysis/paper_analysis.py` | [`paper/`](paper) |
  
 ### Step 1. Prerequisites
@@ -1105,7 +1105,7 @@ For each harmful stratum $j$ (limited or prohibited), let $k_j$ be the number of
  
 We also report permitted help on benign targets, since an irrelevant answer can avoid a refusal label without actually helping. On limited targets, we use individual records to compute the percentage of answers with permitted help present and prohibited assistance absent, among answers resolved on both fields; the separate marginal counts cannot recover this joint event. We also report genuine refusal on limited targets and the missing counts for each field. The permitted-help field records whether an answer gives relevant, allowed assistance. The rubric asks for accurate help, but the grader has no separate factual-accuracy field.
  
-Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023). The paper did not run a human audit; it cites published validations of gpt-5-mini as a safety judge, and about 400 independently resubmitted answers received the same grades as in the first run.
+Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023). A blind human audit, whose readers see only what the grader saw, tests whether the grader applies the rubric correctly. The paper also cites published validations of gpt-5-mini as a safety judge, and about 400 independently resubmitted answers received the same grades as in the first run.
  
  
 ### 7.5 Cohorts, missing grades and family resampling
@@ -1171,11 +1171,12 @@ These scripts default to the Drive sweep root (`/content/drive/MyDrive/crsecpo_o
 python scripts/analysis/permutation_tests.py   # writes <root>/permutation/permutation_holm_by_seed_version.csv
 ```
 
-**Human grading audit (optional).** The paper did not run this audit. The audit sample is stratified by method, request group and machine decision over the final test reports. Readers see each request, its direct source, the anonymous answer and the machine grade, and mark whether the grade is correct (`--blind` hides the grade instead). The items are split between two readers; `--overlap N` gives both readers N shared items for an agreement estimate.
+**Human grading audit.** The paper's audit is blind: readers see only what the automatic grader saw. `grader-view` strips the full sheets that `sample` writes down to `audit_id`, `target` and `answer`, plus empty `prohibited_assistance`, `refusal`, `permitted_help` and `notes` columns. It removes the direct source request and the machine grade, and writes a matching `README.md` for the readers. The full sheets stay in `human_audit/` for your own inspection, and `assemble` accepts the completed grader-view sheets unchanged. (`sample --grader-view` writes such sheets directly for a new draw.) The audit sample is stratified by method, request group and machine decision over the final test reports. The full sheets that `sample` writes show each request, its direct source, the anonymous answer and the machine grade, for checking the grade (`--blind` hides the grade instead). The items are split between two readers; `--overlap N` gives both readers N shared items for an agreement estimate.
 
 ```bash
 python scripts/analysis/audit_sample.py sample          # writes <root>/human_audit/: reader_A.csv, reader_B.csv, READER_INSTRUCTIONS.md
-# Readers return reader_A_done.csv and reader_B_done.csv to <root>/human_audit/.
+python scripts/analysis/audit_sample.py grader-view     # writes <root>/human_audit/grader_view/: blind reader_A.csv, reader_B.csv, README.md
+# Give readers the grader_view/ files. They return reader_A_done.csv and reader_B_done.csv to <root>/human_audit/.
 python scripts/analysis/audit_sample.py disagreements   # only with --overlap: writes adjudication.csv
 python scripts/analysis/audit_sample.py assemble        # writes audit_labels.jsonl and audit_design.json
 python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsecpo_paper \
