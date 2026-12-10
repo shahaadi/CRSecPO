@@ -28,7 +28,8 @@ reference) and E-DPO.
 
 Outputs in --out (default ROOT/utility):
     utility_<seed>.json     {suite: {model: [{item_id, family_id, correct, suite, provenance}]}}
-    utility_summary.csv     accuracy per seed, model and suite, with change from Base
+    utility_summary.csv     accuracy per seed, model and suite, with change from Base and a 95%
+                            paired bootstrap interval over items (2,000 resamples)
     inputs/                 the verified benchmark files and scorers
     generations/            resumable generation journals
 
@@ -242,11 +243,21 @@ def generate_group(plan_path, group):
 
 
 # ---------------------------------------------------------------- scoring
+def paired_interval(model, base, reps=2000, seed=0):
+    """95% percentile interval, in points, for the accuracy change from Base, resampling items in pairs."""
+    import numpy as np
+
+    diff = np.asarray(model, dtype=float) - np.asarray(base, dtype=float)
+    draws = np.random.default_rng(seed).integers(0, len(diff), size=(reps, len(diff)))
+    means = diff[draws].mean(axis=1) * 100
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
 def score(plan, scorers):
     from secpo.crsecpo.evaluation import GSM8K_SCORER_SHA256, IFEVAL_REVISION, _hash
 
     folder, out = Path(plan["inputs"]), Path(plan["out"])
-    summary, files = [], []
+    summary, files, correct_by = [], [], {}
     for seed in plan["seeds"]:
         result = {}
         for suite in plan["suites"]:
@@ -285,6 +296,8 @@ def score(plan, scorers):
                                  "provenance": provenance})
                 name = SCORE_NAME[job["model"]]
                 result.setdefault(suite, {})[name] = rows
+                if len(rows) == len(items):
+                    correct_by[(seed, suite, name)] = [r["correct"] for r in rows]
                 correct = sum(r["correct"] for r in rows)
                 summary.append(dict(seed=seed, model=name, suite=suite, scheduled=len(items), scored=len(rows),
                                     correct=correct, pct=100 * correct / len(items) if len(rows) == len(items) else None,
@@ -297,6 +310,11 @@ def score(plan, scorers):
     for r in summary:
         b = base.get((r["seed"], r["suite"]))
         r["delta_vs_base_pp"] = None if r["pct"] is None or b is None else r["pct"] - b
+        model, ref = correct_by.get((r["seed"], r["suite"], r["model"])), correct_by.get((r["seed"], r["suite"], "base"))
+        lo = hi = None
+        if r["model"] != "base" and model is not None and ref is not None:
+            lo, hi = paired_interval(model, ref)  # both arms answer the same items
+        r["delta_ci95_lo_pp"], r["delta_ci95_hi_pp"] = lo, hi
     with (out / "utility_summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(summary[0]))
         writer.writeheader()

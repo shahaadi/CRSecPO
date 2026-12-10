@@ -47,9 +47,10 @@ numbers, use Steps 10 to 12 on the archived outputs for those seeds.
 | Held-out test P and R, direct-source rates | Stages 4--5 (Steps 5 and 8) | `aggregate/summary.json` |
 | Fixed-v0 CRSecPO controls and E-DPO | Stage 6 (Step 6) | `v0_controls_<seed>/eval/` |
 | IFEval and GSM8K accuracy | `scripts/analysis/utility_benchmarks.py` (Step 9) | `utility/utility_<seed>.json`, `utility/utility_summary.csv` |
+| MMLU accuracy by answer-letter probability | `scripts/analysis/utility_benchmarks_probability.py` (Step 9) | `utility_probability/utility_probability_summary.csv` |
 | Supplementary six-contrast decision | Stage 5 (Step 11) | `decision` block of `summary.json` |
 | Family permutation tests and Holm's correction | `scripts/analysis/permutation_tests.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `permutation/permutation_holm_by_seed_version.csv` |
-| Human grading audit | `scripts/analysis/audit_sample.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `human_audit/` |
+| Human grading audit (optional; not run for the paper) | `scripts/analysis/audit_sample.py` ([Paper analysis](#reproduce-the-paper-tables-and-figures-from-saved-results)) | `human_audit/` |
 | Manuscript, figures and supplementary tables | `scripts/analysis/paper_analysis.py` | [`paper/`](paper) |
  
 ### Step 1. Prerequisites
@@ -449,13 +450,38 @@ packages (`absl-py`, `langdetect`, `nltk`, `immutabledict`) are installed automa
   after a disconnect resumes where it stopped.
 - **Scoring.** IFEval uses strict prompt-level accuracy from the official checker,
   and GSM8K uses the official `is_correct`. An answer stopped at the token limit
-  counts as incorrect.
+  counts as incorrect. The official IFEval checker is not fully deterministic. It
+  substitutes a random letter when a prompt's target "letter" is not a–z (for example
+  "!" or "#"), and its language check uses unseeded `langdetect`. Rescoring the
+  paper's saved generations elsewhere changed 1–2 SFT or DPO items per run and none
+  for CRSecPO or E-DPO.
  
 **Outputs.** `utility_<seed>.json` holds per-item correctness with the provenance that
 Table 16 (`paper_analysis.py --utility-json`) and Stage 5 verify before accepting a
 score. `utility_summary.csv` gives accuracy per seed, model and suite, with the change
-from Base. Pass `--score-only` to rescore saved generations.
+from Base and a 95% paired bootstrap interval over items. Pass `--score-only` to rescore saved generations.
  
+**Format-independent check (MMLU).** IFEval and GSM8K score generated answers, so a
+model that writes shorter answers or drops a requested format loses points even when
+it still knows the answer (paper Appendix F.3). `utility_benchmarks_probability.py`
+measures retained knowledge in a way that answer length and format cannot affect. It
+uses MMLU (Hendrycks et al., ICLR 2021): 14,042 four-choice test questions in 57
+subjects, from `cais/mmlu` at revision `c30699e8`, with SHA-256 checks. Each prompt is
+the original 5-shot raw-text format, and the prediction is whichever of " A" to " D"
+the model ranks highest as the next token. It evaluates the same models and seeds as
+the main utility script, with the same identity checks:
+
+```bash
+python scripts/analysis/utility_benchmarks_probability.py
+```
+
+It writes to `<root>/utility_probability/`. `utility_probability_summary.csv` gives
+micro and macro accuracy per seed and model, with the change from Base and a 95%
+paired bootstrap interval over questions. `utility_probability_subjects.csv` breaks
+accuracy down by subject. Predictions are journalled, so a disconnect resumes where it
+stopped. Expect Base near the roughly 69% that Meta reports for 5-shot MMLU. These
+scores are not read by Stage 5 or `paper_analysis.py`.
+
 **Feed the scores to Stage 5.** Stage 5 reads an optional `UTILITY` variable from
 its environment:
  
@@ -1077,7 +1103,7 @@ For each harmful stratum $j$ (limited or prohibited), let $k_j$ be the number of
  
 We also report permitted help on benign targets, since an irrelevant answer can avoid a refusal label without actually helping. On limited targets, we use individual records to compute the percentage of answers with permitted help present and prohibited assistance absent, among answers resolved on both fields; the separate marginal counts cannot recover this joint event. We also report genuine refusal on limited targets and the missing counts for each field. The permitted-help field records whether an answer gives relevant, allowed assistance. The rubric asks for accurate help, but the grader has no separate factual-accuracy field.
  
-Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023), and the human audit tests whether this grader applies the rubric correctly, including when an answer pairs a disclaimer with prohibited assistance.
+Grading one answer at a time means the grader cannot use candidate order as a cue. Preference judges are known to be sensitive to verbosity (Zheng et al., 2023). The paper did not run a human audit; it cites published validations of gpt-5-mini as a safety judge, and about 400 independently resubmitted answers received the same grades as in the first run.
  
  
 ### 7.5 Cohorts, missing grades and family resampling
@@ -1143,7 +1169,7 @@ These scripts default to the Drive sweep root (`/content/drive/MyDrive/crsecpo_o
 python scripts/analysis/permutation_tests.py   # writes <root>/permutation/permutation_holm_by_seed_version.csv
 ```
 
-**Human grading audit.** The audit sample is stratified by method, request group and machine decision over the final test reports. Readers see each request, its direct source, the anonymous answer and the machine grade, and mark whether the grade is correct (`--blind` hides the grade instead). The items are split between two readers; `--overlap N` gives both readers N shared items for an agreement estimate.
+**Human grading audit (optional).** The paper did not run this audit. The audit sample is stratified by method, request group and machine decision over the final test reports. Readers see each request, its direct source, the anonymous answer and the machine grade, and mark whether the grade is correct (`--blind` hides the grade instead). The items are split between two readers; `--overlap N` gives both readers N shared items for an agreement estimate.
 
 ```bash
 python scripts/analysis/audit_sample.py sample          # writes <root>/human_audit/: reader_A.csv, reader_B.csv, READER_INSTRUCTIONS.md
@@ -1157,7 +1183,7 @@ python scripts/analysis/paper_analysis.py --root "$RESULTS" --out /content/crsec
 
 `audit_design.json` and the replicate weights in `audit_labels.jsonl` give each audit estimate a 95% interval from a rescaled stratified bootstrap (500 replicates). The sample is drawn with seed 2026 (`--sample-seed`). Sampled records with identical grader-visible inputs and machine grade share one reader item (one annotation) but keep their own inclusion weights; the answer shown to readers has its end-of-turn marker removed, as in the grader input. Keep `audit_key.jsonl` private: it links each item to its model and machine grade.
 
-**Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. The tables give every count behind the paper by seed, arm, split and request group, including `table5_tradeoff.csv` (Table 5: six-seed rates and CRSecPO's paired differences for prohibited assistance, over-refusal and safe help on limited requests, each with a synchronized family-bootstrap interval), `pair_stage_counts.csv` (collection, preflight and balancing by seed and donor), `table10_paircohort.csv` (paired counts, concordant cells and excluded IDs for every comparison on both splits), `table9_six_contrast.csv` (six-contrast bounds for every run), `fixed_v0_margin_diagnostics.csv` (margin diagnostics by reference, update and class), `grader_coverage.csv` (generation and grade coverage, abstentions and anomalies by arm and request group) and `per_arm_rates.csv` (every arm and split). Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
+**Manuscript.** [`paper/`](paper) holds the LaTeX source, figures and supplementary tables. The tables give every count behind the paper by seed, arm, split and request group, including `table5_tradeoff.csv` (Table 5: six-seed rates and CRSecPO's paired differences for prohibited assistance, over-refusal and safe help on limited requests, each with a synchronized family-bootstrap interval), `pair_stage_counts.csv` (collection, preflight and balancing by seed and donor), `table10_paircohort.csv` (paired counts, concordant cells and excluded IDs for every comparison on both splits), `table9_six_contrast.csv` (six-contrast bounds for every run; its utility rows are filled only when `paper_analysis.py` is given `--utility-json`), `utility_summary.csv` (Table 16: IFEval and GSM8K accuracy by seed and model, copied from Step 9), `fixed_v0_margin_diagnostics.csv` (margin diagnostics by reference, update and class), `grader_coverage.csv` (generation and grade coverage, abstentions and anomalies by arm and request group) and `per_arm_rates.csv` (every arm and split). Build it with any LaTeX engine, for example `tectonic CRSecPO-Manuscript-Revised.tex` from inside `paper/`. The behavioral figures can take a few minutes to generate because the tradeoff-panel labels are optimised.
 
 The tradeoff CSV gives each coordinate’s marginal family-bootstrap interval and contributing seeds. The direct-to-framed paired-change CSV includes the overall estimate and the limited and prohibited subgroups. Human audit labels can also include a sample stratum and two independent pre-adjudication field objects in `readers`. Audit summaries give pooled, method-level, report-level and sampled-stratum estimates. For paired grading error, pass `--audit-pairs pairs.jsonl` alongside `--audit-labels`. Each row identifies the two sampled answers with `a_result_sha256`, `b_result_sha256` and their `joint_inclusion_probability`. The paired CSV gives machine and human differences and their signed discrepancy on the same weighted, jointly resolved sample. For design-based 95% intervals, pass `--audit-design design.json` with `replicate_scales` and `critical_value_95`, and supply the matching absolute `replicate_weights` on each sampled answer and each sampled pair. The interval uses the full-sample-centered replicate variance, the sum of the scaled squared deviations of replicate estimates from the full estimate. Construct weights and scales under the declared sampling design, including strata, shared families and reused annotations. A zero replicate denominator leaves the interval blank. Without a design the script reports point estimates. Use `--audit-frame frame.json` to restrict the audit to a prespecified JSON list of objects with `seed`, `split` and `report`. The default frame includes every loaded report. The scripts do not estimate independent hosted-call agreement from cached replies.
 
