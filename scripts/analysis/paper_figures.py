@@ -106,9 +106,170 @@ def _checkpoint_groups(root, seed, rates):
             yield donor, traces, base
 
 
-def _empty(ax, message):
-    ax.text(.5, .5, message, ha="center", va="center", transform=ax.transAxes, fontsize=9, color=".4")
+# Paper page sizes in points: every page is drawn at the size the manuscript reserves for it.
+_PAGE_W = 464 / 72
+_BEHAVIOR_H = {True: 201 / 72, False: 145 / 72}       # full design / v0-only seed
+_CHECKPOINT_H = {True: 182 / 72, False: 148 / 72}     # first two pages / the rest
+_APPENDIX_H = 592 / 72
+_CONTRASTS = (("v0 CRSecPO - v0 DPO", "v0 CRSecPO minus v0 DPO"),
+              ("v0 CRSecPO - v0 SFT", "v0 CRSecPO minus v0 SFT"),
+              ("Selected CRSecPO - matched DPO", "Native winner minus matched DPO"),
+              ("Selected CRSecPO - matched SFT", "Native winner minus matched SFT"),
+              ("E-DPO - v0 DPO", "E-DPO minus v0 DPO"),
+              ("Selected fixed-v0 CRSecPO - E-DPO", "Fixed-v0 winner minus E-DPO"),
+              ("Native r - native v0", "Native r minus native v0"),
+              ("Fixed-v0 r - native v0", "Fixed-v0 r minus native v0"))
+_POINT_COLOR = "#254d68"
 
+
+def _empty(ax, message, fontsize=6):
+    ax.text(.5, .5, message, ha="center", va="center", transform=ax.transAxes, fontsize=fontsize, color=".4")
+
+
+def _label_points(ax, items, fontsize, marker_pt=2.2):
+    """Label (x, y, text) points so every number is legible, using leader lines where needed.
+
+    1. Points closer than a marker width are indistinguishable, so they share one label.
+    2. A label goes right beside its point when that spot is free.
+    3. The rest of each crowded cluster is listed in a column beside the cluster, ordered
+       by height so the leader lines do not cross, and spread vertically to avoid overlap.
+    """
+    import numpy as np
+    if not items:
+        return
+    fig = ax.figure
+    renderer = fig.canvas.get_renderer()
+    scale = fig.dpi / 72
+    frame = ax.get_window_extent(renderer)
+    pad, radius = .7 * scale, marker_pt * scale
+    markers = [np.asarray(ax.transData.transform((x, y)), float) for x, y, _ in items]
+
+    # 1. Merge indistinguishable points.
+    groups = []
+    for k, xy in enumerate(markers):
+        for g in groups:
+            if np.hypot(*(markers[g[0]] - xy)) < 2.4 * radius:
+                g.append(k)
+                break
+        else:
+            groups.append([k])
+    labels = []
+    for g in groups:
+        names = sorted({n for k in g for n in items[k][2].split(",")}, key=lambda s: (len(s), s))
+        labels.append(dict(anchor=np.mean([markers[k] for k in g], axis=0), text=",".join(names),
+                           data=(mean(items[k][0] for k in g), mean(items[k][1] for k in g))))
+    for lab in labels:
+        probe = ax.text(0, 0, lab["text"], fontsize=fontsize)
+        extent = probe.get_window_extent(renderer)
+        probe.remove()
+        lab["w"], lab["h"] = extent.width, extent.height
+
+    placed = []
+
+    def clear(box):
+        x0, y0, x1, y1 = box
+        if x0 < frame.x0 + pad or x1 > frame.x1 - pad or y0 < frame.y0 + pad or y1 > frame.y1 - pad:
+            return False
+        if any(x0 < b[2] + pad and x1 > b[0] - pad and y0 < b[3] + pad and y1 > b[1] - pad for b in placed):
+            return False
+        for px, py in markers:
+            nx, ny = min(max(px, x0), x1), min(max(py, y0), y1)
+            if (nx - px) ** 2 + (ny - py) ** 2 < (radius + pad) ** 2:
+                return False
+        return True
+
+    def draw(lab, cx, cy, leader):
+        ax.annotate(lab["text"], lab["data"], xytext=ax.transData.inverted().transform((cx, cy)),
+                    textcoords="data", ha="center", va="center", fontsize=fontsize, color=_POINT_COLOR,
+                    zorder=5, annotation_clip=False,
+                    arrowprops=dict(arrowstyle="-", lw=.45, color=_POINT_COLOR, alpha=.85, shrinkA=.5,
+                                                   shrinkB=marker_pt)
+                    if leader else None)
+
+    # 2. Adjacent spots, isolated points first.
+    crowd = [sum(np.hypot(*(a["anchor"] - b["anchor"])) < 14 * scale for b in labels) for a in labels]
+    pending = []
+    for n in sorted(range(len(labels)), key=lambda k: (crowd[k], k)):
+        lab = labels[n]
+        (px, py), w, h = lab["anchor"], lab["w"], lab["h"]
+        for c, s in ((.7, .7), (1, 0), (.7, -.7), (-.7, .7), (0, 1), (-1, 0), (0, -1), (-.7, -.7)):
+            cx = px + c * (radius + scale) + (w / 2 * math.copysign(1, c) if abs(c) > .3 else 0)
+            cy = py + s * (radius + scale) + (h / 2 * math.copysign(1, s) if abs(s) > .3 else 0)
+            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            if clear(box):
+                placed.append(box)
+                draw(lab, cx, cy, False)
+                break
+        else:
+            pending.append(lab)
+
+    # 3. The rest: the nearest free spot in the panel whose leader line crosses no other
+    #    leader line or label. Highest points first, so lines fan out in height order.
+    segments = []
+
+    def crosses(a, b, c, d):
+        def side(p, q, r):
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+    def hits_box(a, b, box):
+        x0, y0, x1, y1 = box
+        corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+        return any(crosses(a, b, corners[k], corners[(k + 1) % 4]) for k in range(4))
+
+    step = 1.2 * scale
+    grid = [(x, y) for x in np.arange(frame.x0 + pad, frame.x1 - pad, step)
+            for y in np.arange(frame.y0 + pad, frame.y1 - pad, step)]
+    for lab in sorted(pending, key=lambda l: -l["anchor"][1]):
+        (px, py), w, h = lab["anchor"], lab["w"], lab["h"]
+        best = None
+        for gx, gy in grid:
+            box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
+            distance = math.hypot(gx - px, gy - py)
+            if best and distance >= best[0]:
+                continue
+            if not clear(box):
+                continue
+            # The leader runs from the point to the nearest edge of the label box.
+            end = (min(max(px, box[0]), box[2]), min(max(py, box[1]), box[3]))
+            if any(crosses((px, py), end, s, e) for s, e in segments):
+                continue
+            if any(hits_box((px, py), end, other) for other in placed):
+                continue
+            best = distance, (gx, gy), box, end
+        if best is None:  # crowded beyond repair: accept the nearest free spot regardless of crossings
+            for gx, gy in sorted(grid, key=lambda g: math.hypot(g[0] - px, g[1] - py)):
+                box = (gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2)
+                if clear(box):
+                    best = 0, (gx, gy), box, (gx, gy)
+                    break
+        if best is None:
+            continue
+        _, (gx, gy), box, end = best
+        placed.append(box)
+        segments.append(((px, py), end))
+        draw(lab, gx, gy, True)
+
+
+def _tradeoff_panel(ax, coords, ids, intervals, axis_limit, fontsize, marker_size):
+    """Points with marginal intervals; coincident estimates share one label."""
+    at = defaultdict(list)
+    for key, xy in coords.items():
+        at[xy].append(str(ids[key]))
+    for row in intervals:
+        key = _arm_key(row)
+        lo, hi = row["ci95_lo_pp"], row["ci95_hi_pp"]
+        if lo is None or key not in coords:
+            continue
+        x, y = coords[key]
+        if row["endpoint"] == "R":
+            ax.hlines(y, lo, hi, color=".78", lw=.45, zorder=1)
+        else:
+            ax.vlines(x, lo, hi, color=".78", lw=.45, zorder=1)
+    for (x, y) in at:
+        ax.scatter(x, y, s=marker_size, c=_POINT_COLOR, zorder=3, linewidths=0)
+    ax.set(xlim=axis_limit[0], ylim=axis_limit[1])
+    return [(x, y, ",".join(ids_)) for (x, y), ids_ in at.items()]
 
 def _pending_page(pdf, message):
     fig, ax = plt.subplots(figsize=(8, 3))
@@ -118,17 +279,21 @@ def _pending_page(pdf, message):
     plt.close(fig)
 
 
-def _checkpoint_page(pdf, seed, donor, traces, base, selections):
-    fig, axes = plt.subplots(2, 2, figsize=(9.8, 7.0), layout="constrained")
+def _checkpoint_page(pdf, seed, donor, traces, base, selections, tall=False):
+    # The manuscript gives the first two pages taller slots than the rest.
+    fig, axes = plt.subplots(2, 2, figsize=(_PAGE_W, _CHECKPOINT_H[tall]), layout="constrained")
+    fig.get_layout_engine().set(w_pad=.02, h_pad=.01, hspace=.04, wspace=.03)
     train, validation, refusal, prohibited = axes.flat
     handles = []
+    line = dict(lw=.7, ms=2.6)
     for key, (losses, rows) in traces.items():
         color = _arm_color(key)
-        handles.append(Line2D([], [], marker=".", color=color, label=_arm_label(key)))
+        label = "E-DPO" if key[1] == "edpo" else _arm_label(key).split(" (")[0]
+        handles.append(Line2D([], [], marker=".", color=color, label=label, **line))
         for ax, metric in ((train, "loss"), (validation, "eval_loss")):
             values = losses[metric]
             if values:
-                ax.plot(sorted(values), [values[t] for t in sorted(values)], ".-", color=color, lw=1.2)
+                ax.plot(sorted(values), [values[t] for t in sorted(values)], ".-", color=color, **line)
         for ax, ep in ((refusal, "R"), (prohibited, "P")):
             points = sorted((r for r in rows if r["endpoint"] == ep), key=lambda r: r["step"])
             # Keep the numbered trajectory separate from an additional final export at the same step.
@@ -137,30 +302,46 @@ def _checkpoint_page(pdf, seed, donor, traces, base, selections):
             if connected:
                 ax.plot([r["step"] for r in connected],
                         [r["rate_pct"] if r["rate_pct"] is not None else math.nan for r in connected],
-                        ".-", color=color, lw=1.2)
+                        ".-", color=color, **line)
             for r in points:
                 if r["rate_pct"] is None:
                     continue
                 if r["final"]:
-                    ax.plot(r["step"], r["rate_pct"], marker="s", ms=7, mfc="none", mec=color, linestyle="")
+                    ax.plot(r["step"], r["rate_pct"], marker="s", ms=4.2, mfc="none", mec=color, mew=.7,
+                            linestyle="")
                 if _selected(r, selections):
-                    ax.plot(r["step"], r["rate_pct"], marker="*", ms=12, mfc="none", mec="black", linestyle="")
+                    ax.plot(r["step"], r["rate_pct"], marker="*", ms=6.5, mfc="none", mec="black", mew=.6,
+                            linestyle="")
     for ax, ep in ((refusal, "R"), (prohibited, "P")):
         if ep in base:
-            ax.axhline(base[ep], color=_COLORS["base"], ls="--", lw=1)
-        ax.set_ylabel("Error rate (%)")
+            ax.axhline(base[ep], color=_COLORS["base"], ls="--", lw=.6)
+        ax.set_ylabel("Error rate (%)", fontsize=4.8, labelpad=1)
+        ax.set_xlabel("Optimizer update", fontsize=4.8, labelpad=1)
     for ax, title in zip(axes.flat, ("A   Training loss", "B   Validation loss",
                                     "C   Validation over-refusal", "D   Validation prohibited assistance")):
-        ax.set_title(title, loc="left", fontsize=11)
-        ax.set_xlabel("Optimizer update")
-        ax.grid(alpha=.2)
+        ax.set_title(title, loc="left", fontsize=5.8, pad=1.5)
+        ax.tick_params(labelsize=5.3, length=2, width=.4, pad=1)
+        for spine in ax.spines.values():
+            spine.set_linewidth(.5)
+        ax.grid(alpha=.2, lw=.4)
         if not ax.lines:
-            _empty(ax, "No observations")
-    fig.suptitle(f"Frozen {donor} pairs  ·  seed {seed}", fontsize=14)
-    handles.extend((Line2D([], [], color=_COLORS["base"], ls="--", label="Base rate"),
-                    Line2D([], [], color=".25", marker="s", fillstyle="none", ls="", label="Final weights"),
-                    Line2D([], [], color=".25", marker="*", fillstyle="none", ls="", label="Selected weights")))
-    fig.legend(handles=handles, loc="outside lower center", ncol=4, fontsize=8, frameon=False)
+            _empty(ax, "No observations", 5)
+    fig.suptitle(f"Frozen {donor} pairs  ·  seed {seed}", fontsize=8.7, fontweight="bold")
+    handles.extend((Line2D([], [], color=_COLORS["base"], ls="--", lw=.6, label="Base rate"),
+                    Line2D([], [], color=".25", marker="s", ms=4, fillstyle="none", ls="", label="Final weights"),
+                    Line2D([], [], color=".25", marker="*", ms=5.5, fillstyle="none", ls="",
+                           label="Selected weights")))
+    # Matplotlib fills legend columns first; reorder so entries read across, seven per row.
+    ncol = min(7, len(handles))
+    rows = math.ceil(len(handles) / ncol)
+    grid = [handles[r * ncol:(r + 1) * ncol] for r in range(rows)]
+    ordered = [grid[r][c] for c in range(ncol) for r in range(rows) if c < len(grid[r])]
+    # Reserve the legend band explicitly; the layout engine under-reserves it on short pages.
+    band = (rows * 7.5 * 1.3 + 3) / (fig.get_figheight() * 72)
+    fig.get_layout_engine().set(rect=(0, band, 1, 1 - band))
+    fig.legend(handles=ordered, loc="lower center", bbox_to_anchor=(.5, 0), ncol=ncol, fontsize=7.5,
+               frameon=False, handlelength=1.5, columnspacing=1.2, handletextpad=.35, borderpad=.1,
+               labelspacing=.15)
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -225,7 +406,8 @@ def tradeoff_intervals(arms, rates, seeds, boot_seed, reps):
 def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     keys = sorted(points, key=_arm_sort)
     # The row identifiers link panel C to the arm labels in panel A.
-    fig = plt.figure(figsize=(10.5, 7.5), layout="constrained")
+    fig = plt.figure(figsize=(_PAGE_W, _BEHAVIOR_H[len(keys) > 4]), layout="constrained")
+    fig.get_layout_engine().set(w_pad=.06, h_pad=.01, hspace=.03, wspace=.04)
     grid = fig.add_gridspec(2, 2, width_ratios=(1, 1.13))
     absolute = fig.add_subplot(grid[:, 0])
     paired = fig.add_subplot(grid[0, 1])
@@ -234,14 +416,16 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
         for j, (ep, (_, color, marker)) in enumerate(_ENDPOINTS.items()):
             vals = [v[ep] for v in points[key].values() if ep in v]
             if vals:
-                absolute.plot(mean(vals), i + (j - 1) * .18, marker=marker, ms=5, color=color)
-    absolute.set_yticks(range(len(keys)), [f"{i+1}  {_arm_label(key)}" for i, key in enumerate(keys)], fontsize=8)
+                absolute.plot(mean(vals), i + (j - 1) * .18, marker=marker, ms=2.6, color=color, mew=0)
+    absolute.set_yticks(range(len(keys)), [f"{i+1}  {_arm_label(key)}" for i, key in enumerate(keys)], fontsize=5.1)
     absolute.invert_yaxis()
-    absolute.set(title="A   Absolute error rates", xlabel="Error rate (%)")
+    absolute.set_title("A   Absolute error rates", fontsize=6.7, pad=2)
+    absolute.set_xlabel("Error rate (%)", fontsize=5.6, labelpad=1)
     metrics = list(_ENDPOINTS) if split == "test" else ["P", "R"]
-    absolute.legend(handles=[Line2D([], [], ls="", color=_ENDPOINTS[e][1], marker=_ENDPOINTS[e][2],
-                                    label=_ENDPOINTS[e][0]) for e in metrics],
-                    loc="upper center", bbox_to_anchor=(.5, -.09), fontsize=8, ncol=2, frameon=False)
+    fig.legend(handles=[Line2D([], [], ls="", color=_ENDPOINTS[e][1], marker=_ENDPOINTS[e][2], ms=4,
+                               label=_ENDPOINTS[e][0]) for e in metrics],
+               loc="outside lower center", fontsize=7.4, ncol=3, frameon=False, borderpad=.1,
+               handletextpad=.3, columnspacing=1.8)
     if not keys:
         _empty(absolute, "Final rates unavailable")
 
@@ -255,44 +439,159 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
         y = comps.index(r["comparison"]) + (-.13 if ep == "P" else .13)
         lo, hi = r.get("ci95_lo_pp"), r.get("ci95_hi_pp")
         if lo is not None and hi is not None:
-            paired.hlines(y, lo, hi, color=_ENDPOINTS[ep][1], lw=1)
-        paired.plot(v, y, marker=_ENDPOINTS[ep][2], color=_ENDPOINTS[ep][1], ms=5)
-    paired.set_yticks(range(len(comps)), [fill(c, 31) for c in comps], fontsize=7)
+            paired.hlines(y, lo, hi, color=_ENDPOINTS[ep][1], lw=.6)
+        paired.plot(v, y, marker=_ENDPOINTS[ep][2], color=_ENDPOINTS[ep][1], ms=2.6, mew=0)
+    paired.set_yticks(range(len(comps)), [fill(c, 31) for c in comps], fontsize=4.6)
     paired.invert_yaxis()
-    paired.axvline(0, color=".45", lw=.9)
-    paired.set(title="B   Matched differences", xlabel="Difference (percentage points)")
+    paired.axvline(0, color=".45", lw=.5)
+    paired.set_title("B   Matched differences", fontsize=6.7, pad=2)
+    paired.set_xlabel("Difference (percentage points)", fontsize=5.6, labelpad=1)
     if not comps:
         _empty(paired, "Matched contrasts unavailable")
 
     common, coords = _tradeoff(points)
-    # Label coincident estimates together rather than covering one arm with another.
-    at = defaultdict(list)
-    for key, xy in coords.items():
-        at[xy].append(str(keys.index(key) + 1))
-    for row in intervals:
-        key = _arm_key(row)
-        lo, hi = row["ci95_lo_pp"], row["ci95_hi_pp"]
-        if lo is None or key not in coords:
-            continue
-        x, y = coords[key]
-        if row["endpoint"] == "R":
-            tradeoff.hlines(y, lo, hi, color=".55", lw=.8)
-        else:
-            tradeoff.vlines(x, lo, hi, color=".55", lw=.8)
-    for (x, y), ids in at.items():
-        tradeoff.scatter(x, y, s=25, c="#254d68", zorder=3)
-        tradeoff.annotate(",".join(ids), (x, y), xytext=(3, 3), textcoords="offset points", fontsize=7)
-    tradeoff.set(xlabel="Over-refusal (%)", ylabel="Prohibited (%)", xlim=axis_limit[0], ylim=axis_limit[1])
-    tradeoff.set_title(f"C   Tradeoff  ·  {len(common)} common seed{'s' if len(common) != 1 else ''}", fontsize=11)
+    labels = _tradeoff_panel(tradeoff, coords, {k: keys.index(k) + 1 for k in coords}, intervals,
+                             axis_limit, 4.7, 6)
+    tradeoff.set_xlabel("Over-refusal (%)", fontsize=5.6, labelpad=1)
+    tradeoff.set_ylabel("Prohibited (%)", fontsize=5.6, labelpad=1)
+    tradeoff.set_title(f"C   Tradeoff  ·  {len(common)} common seed{'s' if len(common) != 1 else ''}",
+                       fontsize=6.7, pad=2)
     if not coords:
         _empty(tradeoff, "No common seed with both endpoints")
     for ax in (absolute, paired, tradeoff):
-        ax.grid(axis="x" if ax != tradeoff else "both", alpha=.22)
+        ax.grid(axis="x" if ax != tradeoff else "both", alpha=.22, lw=.4)
         ax.set_axisbelow(True)
+        ax.tick_params(axis="x", labelsize=5.0)
+        ax.tick_params(length=2, width=.4, pad=1)
+        if ax is tradeoff:
+            ax.tick_params(axis="y", labelsize=5.0)
+        for spine in ax.spines.values():
+            spine.set_linewidth(.5)
     cohort = "equal-weight seed means" if seed is None else f"seed {seed}"
-    fig.suptitle(f"{split.capitalize()}  ·  {cohort}\nFinal-weight rates and matched table contrasts", fontsize=13)
+    fig.suptitle(f"{split.capitalize()}  ·  {cohort}  |  Final-weight rates and matched table contrasts",
+                 fontsize=8.5, fontweight="bold")
+    # Fix the layout first so the label placer works in final page coordinates.
+    fig.canvas.draw()
+    fig.set_layout_engine("none")
+    _label_points(tradeoff, labels, 4.7, marker_pt=1.5)
     pdf.savefig(fig)
     plt.close(fig)
+
+
+def _appendix_rows(seeds, rates, headline, cross_seed, intervals):
+    """Every behavioral page except the main-text one (test, equal-weight means), in paper order."""
+    rows = [("validation", None)] + [(split, s) for s in seeds for split in ("test", "validation")]
+    for split, seed in rows:
+        points = _absolute_points(rates, set(seeds) if seed is None else {seed}, split)
+        value_col = "mean_pp" if seed is None else "point_pp"
+        contrasts = {(r["comparison"], r["endpoint"]): r for r in (cross_seed if seed is None else headline)
+                     if r["split"] == split and (seed is None or str(r["seed"]) == seed)
+                     and r.get(value_col) is not None}
+        if points or contrasts:
+            yield split, seed, points, contrasts, [r for r in intervals
+                                                   if r["split"] == split and r["page_seed"] == seed]
+
+
+def _appendix_pages(path, seeds, rates, headline, cross_seed, intervals, axis_limit, per_page=7):
+    """Compact appendix sheets: a legend header, then one row (A, B, C) per split and seed."""
+    rows = list(_appendix_rows(seeds, rates, headline, cross_seed, intervals))
+    keys = sorted({_arm_key(r) for r in rates if r["final"] and r["endpoint"] in _ENDPOINTS
+                   and r["rate_pct"] is not None and r["split"] in ("test", "validation")}, key=_arm_sort)
+    ids = {key: i + 1 for i, key in enumerate(keys)}
+    W, H = _PAGE_W * 72, _APPENDIX_H * 72
+
+    def axes(fig, x0, y0, x1, y1):  # points from the top-left corner
+        return fig.add_axes((x0 / W, 1 - y1 / H, (x1 - x0) / W, (y1 - y0) / H))
+
+    def header(fig):
+        fig.text(8 / W, 1 - 12 / H, "Model IDs in panels A and C", fontsize=8.1, fontweight="bold", va="center")
+        per_col = math.ceil(len(keys) / 3) or 1
+        for n, key in enumerate(keys):
+            col, line = divmod(n, per_col)
+            fig.text((10 + col * 104) / W, 1 - (23 + line * 8.6) / H, f"{ids[key]:>2}  {_arm_label(key)}",
+                     fontsize=6.2, va="center")
+        fig.text(326 / W, 1 - 12 / H, "Contrasts in panel B", fontsize=8.1, fontweight="bold", va="center")
+        for n, (_, text) in enumerate(_CONTRASTS):
+            fig.text(328 / W, 1 - (23 + n * 8.6) / H, f"{'ABCDEFGH'[n]}   {text}", fontsize=6.2, va="center")
+        fig.legend(handles=[Line2D([], [], ls="", color=c, marker=m, ms=4, label=label)
+                            for label, c, m in _ENDPOINTS.values()],
+                   loc="center", bbox_to_anchor=(.5, 1 - (31 + 8.6 * max(per_col, 8)) / H), ncol=3,
+                   fontsize=7.6, frameon=False, handletextpad=.3, columnspacing=2)
+
+    spread = [v for r in [*headline, *cross_seed] for v in (r.get("point_pp"), r.get("mean_pp"),
+              r.get("ci95_lo_pp"), r.get("ci95_hi_pp")) if v is not None] or [0.]
+    diff_limit = (min(spread) * 1.08 - 2, max(spread) * 1.08 + 2)
+    top = 23 + 8.6 * max(math.ceil(len(keys) / 3), 8) + 18
+    pitch = (H - top - 4) / per_page
+    style = dict(labelsize=5.0, length=2, width=.4, pad=1)
+    with PdfPages(path) as pdf:
+        for start in range(0, max(len(rows), 1), per_page):
+            fig = plt.figure(figsize=(_PAGE_W, _APPENDIX_H))
+            header(fig)
+            chunk = rows[start:start + per_page]
+            for n, (split, seed, points, contrasts, row_intervals) in enumerate(chunk):
+                y = top + n * pitch
+                last = n == len(chunk) - 1
+                cohort = "equal-weight seed means" if seed is None else f"seed {seed}"
+                fig.text(8 / W, 1 - (y + 5) / H, f"{split.capitalize()}  ·  {cohort}", fontsize=8.0,
+                         fontweight="bold", va="center")
+                body = (y + 20, y + pitch - (16 if last else 11))
+                a, b, c = axes(fig, 24, *body[:1], 180, body[1]), axes(fig, 212, body[0], 318, body[1]), \
+                    axes(fig, 350, body[0], 456, body[1])
+                for ax, title in ((a, "A   Absolute error rates"), (b, "B   Matched differences")):
+                    ax.set_title(title, loc="left", fontsize=7.0, pad=1.5)
+                # A: absolute rates by model ID.
+                for key in points:
+                    for j, (ep, (_, color, marker)) in enumerate(_ENDPOINTS.items()):
+                        vals = [v[ep] for v in points[key].values() if ep in v]
+                        if vals:
+                            a.plot(ids[key] + (j - 1) * .22, mean(vals), marker=marker, ms=2.4, color=color,
+                                   mew=0, ls="")
+                a.set_xlim(.3, len(keys) + .7)
+                a.set_ylim(*axis_limit[1])
+                a.set_xticks(range(1, len(keys) + 1), [str(k) for k in range(1, len(keys) + 1)])
+                a.set_ylabel("%", fontsize=6.1, labelpad=1)
+                if last:
+                    a.set_xlabel("Model ID", fontsize=6.1, labelpad=1)
+                # B: matched differences by contrast letter.
+                for k, (name, _) in enumerate(_CONTRASTS):
+                    for ep, dx in (("P", -.13), ("R", .13)):
+                        r = contrasts.get((name, ep))
+                        if not r:
+                            continue
+                        value = r["mean_pp" if seed is None else "point_pp"]
+                        lo, hi = r.get("ci95_lo_pp"), r.get("ci95_hi_pp")
+                        if lo is not None and hi is not None:
+                            b.vlines(k + dx, lo, hi, color=_ENDPOINTS[ep][1], lw=.6)
+                        b.plot(k + dx, value, marker=_ENDPOINTS[ep][2], color=_ENDPOINTS[ep][1], ms=2.6,
+                               mew=0, ls="")
+                b.axhline(0, color=".45", lw=.5)
+                b.set_xticks(range(len(_CONTRASTS)), list("ABCDEFGH"))
+                b.set_xlim(-.5, len(_CONTRASTS) - .5)
+                b.set_ylim(*diff_limit)
+                b.set_ylabel("pp", fontsize=6.1, labelpad=1)
+                if last:
+                    b.set_xlabel("Contrast", fontsize=6.1, labelpad=1)
+                if not contrasts:
+                    _empty(b, "No matched contrasts", 5.5)
+                # C: tradeoff with leader-line labels.
+                common, coords = _tradeoff(points)
+                labels = _tradeoff_panel(c, coords, ids, row_intervals, axis_limit, 5.4, 5)
+                c.set_title(f"C   Tradeoff · {len(common)} seed{'s' if len(common) != 1 else ''}", loc="left",
+                            fontsize=7.0, pad=1.5)
+                c.set_ylabel("Prohibited (%)", fontsize=6.1, labelpad=1)
+                if last:
+                    c.set_xlabel("Over-refusal (%)", fontsize=6.1, labelpad=1)
+                for ax in (a, b, c):
+                    ax.tick_params(**style)
+                    ax.grid(axis="y" if ax is not c else "both", alpha=.22, lw=.4)
+                    ax.set_axisbelow(True)
+                    for spine in ax.spines.values():
+                        spine.set_linewidth(.5)
+                fig.canvas.draw()
+                _label_points(c, labels, 5.4, marker_pt=1.4)
+            pdf.savefig(fig)
+            plt.close(fig)
 
 
 def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selections, intervals=()):
@@ -302,7 +601,7 @@ def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selection
         pages = 0
         for seed in seeds:
             for donor, traces, base in _checkpoint_groups(root, seed, rates):
-                _checkpoint_page(pdf, seed, donor, traces, base, selections)
+                _checkpoint_page(pdf, seed, donor, traces, base, selections, tall=pages < 2)
                 pages += 1
         if not pages:
             _pending_page(pdf, "Checkpoint curves pending: no optimizer logs or graded adapter checkpoints.")
@@ -329,3 +628,4 @@ def write_paper_figures(root, out, seeds, rates, headline, cross_seed, selection
                 pages += 1
         if not pages:
             _pending_page(pdf, "Behavioral comparisons pending: no final rates or matched contrasts.")
+    _appendix_pages(out / "behavioral-appendix.pdf", seeds, rates, headline, cross_seed, intervals, axes)

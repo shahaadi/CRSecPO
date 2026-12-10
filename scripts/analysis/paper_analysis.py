@@ -281,13 +281,15 @@ def main():
     write_paper_figures(ROOT, OUT / "figures", SEEDS, rate_rows, headline,
                         paired_tables["table3_crossseed_summary.csv"], selected, intervals)
 
+    FIGURES = [OUT / "figures" / name for name in
+               ("checkpoint-curves.pdf", "behavioral-comparisons.pdf", "behavioral-appendix.pdf")]
     zip_path = Path(str(OUT) + ".zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in [*generated, OUT/"figures/checkpoint-curves.pdf", OUT/"figures/behavioral-comparisons.pdf"]:
+        for p in [*generated, *FIGURES]:
             if p.is_file():
                 z.write(p, str(p.relative_to(OUT)))
     print("\nWrote:")
-    for p in sorted([*generated, OUT/"figures/checkpoint-curves.pdf", OUT/"figures/behavioral-comparisons.pdf"]):
+    for p in sorted([*generated, *FIGURES]):
         if p.is_file():
             print("  ", p.relative_to(OUT), f"({p.stat().st_size} B)")
     print(f"\nZip: {zip_path}")
