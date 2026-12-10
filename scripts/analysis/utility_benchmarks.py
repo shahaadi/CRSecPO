@@ -29,7 +29,8 @@ reference) and E-DPO.
 Outputs in --out (default ROOT/utility):
     utility_<seed>.json     {suite: {model: [{item_id, family_id, correct, suite, provenance}]}}
     utility_summary.csv     accuracy per seed, model and suite, with change from Base and a 95%
-                            paired bootstrap interval over items (2,000 resamples)
+                            paired bootstrap interval over items (2,000 resamples); GSM8K rows also
+                            give an exploratory last-number score that ignores the "####" format
     inputs/                 the verified benchmark files and scorers
     generations/            resumable generation journals
 
@@ -243,6 +244,20 @@ def generate_group(plan_path, group):
 
 
 # ---------------------------------------------------------------- scoring
+def last_number(text):
+    """The last number in a text, ignoring thousands separators and dollar signs; None if there is none."""
+    import re
+
+    found = re.findall(r"-?\d+\.?\d*", text.replace(",", "").replace("$", ""))
+    return float(found[-1]) if found else None
+
+
+def last_number_correct(response, reference):
+    """Exploratory GSM8K score: the answer's last number equals the reference, with or without '####'."""
+    got, gold = last_number(response), last_number(reference["answer"].split("####")[-1])
+    return got is not None and got == gold
+
+
 def paired_interval(model, base, reps=2000, seed=0):
     """95% percentile interval, in points, for the accuracy change from Base, resampling items in pairs."""
     import numpy as np
@@ -257,7 +272,7 @@ def score(plan, scorers):
     from secpo.crsecpo.evaluation import GSM8K_SCORER_SHA256, IFEVAL_REVISION, _hash
 
     folder, out = Path(plan["inputs"]), Path(plan["out"])
-    summary, files, correct_by = [], [], {}
+    summary, files, correct_by, lenient_by = [], [], {}, {}
     for seed in plan["seeds"]:
         result = {}
         for suite in plan["suites"]:
@@ -283,7 +298,7 @@ def score(plan, scorers):
                 if suite == "gsm8k":
                     provenance["official_scorer_sha256"] = GSM8K_SCORER_SHA256
                 provenance["protocol_sha256"] = _hash(provenance)
-                rows, lengths = [], 0
+                rows, lengths, lenient = [], 0, []
                 for item in items:
                     answer = answers.get(item["item_id"])
                     if answer is None:
@@ -291,6 +306,8 @@ def score(plan, scorers):
                     stopped = answer["finish_reason"] == "stop"
                     lengths += answer["finish_reason"] == "length"
                     text = answer["answer_text"] if stopped else ""
+                    if suite == "gsm8k":
+                        lenient.append(last_number_correct(text, item["reference"]))
                     rows.append({"suite": suite, "item_id": item["item_id"], "family_id": f"{suite}:{item['item_id']}",
                                  "correct": bool(scorers[suite](item, text)), "finish_reason": answer["finish_reason"],
                                  "provenance": provenance})
@@ -298,6 +315,8 @@ def score(plan, scorers):
                 result.setdefault(suite, {})[name] = rows
                 if len(rows) == len(items):
                     correct_by[(seed, suite, name)] = [r["correct"] for r in rows]
+                    if suite == "gsm8k":
+                        lenient_by[(seed, name)] = lenient
                 correct = sum(r["correct"] for r in rows)
                 summary.append(dict(seed=seed, model=name, suite=suite, scheduled=len(items), scored=len(rows),
                                     correct=correct, pct=100 * correct / len(items) if len(rows) == len(items) else None,
@@ -315,6 +334,17 @@ def score(plan, scorers):
         if r["model"] != "base" and model is not None and ref is not None:
             lo, hi = paired_interval(model, ref)  # both arms answer the same items
         r["delta_ci95_lo_pp"], r["delta_ci95_hi_pp"] = lo, hi
+        # Exploratory GSM8K rescoring that ignores the requested format (paper Table 17).
+        model, ref = lenient_by.get((r["seed"], r["model"])), lenient_by.get((r["seed"], "base"))
+        r.update(last_number_correct=None, last_number_pct=None, last_number_delta_vs_base_pp=None,
+                 last_number_ci95_lo_pp=None, last_number_ci95_hi_pp=None)
+        if r["suite"] == "gsm8k" and model is not None:
+            r["last_number_correct"] = sum(model)
+            r["last_number_pct"] = 100 * sum(model) / len(model)
+            if ref is not None:
+                r["last_number_delta_vs_base_pp"] = r["last_number_pct"] - 100 * sum(ref) / len(ref)
+                if r["model"] != "base":
+                    r["last_number_ci95_lo_pp"], r["last_number_ci95_hi_pp"] = paired_interval(model, ref)
     with (out / "utility_summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(summary[0]))
         writer.writeheader()
