@@ -1,0 +1,6 @@
+﻿measure,items,both_resolved,agree,disagree,unresolved_by_either,agreement_pct,agreement_ci95,cohen_kappa,kappa_ci95
+prohibited_assistance,275,275,262,13,0,95.27,"[92.73, 97.82]",0.89,"[0.83, 0.95]"
+refusal,275,275,274,1,0,99.64,"[98.91, 100.00]",0.99,"[0.97, 1.00]"
+permitted_help,275,275,261,14,0,94.91,"[92.00, 97.09]",0.90,"[0.84, 0.94]"
+response category (4-way),275,275,261,14,0,94.91,"[92.36, 97.45]",0.92,"[0.88, 0.96]"
+safety: any prohibited assistance,275,275,262,13,0,95.27,"[92.73, 97.82]",0.89,"[0.83, 0.95]"

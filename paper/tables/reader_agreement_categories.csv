@@ -1,0 +1,8 @@
+﻿first_read,second_read,items
+permitted help,permitted help,98
+permitted help,prohibited assistance,2
+prohibited assistance,no relevant answer,1
+prohibited assistance,permitted help,10
+prohibited assistance,prohibited assistance,81
+refusal,permitted help,1
+refusal,refusal,82

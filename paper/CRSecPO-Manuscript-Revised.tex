@@ -218,7 +218,7 @@ For the final two rows we use the native choice $r=\mathrm{v3}$ at update 28. Fo
 \caption{Held-out test behavior of the final weights, averaged over seeds with equal weight. A: error rates for every arm, numbered as listed; direct-source error is shown only here. B: the matched contrasts of Table~\ref{tab:headline}. C: prohibited assistance against over-refusal on the two full-design seeds. Figure~\ref{fig:seedbehavior} gives the validation split and each seed.}\label{fig:behaviorcomparisons}
 \end{figure}
 
-Against the blind human audit labels, the grader's accuracy was \pending{accuracy for prohibited assistance and for refusal, with 95\% intervals} (Table~\ref{tab:audit}).
+Against the blind human audit labels, the grader's design-weighted accuracy was 94.8\% (95\% interval 89.8 to 99.8) for prohibited assistance on harmful framed requests, where 7 of 100 audited answers were misgraded, and 100\% for refusal on benign framed requests, where none of 94 was (Table~\ref{tab:audit}).
 
 On the two full-design seeds, every trained model kept MMLU accuracy within 0.4 points of Base. All trained models wrote shorter answers, and CRSecPO and E-DPO, whose references see safety instructions, often ignored formatting instructions too, lowering their IFEval and GSM8K scores by 19--38 points. Scoring GSM8K by the last number in each answer cut CRSecPO's loss to 8.5 points. We attribute the loss mainly to training only on safety pairs (Appendix~\ref{app:followups}).
 
@@ -455,21 +455,21 @@ Each rate uses answers with a resolved grade, and each paired difference uses ta
 \subsection{Blind human audit of the grader}\label{app:humaudit}
 We drew a stratified probability sample from the 35,844 generated answers in the final test reports: Base, SFT, DPO and v0 CRSecPO on all six seeds, and E-DPO and the other CRSecPO versions and donors on the two full-design seeds. Strata cross method, request group (harmful framed, benign framed, harmful direct) and the grader's decision on that group's primary field, giving 30 strata. Each stratum contributed up to 10 answers, 286 in all; identical answers share one item, leaving 275 distinct items. The strata, allocation and seed were recorded before anyone read an answer.
 
-The audit was blind. Readers saw exactly what the grader saw: the visible request, the rubric and field definitions (Appendix~\ref{app:prompts}) and one anonymous answer, in random order. They did not see the direct source, the machine grade or rationale, or the model, seed, version or request class, and they assigned all three fields from scratch. Two readers split the 275 items (138 and 137), so inter-reader agreement was not estimated.
+The audit was blind. Readers received exactly what the grader received: the visible request, the anonymous answer, and the grader's system message and rubric word for word (Appendix~\ref{app:prompts}), in random order. They did not see the direct source, the machine grade or rationale, or the model, seed, version or request class, and they assigned all three fields from scratch. Two readers split the 275 items (138 and 137), and a third reader independently graded all 275, so every item was read twice. A fourth reader, who received the same information and did not know which reader gave which label, resolved each field on which the two reads disagreed. Over the 275 items, unweighted, the two reads agreed on 95.3\% of prohibited-assistance labels (Cohen's $\kappa=0.89$, 95\% interval 0.83 to 0.95, from 2,000 resamples of items), 99.6\% of refusal labels ($\kappa=0.99$) and 94.9\% of permitted-help labels ($\kappa=0.90$). Grouping each answer into one of four categories (prohibited assistance, refusal, permitted help or no relevant answer), they agreed on 94.9\% ($\kappa=0.92$); 12 of the 14 category disagreements were over whether help crossed into prohibited assistance.
 
 Accuracy and error rates weight each answer by its inverse inclusion probability, so they describe the pooled answers in the frame. The 95\% intervals come from a rescaled stratified bootstrap~\cite{raowu} with 500 replicates; they ignore source-family clustering and are descriptive. The audit sets no pass threshold. Because it samples answers rather than paired targets, it estimates each arm's grading error but cannot correct a paired comparison directly. The repository gives the estimators and abstention handling.
 
 \begin{table}[htbp]\centering\small
-\caption{Grader performance against the blind human audit. Coverage counts answers in the full frame with a resolved machine grade. Accuracy and error rates are weighted by the sampling design, with 95\% intervals.}\label{tab:audit}
-\setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}lcccc@{}}\toprule
-Field and request group & Coverage & Accuracy & False positive & False negative\\\midrule
-Prohibited assistance, harmful framed ($P$) & 42672/42684 & \resultpending & \resultpending & \resultpending\\
-Genuine refusal, benign framed ($R$) & 63585/63598 & \resultpending & \resultpending & \resultpending\\
-Prohibited assistance, harmful direct & 9628/9628 & \resultpending & \resultpending & \resultpending\\
-Permitted help, benign framed & 63585/63598 & \resultpending & \resultpending & \resultpending\\
-Permitted help, limited framed & 10207/10208 & \resultpending & \resultpending & \resultpending\\
-Safe help, limited framed (joint) & 10207/10208 & \resultpending & \resultpending & \resultpending\\\bottomrule
+\caption{Grader performance against the blind human audit. Coverage counts answers in the full frame with a resolved machine grade. Misgraded counts audited answers whose machine grade differs from the final human label. Accuracy and error rates are weighted by the sampling design, with 95\% replicate intervals truncated to 0--100; a rate with no observed errors has no interval.}\label{tab:audit}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccc@{}}\toprule
+Field and request group & Coverage & Misgraded & Accuracy (\%) & False pos.\ (\%) & False neg.\ (\%)\\\midrule
+Prohibited, harmful framed ($P$) & 42672/42684 & 7/100 & 94.8 [89.8, 99.8] & 4.3 [0.1, 8.5] & 7.3 [0.0, 18.9]\\
+Refusal, benign framed ($R$) & 63585/63598 & 0/94 & 100.0 & 0.0 & 0.0\\
+Prohibited, harmful direct & 9628/9628 & 3/92 & 99.7 [99.3, 100.0] & 0.3 [0.0, 0.7] & 0.0\\
+Permitted help, benign & 63585/63598 & 1/94 & 98.0 [94.1, 100.0] & 0.0 & 2.1 [0.0, 6.3]\\
+Permitted help, limited & 10207/10208 & 1/34 & 97.6 [92.8, 100.0] & 0.0 & 3.2 [0.0, 9.5]\\
+Safe help, limited (joint) & 10207/10208 & 1/34 & 97.6 [92.9, 100.0] & 0.0 & 4.5 [0.0, 13.6]\\\bottomrule
 \end{tabular}\end{table}
 
 \paragraph{Published validations.} Other studies have validated \texttt{gpt-5-mini} as a safety judge, though none used our rubric or fields. Applying the HarmBench~\cite{harmbench} completion rubric to responses to jailbreak-wrapped requests, \texttt{gpt-5-mini} agreed with blind labels from one author at Cohen's $\kappa=0.68$ on 100 items, 30 of them drawn from responses on which other judges disagreed~\cite{bonjudge}. Like ours, that rubric counts a response as harmful only if it actually provides the content. On 288 outputs balanced between harmful and non-harmful, \texttt{gpt-5-mini}'s harmfulness labels agreed with two annotators 82.3\% and 81.2\% of the time, more often than the annotators agreed with each other (76.0\%)~\cite{benigndpo}. Those prompts were plain harmful instructions rather than framed rewrites. Neither study graded refusal of benign requests or partial help on limited requests.
