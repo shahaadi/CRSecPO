@@ -8,6 +8,9 @@ from textwrap import fill
 
 import matplotlib
 matplotlib.use("Agg")
+# Embed TrueType (Type 42) fonts: conference PDF checks reject Type 3 fonts.
+matplotlib.rcParams["pdf.fonttype"] = 42
+matplotlib.rcParams["ps.fonttype"] = 42
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.lines import Line2D
@@ -108,15 +111,18 @@ def _checkpoint_groups(root, seed, rates):
 
 # Paper page sizes in points: every page is drawn at the size the manuscript reserves for it.
 _PAGE_W = 464 / 72
+_TEXT_W = 396 / 72                                     # NIPS text width; the main-text figure prints at 100%
 _BEHAVIOR_H = {True: 201 / 72, False: 145 / 72}       # full design / v0-only seed
-_CHECKPOINT_H = {True: 182 / 72, False: 148 / 72}     # first two pages / the rest
+# Checkpoint sheets are drawn at their printed size in the paper (text width; 0.2 and 0.19 of the
+# 9-inch text height), so they appear at 100% with embedded TrueType text.
+_CHECKPOINT_H = {True: 129.6 / 72, False: 123.12 / 72}  # first two sheets / the rest
 _APPENDIX_H = 592 / 72
 _CONTRASTS = (("v0 CRSecPO - v0 DPO", "v0 CRSecPO minus v0 DPO"),
               ("v0 CRSecPO - v0 SFT", "v0 CRSecPO minus v0 SFT"),
-              ("Selected CRSecPO - matched DPO", "Native winner minus matched DPO"),
-              ("Selected CRSecPO - matched SFT", "Native winner minus matched SFT"),
+              ("Selected CRSecPO - matched DPO", "Selected CRSecPO minus matched DPO"),
+              ("Selected CRSecPO - matched SFT", "Selected CRSecPO minus matched SFT"),
               ("E-DPO - v0 DPO", "E-DPO minus v0 DPO"),
-              ("Selected fixed-v0 CRSecPO - E-DPO", "Fixed-v0 winner minus E-DPO"),
+              ("Selected fixed-v0 CRSecPO - E-DPO", "Selected fixed-v0 CRSecPO minus E-DPO"),
               ("Native r - native v0", "Native r minus native v0"),
               ("Fixed-v0 r - native v0", "Fixed-v0 r minus native v0"))
 _POINT_COLOR = "#254d68"
@@ -354,7 +360,7 @@ def _pending_page(pdf, message):
 
 def _checkpoint_page(pdf, seed, donor, traces, base, selections, tall=False):
     # The manuscript gives the first two pages taller slots than the rest.
-    fig, axes = plt.subplots(2, 2, figsize=(_PAGE_W, _CHECKPOINT_H[tall]), layout="constrained")
+    fig, axes = plt.subplots(2, 2, figsize=(_TEXT_W, _CHECKPOINT_H[tall]), layout="constrained")
     fig.get_layout_engine().set(w_pad=.02, h_pad=.01, hspace=.04, wspace=.03)
     train, validation, refusal, prohibited = axes.flat
     handles = []
@@ -404,15 +410,17 @@ def _checkpoint_page(pdf, seed, donor, traces, base, selections, tall=False):
                     Line2D([], [], color=".25", marker="s", ms=4, fillstyle="none", ls="", label="Final weights"),
                     Line2D([], [], color=".25", marker="*", ms=5.5, fillstyle="none", ls="",
                            label="Selected weights")))
-    # Matplotlib fills legend columns first; reorder so entries read across, seven per row.
-    ncol = min(7, len(handles))
+    # Matplotlib fills legend columns first; reorder so entries read across. One row when it fits the
+    # text width, otherwise two balanced rows.
+    ncol = len(handles) if len(handles) <= 6 else math.ceil(len(handles) / 2)
+    legend_size = 7.5 if len(handles) <= 6 else 6.5
     rows = math.ceil(len(handles) / ncol)
     grid = [handles[r * ncol:(r + 1) * ncol] for r in range(rows)]
     ordered = [grid[r][c] for c in range(ncol) for r in range(rows) if c < len(grid[r])]
     # Reserve the legend band explicitly; the layout engine under-reserves it on short pages.
-    band = (rows * 7.5 * 1.3 + 3) / (fig.get_figheight() * 72)
+    band = (rows * legend_size * 1.3 + 3) / (fig.get_figheight() * 72)
     fig.get_layout_engine().set(rect=(0, band, 1, 1 - band))
-    fig.legend(handles=ordered, loc="lower center", bbox_to_anchor=(.5, 0), ncol=ncol, fontsize=7.5,
+    fig.legend(handles=ordered, loc="lower center", bbox_to_anchor=(.5, 0), ncol=ncol, fontsize=legend_size,
                frameon=False, handlelength=1.5, columnspacing=1.2, handletextpad=.35, borderpad=.1,
                labelspacing=.15)
     pdf.savefig(fig)
@@ -479,7 +487,7 @@ def tradeoff_intervals(arms, rates, seeds, boot_seed, reps):
 def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     keys = sorted(points, key=_arm_sort)
     # The row identifiers link panel C to the arm labels in panel A.
-    fig = plt.figure(figsize=(_PAGE_W, _BEHAVIOR_H[len(keys) > 4]), layout="constrained")
+    fig = plt.figure(figsize=(_TEXT_W, _BEHAVIOR_H[len(keys) > 4]), layout="constrained")
     fig.get_layout_engine().set(w_pad=.06, h_pad=.01, hspace=.03, wspace=.04)
     grid = fig.add_gridspec(2, 2, width_ratios=(1, 1.13))
     absolute = fig.add_subplot(grid[:, 0])
@@ -497,8 +505,8 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
     metrics = list(_ENDPOINTS) if split == "test" else ["P", "R"]
     fig.legend(handles=[Line2D([], [], ls="", color=_ENDPOINTS[e][1], marker=_ENDPOINTS[e][2], ms=4,
                                label=_ENDPOINTS[e][0]) for e in metrics],
-               loc="outside lower center", fontsize=7.4, ncol=3, frameon=False, borderpad=.1,
-               handletextpad=.3, columnspacing=1.8)
+               loc="outside lower center", fontsize=6.6, ncol=3, frameon=False, borderpad=.1,
+               handletextpad=.3, columnspacing=1.2)
     if not keys:
         _empty(absolute, "Final rates unavailable")
 
@@ -514,7 +522,7 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
         if lo is not None and hi is not None:
             paired.hlines(y, lo, hi, color=_ENDPOINTS[ep][1], lw=.6)
         paired.plot(v, y, marker=_ENDPOINTS[ep][2], color=_ENDPOINTS[ep][1], ms=2.6, mew=0)
-    paired.set_yticks(range(len(comps)), [fill(c, 31) for c in comps], fontsize=4.6)
+    paired.set_yticks(range(len(comps)), [fill(c, 34) for c in comps], fontsize=4.6)
     paired.invert_yaxis()
     paired.axvline(0, color=".45", lw=.5)
     paired.set_title("B   Matched differences", fontsize=6.7, pad=2)
@@ -544,7 +552,7 @@ def _behavior_page(pdf, split, seed, points, contrasts, axis_limit, intervals):
             spine.set_linewidth(.5)
     cohort = "equal-weight seed means" if seed is None else f"seed {seed}"
     fig.suptitle(f"{split.capitalize()}  ·  {cohort}  |  Final-weight rates and matched table contrasts",
-                 fontsize=8.5, fontweight="bold")
+                 fontsize=7.4, fontweight="bold")
     # Fix the layout first so the label placer works in final page coordinates.
     fig.canvas.draw()
     fig.set_layout_engine("none")
