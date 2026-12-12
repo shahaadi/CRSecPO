@@ -18,6 +18,8 @@
 \setlength{\emergencystretch}{1.5em}
 \hyphenation{CRSecPO SecPO WildJailbreak WildTeaming}
 \setlength{\belowcaptionskip}{4pt}
+% Use inside a float to set its caption flush left even when it fits on one line.
+\makeatletter\newcommand{\leftcaption}{\long\def\@makecaption##1##2{\vskip\abovecaptionskip\noindent##1: ##2\par\vskip\belowcaptionskip}}\makeatother
 \newcommand{\resultpending}{\textcolor{editblue}{\ensuremath{\cdots}}}
 \setcounter{topnumber}{4}\setcounter{bottomnumber}{2}\setcounter{totalnumber}{5}
 % Give a float its own page only when it nearly fills it, so text can share pages with tall figures.
@@ -437,7 +439,7 @@ Validation loss uses every eligible pair in the validation export without balanc
 \subsection{Optimization and decoding}
 The frozen reference is the backbone with the adapter disabled, scoring the stored answers under its assigned context.
 
-\begin{table}[htbp]\centering
+\begin{table}[htbp]\centering\leftcaption
 \caption{Settings used for every 8B run, each on one Google Colab L4 High-RAM worker.}\label{tab:hparams}
 \hyphenpenalty=10000\exhyphenpenalty=10000\raggedright
 \begin{tabular}{@{}>{\raggedright\arraybackslash}p{.27\linewidth}>{\raggedright\arraybackslash}p{.69\linewidth}@{}}\toprule
