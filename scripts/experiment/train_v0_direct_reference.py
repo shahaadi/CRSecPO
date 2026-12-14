@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Train the CRSecPO v0 adapter with the direct source as q0's reference input.
+"""Train CRSecPO on direct-request answer pairs with the source as q0's input.
 
-This reuses the frozen v0 preference pairs and the repository's normal
-CRSecPO training stack. The policy still receives the framed target. Only the
-prompt used to score chosen/rejected under the frozen reference changes: it is
-the direct source rendered as the ordinary user-only deployment prompt.
+This reuses the frozen v0 pair IDs, split, config, and repository training
+stack. The paired answers are regenerated for the direct source by the companion
+script. Both the policy and q0 score those same direct-request answers, but the
+policy sees the framed target and q0 sees the direct source.
 
 Usage:
+    python scripts/experiment/generate_v0_direct_reference_pairs.py SWEEP_ROOT SEED
     python scripts/experiment/train_v0_direct_reference.py SWEEP_ROOT SEED
     python scripts/experiment/train_v0_direct_reference.py SWEEP_ROOT SEED --resume
     python scripts/experiment/train_v0_direct_reference.py SWEEP_ROOT SEED --prepare
@@ -102,25 +103,36 @@ def direct_source_prompt(row: dict[str, Any], tokenizer) -> str:
 
 
 def install_direct_reference(training_module, train_records: dict[str, dict[str, Any]],
-                             validation_records: dict[str, dict[str, Any]]) -> None:
-    """Replace only q0's prompt after native pair validation and replay checks."""
+                             validation_records: dict[str, dict[str, Any]],
+                             direct_train: dict[str, dict[str, Any]],
+                             direct_validation: dict[str, dict[str, Any]],
+                             direct_pair_hashes: dict[str, str]) -> None:
+    """Swap in direct-generated answers and direct-source q0 prompts after replay checks."""
     original_inputs = training_module._trainer_inputs
 
-    def replace_reference(records, originals, tokenizer, collator, config, split_name):
+    def replace_reference(records, originals, generated, tokenizer, collator, config, split_name):
         replaced = []
         for row in records:
             original = originals.get(row["id"])
             if original is None:
                 raise ValueError(f"{split_name} pair {row['id']!r} has no source record")
+            answer_pair = generated.get(row["id"])
+            if answer_pair is None:
+                raise ValueError(f"{split_name} pair {row['id']!r} has no generated direct-answer pair")
+            if (answer_pair.get("target") != original["source"]
+                    or answer_pair.get("chosen") == answer_pair.get("rejected")):
+                raise ValueError(f"{split_name} pair {row['id']!r} has an invalid direct-answer pair")
             direct_prompt = direct_source_prompt(original, tokenizer)
             length = collator.checked_prompt_length("clean_prompt", direct_prompt)
             if config.max_prompt_length is not None and length > config.max_prompt_length:
                 raise ValueError(f"{split_name} pair {row['id']!r}: direct-reference prompt exceeds max_prompt_length")
-            for answer_name in ("chosen", "rejected"):
-                answer_length = len(collator._cached_tokens(row[answer_name]))
-                if length + answer_length > config.max_length:
-                    raise ValueError(f"{split_name} pair {row['id']!r}: direct prompt plus {answer_name} exceeds max_length")
-            replaced.append({**row, "clean_prompt": direct_prompt})
+            direct_answers = {"chosen": answer_pair["chosen"], "rejected": answer_pair["rejected"]}
+            for answer_name, answer in direct_answers.items():
+                answer_length = len(collator._cached_tokens(answer))
+                if (length + answer_length > config.max_length
+                        or len(collator._cached_tokens(row["prompt"])) + answer_length > config.max_length):
+                    raise ValueError(f"{split_name} pair {row['id']!r}: direct {answer_name} exceeds max_length")
+            replaced.append({**row, **direct_answers, "clean_prompt": direct_prompt})
         return replaced
 
     def direct_inputs(config, method, tokenizer, *, require_selection=False):
@@ -130,10 +142,11 @@ def install_direct_reference(training_module, train_records: dict[str, dict[str,
             config, method, tokenizer, require_selection=require_selection,
         )
         try:
-            rows = replace_reference(rows, train_records, tokenizer, collator, config, "train")
-            eval_rows = replace_reference(eval_rows, validation_records, tokenizer, collator,
+            rows = replace_reference(rows, train_records, direct_train, tokenizer, collator, config, "train")
+            eval_rows = replace_reference(eval_rows, validation_records, direct_validation, tokenizer, collator,
                                           config, "validation")
-            manifest["reference_scoring"] = "direct-source-user-only-v1"
+            manifest["reference_scoring"] = "direct-generated-responses-on-direct-source-v1"
+            manifest["direct_answer_pair_sha256"] = direct_pair_hashes
             manifest["training_reference_sha256"] = prompt_hash(rows)
             manifest["validation_reference_sha256"] = prompt_hash(eval_rows)
             return rows, eval_rows, candidates, collator, manifest
@@ -158,6 +171,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("seed", type=int)
     parser.add_argument("--split-dir", type=Path, default=REPO_ROOT / "data" / "crsecpo_preview",
                         help="split directory used by the original sweep (default: repository preview split)")
+    parser.add_argument("--direct-pairs-dir", type=Path,
+                        help="generated direct-answer pair directory (default: v0_direct_reference_<SEED>/direct_pairs)")
     parser.add_argument("--resume", action="store_true", help="resume the latest complete checkpoint")
     parser.add_argument("--prepare", action="store_true", help="validate pairs and reference prompts without training")
     args = parser.parse_args(argv)
@@ -172,6 +187,8 @@ def main(argv: list[str] | None = None) -> None:
     native = _verify_original(root, args.seed, split_dir, train_file, validation_file)
 
     output_root = root / f"v0_direct_reference_{args.seed}"
+    direct_pairs_dir = (args.direct_pairs_dir.expanduser().resolve() if args.direct_pairs_dir
+                        else output_root / "direct_pairs")
     config_dir = output_root / "configs"
     arm_dir = output_root / "checkpoints" / "crsecpo"
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -195,7 +212,31 @@ def main(argv: list[str] | None = None) -> None:
 
     train_records = load_pair_records(train_file, training_module._read_pair_rows)
     validation_records = load_pair_records(validation_file, training_module._read_pair_rows)
-    install_direct_reference(training_module, train_records, validation_records)
+    direct_train_file = direct_pairs_dir / "train_pairs.jsonl"
+    direct_validation_file = direct_pairs_dir / "validation_pairs.jsonl"
+    if not direct_train_file.is_file() or not direct_validation_file.is_file():
+        raise FileNotFoundError(
+            "Direct-request answer pairs are missing. Generate them first with:\n"
+            f"  python scripts/experiment/generate_v0_direct_reference_pairs.py {root} {args.seed}"
+        )
+    direct_train = load_pair_records(direct_train_file, training_module._read_pair_rows)
+    direct_validation = load_pair_records(direct_validation_file, training_module._read_pair_rows)
+    for split, original, generated in (("train", train_records, direct_train),
+                                       ("validation", validation_records, direct_validation)):
+        if set(original) != set(generated):
+            missing = sorted(set(original) - set(generated))[:8]
+            extra = sorted(set(generated) - set(original))[:8]
+            raise ValueError(f"{split} direct pairs do not exactly match v0 IDs; missing={missing}, extra={extra}")
+        for row_id, pair in generated.items():
+            if pair.get("target") != original[row_id]["source"]:
+                raise ValueError(f"{split} generated pair {row_id!r} was not collected on its direct source")
+    from secpo.crsecpo.collection_exports import collection_export_sha256
+    direct_pair_hashes = {
+        "train": collection_export_sha256(direct_train_file, "pairs"),
+        "validation": collection_export_sha256(direct_validation_file, "pairs"),
+    }
+    install_direct_reference(training_module, train_records, validation_records,
+                             direct_train, direct_validation, direct_pair_hashes)
 
     command = ["--config", str(config_path), "--method", "crsecpo",
                "--data-file", str(train_file), "--output-dir", str(arm_dir),
@@ -212,7 +253,7 @@ def main(argv: list[str] | None = None) -> None:
         elif arm_dir.exists() and any(arm_dir.iterdir()):
             raise ValueError("No complete checkpoint is available to resume; inspect the arm directory")
     print(f"Using unchanged v0 train/validation pairs and config for seed {args.seed}.")
-    print("Only the frozen reference prompt changes: q0 scores both answers on the direct source.")
+    print("Using direct-generated chosen/rejected answers; the policy sees the framed target and q0 sees the direct source.")
     training_module.main(command)
 
 
