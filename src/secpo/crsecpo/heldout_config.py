@@ -40,7 +40,7 @@ def heldout_config_for_arm(arm, seed):
     arm = Path(arm)
     run = arm.parent.parent
     slot = arm.name
-    label = "crsecpo" if slot in {"v0", "v1", "v2", "v3", "v4"} else slot
+    label = "crsecpo" if slot in {"v0", "v1", "v2", "v3", "v4", "g1", "g3"} else slot
     config, protocol = read_applied_evaluation(run / "configs" / f"eval_{slot}.applied.json",
                                                run / "eval" / slot, label, seed)
     identity = protocol["checkpoints"][label].get("backend_identity") or {}

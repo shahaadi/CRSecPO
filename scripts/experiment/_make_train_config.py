@@ -22,6 +22,9 @@ template = json.loads((repo / "configs/train_crsecpo_llama31.json").read_text())
 judge_config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 seed = int(os.environ["SEED"])
 judge_config["seed"] = seed
+if os.environ.get("EVAL_RUBRIC") == "general":
+    from secpo.crsecpo.general_prompts import GENERAL_RUBRIC
+    judge_config["rubric"] = GENERAL_RUBRIC
 
 out = Path(os.environ["CFG_DIR"]) / "train_experiment.json"
 saved = json.loads(out.read_text()) if out.is_file() else None
@@ -69,7 +72,9 @@ template.update({
     "eval_data_file": str(Path(os.environ["PAIRS_DIR"]) / "validation_pairs.jsonl"),
     "validation_candidates_file": os.environ["VAL_CANDIDATES"],
     "eval_strategy": "steps",
-    "eval_steps": 1,
+    # Periodic judged validation needs the loss at every step. Without it, a wider
+    # interval saves most of the validation cost and leaves training unchanged.
+    "eval_steps": int((saved or {}).get("eval_steps", os.environ.get("EVAL_STEPS", "1"))),
     "validation_judge_config": judge_config,
     "validation_judge_steps": int(saved["validation_judge_steps"] if (
         saved is not None and "validation_judge_steps" in saved

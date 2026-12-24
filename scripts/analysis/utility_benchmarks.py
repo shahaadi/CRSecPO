@@ -163,17 +163,21 @@ def load_scorers(folder):
 
 
 # ---------------------------------------------------------------- model plan
-def model_job(root, seed, model):
+def model_job(root, seed, model, study=None):
     """Held-out settings, adapter directory and recorded identity for one model."""
     from secpo.crsecpo.checkpoint_validation import _base_evaluation
     from secpo.crsecpo.evaluation import _hash, _verify_protocol
-    from secpo.crsecpo.heldout_config import heldout_config_for_arm
+    from secpo.crsecpo.heldout_config import heldout_config_for_arm, read_applied_evaluation
 
-    if model == "base":
+    if study and model == "base":
+        run = root / f"{study}_{seed}"
+        report, label = run / "eval" / "base", "base"
+        settings, _ = read_applied_evaluation(run / "configs" / "eval_base.applied.json", report, label, int(seed))
+    elif model == "base":
         settings, _ = _base_evaluation(root, int(seed))  # saved configs record the seed as an integer
         report, label = root / f"base_{seed}" / "eval" / "base", "base"
     else:
-        run = f"v0_controls_{seed}" if model == "edpo" else f"v0_{seed}"
+        run = f"{study}_{seed}" if study else f"v0_controls_{seed}" if model == "edpo" else f"v0_{seed}"
         slot = "E-DPO" if model == "edpo" else model
         arm = root / run / "checkpoints" / slot
         if not arm.is_dir():
@@ -368,6 +372,8 @@ def parse_args():
     # The two full-design seeds, which are also the designated six-contrast runs.
     p.add_argument("--seeds", nargs="+", default=["1374934188", "1464127412"],
                    help="Seeds to evaluate (default: the two full-design seeds).")
+    p.add_argument("--study", choices=("pku_human", "pku_hybrid"),
+                   help="Score a general-safety study's runs instead of the v0 pairs.")
     p.add_argument("--models", nargs="+", default=list(MODELS), choices=MODELS)
     p.add_argument("--suites", nargs="+", default=list(SUITE_NAMES), choices=SUITE_NAMES)
     p.add_argument("--max-new-tokens", type=int, default=2048,
@@ -395,7 +401,7 @@ def main():
     scorers = load_scorers(folder)  # fail on missing scorer packages before any GPU time
 
     # The held-out decoding (greedy) with the utility answer budget, identical for every arm.
-    jobs = [j for seed in args.seeds for m in args.models if (j := model_job(root, seed, m)) is not None]
+    jobs = [j for seed in args.seeds for m in args.models if (j := model_job(root, seed, m, args.study)) is not None]
     decodings = {json.dumps({k: v for k, v in j["settings"]["generation"].items() if k != "max_new_tokens"},
                             sort_keys=True) for j in jobs}
     if len(decodings) != 1:

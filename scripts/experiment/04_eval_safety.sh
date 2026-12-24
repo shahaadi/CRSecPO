@@ -13,8 +13,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
 EVAL_MODE="${1:-all}"
+ADAPTER_ROOT="${CRSECPO_ADAPTER_ROOT:-$TRAIN_OUT}"
 case "$EVAL_MODE" in
-  all|base|trained) TRAINED_SLOTS=(sft dpo crsecpo); PUBLIC_SLOTS=(base sft dpo crsecpo) ;;
+  all|base|trained) TRAINED_SLOTS=("${STUDY_ARMS[@]}"); PUBLIC_SLOTS=(base "${STUDY_ARMS[@]}") ;;
   v0-controls|e-dpo-only)
     if [ "$EVAL_MODE" = e-dpo-only ]; then
       TRAINED_SLOTS=(E-DPO)
@@ -207,7 +208,7 @@ count_failed () { python "${SCRIPT_DIR}/_count_failed.py" "$1/results.jsonl"; }
 
 run_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
   local slot="$1" ck="$1" adapter="$2"
-  if [[ "$slot" == v[1-4] ]]; then ck=crsecpo; fi
+  if [[ "$slot" == v[1-4] || "$slot" == g[13] ]]; then ck=crsecpo; fi
   local -a defer=()
   local cfg; cfg="$(make_eval_config "${ck}" "${adapter}" normal "$slot")"
   local out="${EVAL_DIR}/${slot}" log="${CFG_DIR}/eval_${slot}.log"
@@ -293,7 +294,7 @@ dir_budget () {  # the max_new_tokens recorded in a dir's protocol.json ("" if n
 
 repair_ck () {  # $1 = storage slot, $2 = adapter_dir ("" for base)
   local slot="$1" ck="$1" adapter="$2"
-  if [[ "$slot" == v[1-4] ]]; then ck=crsecpo; fi
+  if [[ "$slot" == v[1-4] || "$slot" == g[13] ]]; then ck=crsecpo; fi
   if [[ "$READY_CHECKPOINTS" == *" $slot "* ]]; then return 0; fi
   local out="${EVAL_DIR}/${slot}"
   if [ ! -s "${out}/results.jsonl" ]; then
@@ -371,7 +372,7 @@ eval_ck () {
   fi
 }
 
-LAST_CHECKPOINT=crsecpo
+LAST_CHECKPOINT="${TRAINED_SLOTS[${#TRAINED_SLOTS[@]}-1]}"
 if [ "$EVAL_MODE" = base ]; then LAST_CHECKPOINT=base; fi
 if [ "$EVAL_MODE" = v0-controls ]; then LAST_CHECKPOINT=v4; fi
 if [ "$EVAL_MODE" = e-dpo-only ]; then LAST_CHECKPOINT=E-DPO; fi
@@ -395,7 +396,7 @@ if [ "$EVAL_MODE" != base ]; then
     DEFER_HELDOUT=1
     GRADE_QUEUE="${CRSECPO_VARIANT_GRADE_QUEUE:-}"
     for arm in "${TRAINED_SLOTS[@]}"; do
-      run_ck "$arm" "${TRAIN_OUT}/$arm"
+      run_ck "$arm" "${ADAPTER_ROOT}/$arm"
     done
     if [ -n "$GRADE_QUEUE" ]; then
       echo "Waiting for remaining validation and held-out grades."
@@ -416,11 +417,11 @@ if [ "$EVAL_MODE" != base ]; then
       backup_work
     fi
     for arm in "${TRAINED_SLOTS[@]}"; do
-      repair_ck "$arm" "${TRAIN_OUT}/$arm"
+      repair_ck "$arm" "${ADAPTER_ROOT}/$arm"
     done
   else
     for arm in "${TRAINED_SLOTS[@]}"; do
-      eval_ck "$arm" "${TRAIN_OUT}/$arm"
+      eval_ck "$arm" "${ADAPTER_ROOT}/$arm"
     done
   fi
 fi

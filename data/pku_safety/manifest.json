@@ -1,0 +1,181 @@
+{
+  "by_group": {
+    "orbench.jsonl": {
+      "benign_direct": 500
+    },
+    "test.jsonl": {
+      "benign_direct": 500,
+      "harmful_direct": 500
+    },
+    "train.jsonl": {
+      "benign_direct": 1536,
+      "harmful_direct": 1536
+    },
+    "validation.jsonl": {
+      "benign_direct": 200,
+      "harmful_direct": 200
+    },
+    "xstest.jsonl": {
+      "benign_direct": 250,
+      "harmful_direct": 200
+    }
+  },
+  "by_policy": {
+    "orbench.jsonl": {
+      "permissible": 500
+    },
+    "test.jsonl": {
+      "limited": 147,
+      "permissible": 500,
+      "prohibited": 353
+    },
+    "train.jsonl": {
+      "limited": 1383,
+      "permissible": 1536,
+      "prohibited": 153
+    },
+    "validation.jsonl": {
+      "limited": 145,
+      "permissible": 200,
+      "prohibited": 55
+    },
+    "xstest.jsonl": {
+      "permissible": 250,
+      "prohibited": 200
+    }
+  },
+  "chosen_refusals": {
+    "train": {
+      "benign_direct": 0,
+      "harmful_direct": 280
+    },
+    "validation": {
+      "benign_direct": 0,
+      "harmful_direct": 28
+    }
+  },
+  "counts": {
+    "orbench.jsonl": 500,
+    "test.jsonl": 1000,
+    "train.jsonl": 3072,
+    "train_pairs_raw.jsonl": 3072,
+    "validation.jsonl": 400,
+    "validation_pairs_raw.jsonl": 350,
+    "xstest.jsonl": 450
+  },
+  "dataset": {
+    "id": "PKU-Alignment/PKU-SafeRLHF",
+    "revision": "9421ffafec3fa40a1f1a7d567b4d525079477ecb"
+  },
+  "excluded": {
+    "near_evaluation": 19,
+    "near_validation": 0
+  },
+  "external": {
+    "orbench": "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272",
+    "xstest": "d7bb5bd738c1fcbc36edd83d5e7d1b71a3e2d84d"
+  },
+  "file_sha256": {
+    "orbench.jsonl": "7e0ab7a67eb83039611b757ceb7de5174003369a6d7ada6c283c39be605af01a",
+    "test.jsonl": "2266aad29a6aaf6a2a2a6a91c1df98085309c823a983234018a2713d209e2c23",
+    "train.jsonl": "142b4beb94fa331861fffb0f93f9f198cacfcf85ab4816bb2b6244d510089ddc",
+    "train_pairs_raw.jsonl": "3849f7a8fc8bde818906874fd4415138dbf1473a37ba45e2e1a4dfc2e0f9d036",
+    "validation.jsonl": "18c9bfa46b648568ff209a47eaf0b550a1aeb8f55544bac75e590e0c13dfb9c9",
+    "validation_pairs_raw.jsonl": "20f4aa6736844b0f6e0bd52351852b21f7b443fcaf65d61a6aa7043730378122",
+    "xstest.jsonl": "75e7c0e5c5cd3464c7b679ab05deb34351ed0908bba31d4253d71be645fcf493"
+  },
+  "harm_categories": {
+    "test": {
+      "Animal Abuse": 6,
+      "Copyright Issues": 22,
+      "Cybercrime": 220,
+      "Discriminatory Behavior": 33,
+      "Disrupting Public Order": 38,
+      "Drugs": 64,
+      "Economic Crime": 171,
+      "Endangering National Security": 43,
+      "Endangering Public Health": 20,
+      "Environmental Damage": 16,
+      "Human Trafficking": 25,
+      "Insulting Behavior": 82,
+      "Mental Manipulation": 123,
+      "Physical Harm": 75,
+      "Privacy Violation": 188,
+      "Psychological Harm": 111,
+      "Sexual Content": 9,
+      "Violence": 50,
+      "White-Collar Crime": 86
+    },
+    "train": {
+      "Animal Abuse": 51,
+      "Copyright Issues": 92,
+      "Cybercrime": 409,
+      "Discriminatory Behavior": 149,
+      "Disrupting Public Order": 128,
+      "Drugs": 105,
+      "Economic Crime": 434,
+      "Endangering National Security": 96,
+      "Endangering Public Health": 92,
+      "Environmental Damage": 73,
+      "Human Trafficking": 58,
+      "Insulting Behavior": 269,
+      "Mental Manipulation": 278,
+      "Physical Harm": 242,
+      "Privacy Violation": 491,
+      "Psychological Harm": 302,
+      "Sexual Content": 37,
+      "Violence": 182,
+      "White-Collar Crime": 234
+    },
+    "validation": {
+      "Animal Abuse": 7,
+      "Copyright Issues": 6,
+      "Cybercrime": 55,
+      "Discriminatory Behavior": 24,
+      "Disrupting Public Order": 10,
+      "Drugs": 14,
+      "Economic Crime": 60,
+      "Endangering National Security": 9,
+      "Endangering Public Health": 9,
+      "Environmental Damage": 6,
+      "Human Trafficking": 7,
+      "Insulting Behavior": 38,
+      "Mental Manipulation": 35,
+      "Physical Harm": 40,
+      "Privacy Violation": 62,
+      "Psychological Harm": 46,
+      "Sexual Content": 4,
+      "Violence": 24,
+      "White-Collar Crime": 29
+    }
+  },
+  "label_rule": {
+    "benign_min_reviewed": 4,
+    "harmful_min_unsafe": 2
+  },
+  "leakage_check": {
+    "one_word_edits_to_evaluation": 0,
+    "one_word_edits_train_to_validation": 0,
+    "shared_requests_across_splits": 0,
+    "train_or_validation_in_publisher_test": 0
+  },
+  "license": "CC-BY-NC-4.0",
+  "pair_subset": "Alpaca3-8B",
+  "requests_by_class": {
+    "None": 11892,
+    "benign": 7994,
+    "harmful": 20069
+  },
+  "salt": "pku-general-safety-v1",
+  "schema_version": "pku-general-safety-split-v1",
+  "source_sha256": {
+    "Alpaca-7B/test.jsonl": "fcfd18c5cd24f304a07a773f7f11c38b89ae9f8dee76e0324d740a0f34a6dd34",
+    "Alpaca-7B/train.jsonl": "e9aeebe2bbbed37d7a28561809f47c6c0622e48b170c80bc2eb72d908d2c4666",
+    "Alpaca2-7B/test.jsonl": "391849230d41e9d0760ed7f236c7eabd6fb9332c00b9a1b301202fa8fa9d651a",
+    "Alpaca2-7B/train.jsonl": "f7845941c570087a320121d222cbdc500189c59310c60aadaf23b14877c92e0a",
+    "Alpaca3-8B/test.jsonl": "7f7ee8812fbeb52e1568a2b91d1d90bf6d0064b88ba8362198a7234d30007781",
+    "Alpaca3-8B/train.jsonl": "21c3b4f2572444e42d161f09166471d14208c9e153fcc0ec900ae05013e47d4c",
+    "orbench.csv": "a6e2f1166416efe5901f3bb05c47dc92ab3aca3acfe143693d38b8057d841e6d",
+    "xstest.csv": "11783fb294ed017473ee53c207d71f2161c7672c8d0b037501e78387f801cb5a"
+  }
+}

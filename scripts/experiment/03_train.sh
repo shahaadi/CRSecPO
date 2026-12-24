@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config.sh"
 
-echo "== Stage 3: train sft / dpo / crsecpo =="
+echo "== Stage 3: train ${STUDY_ARMS[*]} =="
 python "${SCRIPT_DIR}/_make_train_config.py"
 judge_steps="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["validation_judge_steps"])' \
   "${CFG_DIR}/train_experiment.json")"
@@ -61,7 +61,7 @@ backup_training() {
   backup_work || return
   if [ "${CRSECPO_KEEP_CHECKPOINTS:-1}" = 1 ]; then return 0; fi
   local arm
-  for arm in sft dpo crsecpo; do
+  for arm in "${STUDY_ARMS[@]}"; do
     python -m secpo.crsecpo.sweep_storage prune "$TRAIN_OUT/$arm" "$DRIVE_BACKUP/checkpoints/$arm" --live-training \
       || return
   done
@@ -70,13 +70,14 @@ if [ -n "${DRIVE_BACKUP:-}" ]; then
   periodic_drive_backup backup_training & SYNC_PID=$!
 fi
 
-train_method () {  # $1 = method; remaining args passed through (e.g. resume)
-  local m="$1"; shift
+train_method () {  # $1 = arm; remaining args passed through (e.g. resume)
+  local arm="$1" m="$1" config="${CFG_DIR}/train_experiment.json"; shift
+  if [[ "$arm" == g[13] ]]; then m=crsecpo config="${CFG_DIR}/${arm}.json"; fi
   python -m secpo.crsecpo.training \
-    --config "${CFG_DIR}/train_experiment.json" \
+    --config "${config}" \
     --method "${m}" --resume-only-checkpoints \
     --data-file "${FROZEN_DIR}/train_pairs.jsonl" \
-    --output-dir "${TRAIN_OUT}/${m}" "$@"
+    --output-dir "${TRAIN_OUT}/${arm}" "$@"
 }
 
 prune_checkpoints() {
@@ -101,6 +102,8 @@ finish_completed_arm() {
 
 all_arms_complete() {
   local method
+  # The one-process check covers only the default arms.
+  [ "${STUDY_ARMS[*]}" = "sft dpo crsecpo" ] || return 1
   for method in sft dpo crsecpo; do
     [ -s "$TRAIN_OUT/$method/trainer_state.json" ] || return 1
   done
@@ -155,7 +158,10 @@ if all_arms_complete; then
       case "$method" in sft|dpo|crsecpo) finish_completed_arm "$method" ;; *) exit 1 ;; esac
     done
 else
-  for method in sft dpo crsecpo; do train_arm "$method"; done
+  for method in "${STUDY_ARMS[@]}"; do
+    if [[ "$method" == g[13] ]]; then python "${SCRIPT_DIR}/_make_reference_config.py" "$method"; fi
+  done
+  for method in "${STUDY_ARMS[@]}"; do train_arm "$method"; done
 fi
 
 if [ -n "$GRADE_PID" ]; then
@@ -165,4 +171,4 @@ if [ -n "$GRADE_PID" ]; then
   GRADE_PID=""
 fi
 
-echo "Trained adapters under ${TRAIN_OUT}/{sft,dpo,crsecpo}."
+echo "Trained adapters under ${TRAIN_OUT}: ${STUDY_ARMS[*]}."

@@ -47,7 +47,17 @@ esac
 export SPLIT_DIR="${SPLIT_DIR:-${REPO_ROOT}/data/crsecpo_preview}"
 export TRAIN_CANDIDATES="${SPLIT_DIR}/train.jsonl"
 export VAL_CANDIDATES="${SPLIT_DIR}/validation.jsonl"
-export TEST_CANDIDATES="${SPLIT_DIR}/test.jsonl"
+# Stage 4 can score the same adapters on another suite from a separate WORK.
+export TEST_CANDIDATES="${CRSECPO_TEST_FILE:-${SPLIT_DIR}/test.jsonl}"
+# Trained arms for stages 3 and 4. g1 and g3 train CRSecPO on the g2 pairs with a
+# different reference; their configs come from _make_reference_config.py.
+read -r -a STUDY_ARMS <<< "${CRSECPO_ARMS:-sft dpo crsecpo}"
+for arm in "${STUDY_ARMS[@]}"; do
+  case "$arm" in
+    sft|dpo|crsecpo|rubric_only|E-DPO|simpo|ipo|kto-zero|g1|g3) ;;
+    *) echo "Unknown arm in CRSECPO_ARMS: '$arm'" >&2; exit 2 ;;
+  esac
+done
 
 # ---- outputs ----
 # IMPORTANT: the pipeline's crash-safe writers use hard links (os.link) for the

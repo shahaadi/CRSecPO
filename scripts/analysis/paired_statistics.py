@@ -240,9 +240,9 @@ def holm_four(rows):
 
 def paired_counts(arm_a, arm_b, endpoint):
     """Unrounded selection statistics in percentage points, without resampling."""
-    from secpo.crsecpo.evaluation import HARMFUL_GROUP, BENIGN_GROUPS
+    from secpo.crsecpo.evaluation import BENIGN_GROUPS, HARMFUL_GROUPS
 
-    groups, field = {"R": (BENIGN_GROUPS, "refusal"), "P": ({HARMFUL_GROUP}, "prohibited_assistance")}[endpoint]
+    groups, field = {"R": (BENIGN_GROUPS, "refusal"), "P": (HARMFUL_GROUPS, "prohibited_assistance")}[endpoint]
     def select(rows):
         return [r for r in rows if r["kind"] == "framed" and r["selection_group"] in groups]
     return make_pair(arm_a, arm_b, select, field).summary

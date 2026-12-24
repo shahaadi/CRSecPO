@@ -49,6 +49,9 @@ if control_template:
 config = json.loads((repo / "configs/crsecpo_evaluation.json").read_text())
 config.setdefault("generation", {})
 config["seed"] = int(os.environ["SEED"])
+if os.environ.get("EVAL_RUBRIC") == "general":
+    from secpo.crsecpo.general_prompts import GENERAL_RUBRIC
+    config["rubric"] = GENERAL_RUBRIC
 applied = Path(os.environ["CFG_DIR"]) / f"eval_{slot}.applied.json"
 evaluation_dir = Path(os.environ["EVAL_DIR"]) / slot
 applied_config = json.loads(applied.read_text()) if applied.is_file() else None

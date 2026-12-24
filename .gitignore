@@ -28,6 +28,9 @@ data/crsecpo_preview/*
 !data/crsecpo_preview/validation.jsonl
 !data/crsecpo_preview/test.jsonl
 !data/crsecpo_preview/preview_manifest.json
+!data/pku_safety/
+data/pku_safety/*
+!data/pku_safety/manifest.json
 
 *.env
 *.key

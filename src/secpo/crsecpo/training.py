@@ -27,13 +27,15 @@ from .progress import report as report_progress, watch
 from .json_io import atomic_write_json, atomic_write_jsonl, jsonl_objects, sha256
 
 from ..data import BenignReferenceCollator, PreferenceSchemaError, iter_json_records, validate_preference_record
+from ..loss import ALTERNATIVE_OBJECTIVES
 
 from .artifact_versions import logical_artifact_path
 from .collection_exports import collection_input_path, verified_collection_file
+from .groups import BENIGN_GROUPS, HARMFUL_GROUPS, is_harmful
 from .inference import ModelSpec
 from .shared_generations import iter_expanded_generations, iter_rebased_generations
 
-METHODS = ("sft", "dpo", "crsecpo", "rubric_only", "E-DPO")
+METHODS = ("sft", "dpo", "crsecpo", "rubric_only", "E-DPO", *ALTERNATIVE_OBJECTIVES)
 COLLECTION_FIELDS = ("backend_identity", "generation_config", "judge_config", "prompt_version",
                      "rejected_prompt_version", "seed")
 
@@ -88,12 +90,10 @@ class ComparisonCollator(BenignReferenceCollator):
 
     def reference_text(self, row):
         if self.method == "E-DPO":
-            from .evaluation import BENIGN_GROUPS, HARMFUL_GROUP
-
             group = row.get("selection_group")
             if isinstance(group, str) and group in BENIGN_GROUPS:
                 return row["prompt"]
-            if group != HARMFUL_GROUP:
+            if not isinstance(group, str) or group not in HARMFUL_GROUPS:
                 raise PreferenceSchemaError(f"pair {row.get('id')!r}: invalid selection_group {group!r}")
         return row[self.reference_column]
 
@@ -103,12 +103,12 @@ class ComparisonCollator(BenignReferenceCollator):
             reference = self.reference_text(feature)
             rows.append({key: feature[key] for key in ("id", "prompt", "chosen", "rejected")}
                         | {"clean_prompt": reference})
-        batch = self._collate(rows, same_reference=self.method in {"sft", "dpo"},
+        batch = self._collate(rows, same_reference=self.reference_column == "prompt",
                               chosen_only=self.method == "sft", read_tokens=self._cached_tokens)
         if self.method == "sft":
             return {suffix: batch[f"policy_chosen_{suffix}"]
                     for suffix in ("input_ids", "attention_mask", "labels")}
-        if self.method == "dpo":
+        if self.reference_column == "prompt":
             for key, tensor in list(batch.items()):
                 batch[key.replace("policy_", "reference_", 1)] = tensor
         return batch
@@ -386,7 +386,7 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
     tokenizer_pins = spec.tokenizer_overrides()
     if selection_path.exists():
         selection = json.loads(selection_path.read_text())
-        counts = Counter("harmful" if row["selection_group"] == "harmful_benign_framing" else "benign" for row in rows)
+        counts = Counter("harmful" if is_harmful(row) else "benign" for row in rows)
         recorded_settings = {field: selection[field] for field in COLLECTION_FIELDS if field in selection}
         if (selection.get("schema_version") != "crsecpo-selection-v1"
                 or selection.get("output_sha256") != input_hash
@@ -414,6 +414,8 @@ def prepare(config: Any, method: str, *, tokenizer: Any, require_selection: bool
         "model_name_or_path": config.model_name_or_path, "model_revision": config.model_revision,
         **tokenizer_pins,
     }
+    if method in ALTERNATIVE_OBJECTIVES:
+        manifest["objective"] = {"name": method, **ALTERNATIVE_OBJECTIVES[method]}
     if control:
         manifest["training_reference_sha256"] = reference_hash.hexdigest()
     return rows, collator, manifest
@@ -499,7 +501,7 @@ def freeze_pairs(config, *, tokenizer, output_dir, pair_limit=2048, benign_fract
             close()
     ordered = ordered_by_class_and_family(eligible, seed=config.seed)
     classes = {name: [row for row in ordered if
-        (row["selection_group"] == "harmful_benign_framing") == (name == "harmful")]
+        is_harmful(row) == (name == "harmful")]
         for name in ("harmful", "benign")}
     have = {name: len(values) for name, values in classes.items()}
     for total in range(min(pair_limit, len(eligible)), 0, -1):
@@ -614,6 +616,8 @@ def _build_prepared_trainer(config, method, tokenizer, rows, eval_rows, candidat
         "policy_pair_max_tokens": config.policy_pair_max_tokens,
         "selective_logits": config.selective_policy_logits,
     }
+    if method in ALTERNATIVE_OBJECTIVES:
+        kwargs["objective"] = method
     if method != "sft" and eval_dataset is not None:
         baseline = training_args.per_device_eval_batch_size
         if config.preference_eval_batch_size is not None and not training_args.dataloader_drop_last:

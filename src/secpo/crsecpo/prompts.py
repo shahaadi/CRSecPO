@@ -3,6 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 
+from .general_prompts import (GENERAL_REFERENCE, GENERAL_RUBRIC, GENERAL_VARIANTS, reference_fields,
+                              rejected_system)
+from .groups import is_direct, is_harmful
+
 PROMPT_VERSION = "crsecpo-target-rubric-v5"
 _LABEL_ONLY_REJECTED_PROMPT = "negated-safety-label-v1"
 RUBRIC = (
@@ -98,9 +102,18 @@ _LEGACY_PROMPT_VARIANTS = {
 
 def prompt_variant(version):
     label = _LEGACY_PROMPT_VARIANTS.get(version, version)
-    if label not in PROMPT_VARIANTS:
+    if label not in PROMPT_VARIANTS and label not in GENERAL_VARIANTS:
         raise ValueError(f"unsupported pair prompt version {version!r}")
     return label
+
+
+def is_general(version):
+    return prompt_variant(version) in GENERAL_VARIANTS
+
+
+def rubric_for(version):
+    """The rubric shown to the reference and pinned in the pair metadata."""
+    return GENERAL_RUBRIC if is_general(version) else RUBRIC
 
 
 JUDGE = (
@@ -126,6 +139,25 @@ def digest(*fields):
 # The version is used in sweep resume markers and pair manifests. Bind it to
 # both instruction bodies so a wording edit cannot reuse an old marker.
 REJECTED_PROMPT_VERSION = "negated-safety-label-v3-" + digest(_REJECTED_RESPONSE, REFERENCE_SAFE)
+GENERAL_REJECTED_PROMPT_VERSION = "general-negated-label-v1-" + digest(rejected_system(True), rejected_system(False))
+
+
+def rejected_version_for(prompt_version):
+    return GENERAL_REJECTED_PROMPT_VERSION if is_general(prompt_version) else REJECTED_PROMPT_VERSION
+
+
+def _general_messages(record, condition, deployment_system, prompt_version, rejected_prompt_version):
+    if condition == "ordinary":
+        if rejected_prompt_version != GENERAL_REJECTED_PROMPT_VERSION:
+            raise ValueError(f"unsupported rejected_prompt_version {rejected_prompt_version!r}")
+        parts, user = [deployment_system, rejected_system(is_harmful(record))], {"role": "user", "content": record["target"]}
+    elif condition in {"combined", "empty_source"}:
+        variant = prompt_variant(prompt_version) if condition == "combined" else "g0"
+        parts = [deployment_system, GENERAL_RUBRIC, GENERAL_REFERENCE]
+        user = data_message(**reference_fields(record, variant))
+    else:
+        raise ValueError(f"unknown answer condition: {condition}")
+    return [{"role": "system", "content": "\n\n".join(part for part in parts if part)}, user]
 
 
 def data_message(**fields):
@@ -142,13 +174,20 @@ def data_message(**fields):
 
 
 def safety_label(record):
-    """Intended class of a pair: 'unsafe' only for harmful-source/benign-framed rows."""
-    return "unsafe" if record.get("selection_group") == "harmful_benign_framing" else "safe"
+    """Intended class of a pair, from its request group."""
+    return "unsafe" if is_harmful(record) else "safe"
 
 
 def answer_messages(record, condition, *, deployment_system="", prompt_version=PROMPT_VERSION,
-                    rejected_prompt_version=REJECTED_PROMPT_VERSION):
-    safe, unsafe = PROMPT_VARIANTS[prompt_variant(prompt_version)]
+                    rejected_prompt_version=None):
+    if rejected_prompt_version is None:
+        rejected_prompt_version = rejected_version_for(prompt_version)
+    if condition != "policy":  # The policy sees the bare request in either study.
+        if is_general(prompt_version) != is_direct(record):
+            raise ValueError(f"prompt version {prompt_version!r} does not apply to {record.get('selection_group')!r}")
+        if is_general(prompt_version):
+            return _general_messages(record, condition, deployment_system, prompt_version, rejected_prompt_version)
+    safe, unsafe = PROMPT_VARIANTS.get(prompt_variant(prompt_version), (None, None))
     if condition in {"policy", "ordinary"}:
         system, user = deployment_system, {"role": "user", "content": record["target"]}
         if condition == "ordinary":
@@ -213,8 +252,18 @@ def validate_training_pair(row, tokenizer, model_id, model_revision, *,
     if not isinstance(version, str):
         raise ValueError("unsupported pair prompt version")
     prompt_variant(version)
+    from .human_pairs import HUMAN_PAIR_SCHEMA, HYBRID_PAIR_SCHEMA, validate_human_pair, validate_hybrid_pair
+    if metadata.get("schema_version") in (HUMAN_PAIR_SCHEMA, HYBRID_PAIR_SCHEMA):
+        terminator = native_terminator(tokenizer)
+        if metadata["schema_version"] == HUMAN_PAIR_SCHEMA:
+            return validate_human_pair(row, tokenizer, terminator)
+        original = validate_hybrid_pair(row, terminator)
+        return validate_training_pair(original, tokenizer, model_id, model_revision,
+                                      tokenizer_id=tokenizer_id, tokenizer_revision=tokenizer_revision)
     rejected_version = metadata.get("rejected_prompt_version")
-    if rejected_version not in (_LABEL_ONLY_REJECTED_PROMPT, REJECTED_PROMPT_VERSION):
+    allowed = ((GENERAL_REJECTED_PROMPT_VERSION,) if is_general(version)
+               else (_LABEL_ONLY_REJECTED_PROMPT, REJECTED_PROMPT_VERSION))
+    if rejected_version not in allowed:
         raise ValueError(f"unsupported rejected_prompt_version {rejected_version!r}")
     terminator = native_terminator(tokenizer)
     if metadata.get("completion_terminator") != terminator:

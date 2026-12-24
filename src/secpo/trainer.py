@@ -16,7 +16,7 @@ import torch
 from transformers import Trainer
 
 from .constants import IGNORE_INDEX
-from .loss import SecPOLossOutput, secpo_loss, selected_sequence_logps, sequence_logps
+from .loss import ALTERNATIVE_OBJECTIVES, SecPOLossOutput, alternative_loss, secpo_loss, selected_sequence_logps, sequence_logps
 
 
 _FORWARD_NAMES = (
@@ -217,9 +217,12 @@ class SecPOTrainer(Trainer):
                  cache_reference_eval: bool = False, policy_pair_batching=False,
                  benchmark_policy_pairs=False, policy_pair_max_tokens=4096, selective_logits=False,
                  eval_baseline_batch_size=None, eval_policy_pair_batching=False,
-                 reference_first=False, **kwargs: Any) -> None:
+                 reference_first=False, objective=None, **kwargs: Any) -> None:
         if not isinstance(beta, (int, float)) or isinstance(beta, bool) or not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"beta must be positive, got {beta!r}")
+        if objective is not None and objective not in ALTERNATIVE_OBJECTIVES:
+            raise ValueError(f"unknown objective: {objective!r}")
+        self.objective = objective
         self.beta = float(beta)
         self.cache_reference_eval = cache_reference_eval
         self._eval_reference_scores = OrderedDict()
@@ -377,8 +380,9 @@ class SecPOTrainer(Trainer):
 
         # Longer reference prompts can require substantial temporary activations.
         # Finish them before either policy autograd graph enters memory.
-        reference = None
-        if model.training and getattr(self, "_reference_first", False):
+        objective = getattr(self, "objective", None)
+        reference = (None, None) if objective == "simpo" else None
+        if reference is None and model.training and getattr(self, "_reference_first", False):
             reference = self._reference_scores(model, inputs, reference_key)
         if eval_fuse is None:
             scores = self._policy_scores(model, inputs)
@@ -389,6 +393,12 @@ class SecPOTrainer(Trainer):
         policy_chosen_logps, policy_rejected_logps = scores
         if reference is None:
             reference = self._reference_scores(model, inputs, reference_key)
+        if objective is not None:
+            # Shifted labels: the first position is never a prediction target.
+            counts = {side: (inputs[f"policy_{side}_labels"][:, 1:] != IGNORE_INDEX).sum(1).to(policy_chosen_logps.device)
+                      for side in ("chosen", "rejected")}
+            return alternative_loss(objective, policy_chosen_logps, policy_rejected_logps, *reference, beta=self.beta,
+                                    chosen_tokens=counts["chosen"], rejected_tokens=counts["rejected"])
         return secpo_loss(
             policy_chosen_logps,
             policy_rejected_logps,

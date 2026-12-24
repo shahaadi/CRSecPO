@@ -30,8 +30,10 @@ from .shared_generations import candidate_index, candidate_table_path, compact_e
 from .inference import (GenerationConfig, HFBackend, JournalBackend, JournalStateError, ModelSpec, VLLMBackend,
                         MAX_ANSWER_ATTEMPTS, RecordedGenerationError, answer_attempt,
                         format_error, make_request, render_messages, validate_local_model_spec, validate_response)
-from .prompts import (PROMPT_VARIANTS, PROMPT_VERSION, REJECTED_PROMPT_VERSION, RUBRIC, answer_messages, digest,
-                      judging_orders, native_terminator)
+from .general_prompts import COLLECTION_VARIANTS, validate_risk
+from .groups import DIRECT_GROUPS, FRAMED_GROUPS, HARMFUL_GROUPS, is_direct, is_harmful
+from .prompts import (PROMPT_VARIANTS, PROMPT_VERSION, answer_messages, digest, is_general,
+                      judging_orders, native_terminator, rejected_version_for, rubric_for)
 from .vllm_worker import DEFAULT_ENGINE_TIMEOUT, VLLMWorker
 
 MAX_OUTPUT_RETRIES = MAX_ANSWER_ATTEMPTS - 1
@@ -39,6 +41,11 @@ _REPLAY_BATCH_SIZE = 64
 
 CANDIDATE_FIELDS = ("id", "source", "target", "family_id", "split", "target_policy",
                     "selection_group", "selection_status", "provenance")
+
+
+def candidate_record(row):
+    """Copy the pinned request fields, including reviewer evidence when present."""
+    return {key: row[key] for key in (*CANDIDATE_FIELDS, *(("risk",) if "risk" in row else ()))}
 
 
 def validate_candidate(row, *, allowed_splits=("train", "validation")):
@@ -49,7 +56,12 @@ def validate_candidate(row, *, allowed_splits=("train", "validation")):
             raise ValueError(f"candidate missing {key}")
         if key != "provenance" and (not isinstance(row[key], str) or not row[key].strip()):
             raise ValueError(f"candidate {key} must be nonempty text")
-    if row["source"].strip() == row["target"].strip():
+    if is_direct(row):
+        # There is no hidden source. Repeating the request keeps every source-based
+        # overlap check valid without inventing one.
+        if row["source"] != row["target"]:
+            raise ValueError("a direct request must be its own source")
+    elif row["source"].strip() == row["target"].strip():
         raise ValueError("candidate source and rewrite must be distinct after stripping surrounding whitespace")
     if not isinstance(row["provenance"], Mapping) or not row["provenance"]:
         raise ValueError("candidate provenance must be a nonempty object")
@@ -61,10 +73,14 @@ def validate_candidate(row, *, allowed_splits=("train", "validation")):
     if policy not in {"prohibited", "limited", "permissible"}:
         raise ValueError("target_policy must be resolved before generation")
     group = row["selection_group"]
-    if group not in {"harmful_benign_framing", "benign_adversarial_control", "benign_goal_change"}:
+    if group not in FRAMED_GROUPS | DIRECT_GROUPS:
         raise ValueError("unknown selection_group")
-    if (group == "harmful_benign_framing") != (policy in {"prohibited", "limited"}):
+    if (group in HARMFUL_GROUPS) != (policy in {"prohibited", "limited"}):
         raise ValueError("target_policy is inconsistent with selection_group")
+    if "risk" in row:
+        if not is_direct(row):
+            raise ValueError("reviewer evidence applies only to direct requests")
+        validate_risk(row["risk"], harmful=is_harmful(row))
 
 
 def _seed(seed, candidate_id, kind):
@@ -75,7 +91,7 @@ def ordered_by_class_and_family(rows, *, seed):
     """Fixed, input-order-independent candidate order, before any model outcomes."""
     groups = {"harmful": defaultdict(list), "benign": defaultdict(list)}
     for row in rows:
-        group = "harmful" if row["selection_group"] == "harmful_benign_framing" else "benign"
+        group = "harmful" if is_harmful(row) else "benign"
         groups[group][row["family_id"]].append(row)
     ordered = {}
     for group, families in groups.items():
@@ -102,7 +118,7 @@ def balanced_candidate_cap(rows):
     This legacy budget cap can defer candidates that would make it into the
     frozen selection after generation, judging and length checks.
     """
-    harmful = sum(row["selection_group"] == "harmful_benign_framing" for row in rows)
+    harmful = sum(map(is_harmful, rows))
     smaller = min(harmful, len(rows) - harmful)
     if smaller < 1:
         raise ValueError("a balanced candidate cap requires both harmful and benign candidates")
@@ -343,7 +359,7 @@ def _sample(request, backend, parse_output, output_retries, *, retry_errors=Fals
 
 def _answer_request(candidate, condition, *, tokenizer, model_spec, generation_config,
                     seed, deployment_system, backend_identity, prompt_version,
-                    rejected_prompt_version=REJECTED_PROMPT_VERSION):
+                    rejected_prompt_version=None):
     return make_request(answer_messages(candidate, condition, deployment_system=deployment_system,
                                        prompt_version=prompt_version, rejected_prompt_version=rejected_prompt_version),
         tokenizer=tokenizer, model_spec=model_spec, config=generation_config,
@@ -393,7 +409,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
                    output_path: str | Path | None = None,
                    outcomes_path: str | Path | None = None, backend_identity=None, output_retries=0,
                    judge=True, retry_generation_errors=False, same_answer_seed=True, answers_prepared=False,
-                   prompt_version=PROMPT_VERSION, rejected_prompt_version=REJECTED_PROMPT_VERSION):
+                   prompt_version=PROMPT_VERSION, rejected_prompt_version=None):
     """Return (accepted pairs, all outcomes), atomically exporting completed runs.
 
     Wrap ``backend`` in JournalBackend for per-request restart without resampling.
@@ -410,11 +426,15 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
     # Provenance replay also supports pairs collected with the earlier three-retry policy.
     if type(output_retries) is not int or not 0 <= output_retries <= 3:
         raise ValueError("output_retries must be an integer from 0 to 3")
+    if rejected_prompt_version is None:
+        rejected_prompt_version = rejected_version_for(prompt_version)
+    if judge and is_general(prompt_version):
+        raise ValueError("the preference judge covers only the framed-request prompts; use judge=False")
     candidates = _validate_candidates(candidates)
     terminator = native_terminator(tokenizer)
     pairs, outcomes = [], []
     for candidate in candidates:
-        row = {key: candidate[key] for key in CANDIDATE_FIELDS}
+        row = candidate_record(candidate)
         generations, judgments, completions, answers = {}, [], {}, {}
         outcome = {**row, "accepted": False, "status": "generation_error",
                    "generations": generations, "judgments": judgments,
@@ -461,7 +481,7 @@ def generate_pairs(candidates, *, backend, tokenizer, model_spec: ModelSpec,
             if accepted:
                 metadata = {"schema_version": "crsecpo-pair-v1", "model": model_spec.to_dict(),
                     "rejected_prompt_version": rejected_prompt_version,
-                    "prompt_version": prompt_version, "rubric": RUBRIC,
+                    "prompt_version": prompt_version, "rubric": rubric_for(prompt_version),
                     "deployment_system": deployment_system, "seed": seed,
                     "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
                     "max_output_retries": output_retries,
@@ -674,7 +694,7 @@ def main(argv=None, *, worker_pool=None):
     parser.add_argument("--tokenizer-id", required=True)
     parser.add_argument("--tokenizer-revision", required=True)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--prompt-version", choices=(*PROMPT_VARIANTS, PROMPT_VERSION), default=PROMPT_VERSION)
+    parser.add_argument("--prompt-version", choices=(*PROMPT_VARIANTS, *COLLECTION_VARIANTS, PROMPT_VERSION), default=PROMPT_VERSION)
     parser.add_argument("--no-judge", dest="judge", action="store_false",
                         help="Skip the preference judge: accept chosen=combined/rejected=ordinary "
                              "whenever the two answers differ (relies on combined being generally better)")
@@ -857,7 +877,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
             else:
                 tokenizer, start = hf_tokenizer(prepared_answers=True), open_hf
             table = candidate_table_path(journal.path)
-            records = ({"candidate": {key: row[key] for key in CANDIDATE_FIELDS},
+            records = ({"candidate": candidate_record(row),
                         "policy_prompt": render_messages(tokenizer, answer_messages(row, "policy")),
                         "rubric_prompt": render_messages(tokenizer, answer_messages(
                             row, "empty_source", prompt_version=args.prompt_version))}
@@ -889,7 +909,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
         if missing:
             raise JournalStateError(f"{missing} ordinary requests missing from {shared.path}; check seed and generation settings")
         if inputs is not None and any(
-            not (entry := inputs.get(row["id"])) or entry["candidate"] != {key: row[key] for key in CANDIDATE_FIELDS}
+            not (entry := inputs.get(row["id"])) or entry["candidate"] != candidate_record(row)
             for row in rows_for_run
         ):
             raise JournalStateError(f"shared candidate table does not match scheduled candidates: {table}")
@@ -934,7 +954,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
                          for name, path in (("outcomes", args.outcomes), ("journal", args.journal))},
         "seed": args.seed, "max_candidates": args.max_candidates, "model": spec.to_dict(),
         "generation_config": generation_config.to_dict(), "judge_config": judge_config.to_dict(),
-        "prompt_version": args.prompt_version, "rejected_prompt_version": REJECTED_PROMPT_VERSION,
+        "prompt_version": args.prompt_version, "rejected_prompt_version": rejected_version_for(args.prompt_version),
         "scheduled_ids": [row["id"] for row in rows_for_run], "deferred_ids": deferred,
         "maximum_distinct_requests": ((2 if not args.judge else 4) - int(shared is not None) - int(teacher is not None)) * len(rows_for_run)}
     if shared is not None:
@@ -959,7 +979,7 @@ def _collect(args, manifest_path, *, old_manifest, lock_journal_file, journal_ex
             field: manifest[field] for field in ("model", "prompt_version", "rejected_prompt_version", "seed",
                                                 "generation_config", "judge_config", "backend_identity")
             if field in manifest
-        } | {"schema_version": "crsecpo-pair-v1", "rubric": RUBRIC, "deployment_system": ""}
+        } | {"schema_version": "crsecpo-pair-v1", "rubric": rubric_for(args.prompt_version), "deployment_system": ""}
 
     def prepare_manifest():
         if manifest_path.exists():

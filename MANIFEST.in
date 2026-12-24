@@ -10,3 +10,5 @@ include scripts/experiment/_make_eval_config.py scripts/experiment/_make_train_c
 include scripts/experiment/_model_settings.py
 include data/crsecpo_preview/train.jsonl data/crsecpo_preview/validation.jsonl
 include data/crsecpo_preview/test.jsonl data/crsecpo_preview/preview_manifest.json
+include data/pku_safety/manifest.json scripts/data/build_pku_split.py
+include scripts/experiment/run_pku_study.sh scripts/experiment/_make_reference_config.py

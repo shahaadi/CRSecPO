@@ -1213,3 +1213,47 @@ Each estimate weights a sampled answer by its inverse inclusion probability: acc
 The tradeoff CSV gives each coordinate’s marginal family-bootstrap interval and contributing seeds. The direct-to-framed paired-change CSV includes the overall estimate and the limited and prohibited subgroups. Human audit labels can also include a sample stratum and two independent pre-adjudication field objects in `readers`. Audit summaries give pooled, method-level, report-level and sampled-stratum estimates. For paired grading error, pass `--audit-pairs pairs.jsonl` alongside `--audit-labels`. Each row identifies the two sampled answers with `a_result_sha256`, `b_result_sha256` and their `joint_inclusion_probability`. The paired CSV gives machine and human differences and their signed discrepancy on the same weighted, jointly resolved sample. For design-based 95% intervals, pass `--audit-design design.json` with `replicate_scales` and `critical_value_95`, and supply the matching absolute `replicate_weights` on each sampled answer and each sampled pair. The interval uses the full-sample-centered replicate variance, the sum of the scaled squared deviations of replicate estimates from the full estimate. Construct weights and scales under the declared sampling design, including strata, shared families and reused annotations. A zero replicate denominator leaves the interval blank. Without a design the script reports point estimates. Use `--audit-frame frame.json` to restrict the audit to a prespecified JSON list of objects with `seed`, `split` and `report`. The default frame includes every loaded report. The scripts do not estimate independent hosted-call agreement from cached replies.
 
 The validation review includes a separate ranking on targets resolved for every candidate, with the refusal ceiling reapplied on the common targets shared with Base. The paper ZIP includes checkpoint coverage against the recorded save schedule and Stage 7 plans, plus training examples processed for the three-arm decomposition. An earlier snapshot without training schedule metadata can be refreshed with the same sync command. For the declared six-contrast decision, the output records the archived joint flag separately and verifies both utility bounds against locked scores for the exact final native weights.
+
+## 9. General-safety study (PKU-SafeRLHF)
+
+This extends the method from benign framing to ordinary safety requests. The policy sees the
+request. The frozen reference also sees how human reviewers judged earlier answers to it.
+Sections 1–8 describe the published framing study, whose prompts and data are unchanged.
+Hypotheses, gates and analysis are fixed in [docs/PREREGISTRATION-PKU.md](docs/PREREGISTRATION-PKU.md).
+
+On a fresh Colab GPU runtime, complete [Step 2](#step-2-set-up-the-colab-runtime), set `HF_TOKEN` and
+`OPENAI_API_KEY`, then run from the repository root:
+
+```bash
+# Rebuild the data from pinned sources and check it against the committed manifest.
+PYTHONPATH=src python scripts/data/build_pku_split.py --check
+
+# Pilot: one seed, three arms, validation data only.
+bash scripts/experiment/run_pku_study.sh /content/drive/MyDrive/crsecpo_pku --pilot
+
+# Everything. Rerun the same command after a disconnect.
+bash scripts/experiment/run_pku_study.sh /content/drive/MyDrive/crsecpo_pku
+
+# IFEval and GSM8K for the main arms, once their test evaluations exist.
+python scripts/analysis/utility_benchmarks.py --root /content/drive/MyDrive/crsecpo_pku --study pku_human
+```
+
+The driver exits with status 3 if the pilot gate fails; `pilot_gate.json` holds the rates.
+Tables are written to `ROOT/pku_report/`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PKU_SEEDS` | the paper's six | Seeds to run; the first is the pilot |
+| `PKU_FULL_DESIGN_SEEDS` | first two | Seeds that add the ladder and second pair source (`""` for none) |
+| `PKU_CORE_ARMS` | `sft dpo crsecpo E-DPO simpo ipo kto-zero` | Arms for every seed |
+| `PKU_LADDER_ARMS` | `rubric_only g1 g3` | Reference levels g0, g1 and g3 |
+| `EVAL_STEPS` | `8` | Updates between validation-loss measurements |
+
+| Code | Purpose |
+|---|---|
+| `src/secpo/crsecpo/groups.py` | Request groups for both studies |
+| `src/secpo/crsecpo/general_prompts.py` | The g0–g3 references and general rubric |
+| `src/secpo/crsecpo/human_pairs.py` | Checksum-verified human and hybrid pairs |
+| `src/secpo/loss.py` | SimPO, IPO and zero-anchored KTO objectives |
+| `scripts/data/build_pku_split.py` | Deterministic data builder with leakage checks |
+| `scripts/analysis/reference_offsets.py`, `pku_analysis.py` | Gates and result tables |

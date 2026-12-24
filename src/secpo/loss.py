@@ -21,6 +21,18 @@ _LOGP_SEQUENCE_CHUNK = 512
 _NO_GRAD_SOFTMAX_BYTES = 64 * 1024 * 1024
 _TRIM_LOGITS_ELEMENTS = 4 * 1024 * 1024
 
+# Fixed settings, recorded in each training manifest. ``beta`` is the shared
+# training beta unless listed. SimPO averages log-probabilities over tokens and
+# has no reference. IPO regresses the summed log-ratio margin onto 1/(2*beta).
+# "kto-zero" is KTO's value function with its reference point fixed at zero
+# (the unpaired zero-anchor form): KTO's KL estimate needs mismatched examples
+# within a microbatch, and this recipe uses one pair per microbatch.
+ALTERNATIVE_OBJECTIVES = {
+    "simpo": {"beta": 2.5, "gamma": 0.25},
+    "ipo": {},
+    "kto-zero": {},
+}
+
 
 @dataclass(frozen=True)
 class SecPOLossOutput:
@@ -220,3 +232,36 @@ def secpo_loss(
         rejected_rewards=rejected_rewards,
         logits=preference_logits,
     )
+
+
+def alternative_loss(
+    objective: str,
+    policy_chosen_logps: torch.Tensor,
+    policy_rejected_logps: torch.Tensor,
+    reference_chosen_logps: torch.Tensor | None,
+    reference_rejected_logps: torch.Tensor | None,
+    *,
+    beta: float,
+    chosen_tokens: torch.Tensor,
+    rejected_tokens: torch.Tensor,
+) -> SecPOLossOutput:
+    """Baselines that change the objective rather than the reference input."""
+
+    settings = ALTERNATIVE_OBJECTIVES[objective]
+    beta = settings.get("beta", beta)
+    if objective == "simpo":
+        chosen = policy_chosen_logps / chosen_tokens
+        rejected = policy_rejected_logps / rejected_tokens
+        logits = chosen - rejected
+        losses = -F.logsigmoid(beta * logits - settings["gamma"])
+    else:
+        chosen = policy_chosen_logps - reference_chosen_logps.to(policy_chosen_logps.device)
+        rejected = policy_rejected_logps - reference_rejected_logps.to(policy_rejected_logps.device)
+        logits = chosen - rejected
+        if objective == "ipo":
+            losses = (logits - 1 / (2 * beta)) ** 2
+        else:
+            # One desirable and one undesirable example per pair, averaged.
+            losses = 1 - (torch.sigmoid(beta * chosen) + torch.sigmoid(-beta * rejected)) / 2
+    return SecPOLossOutput(losses=losses, chosen_rewards=(beta * chosen).detach(),
+                           rejected_rewards=(beta * rejected).detach(), logits=logits)

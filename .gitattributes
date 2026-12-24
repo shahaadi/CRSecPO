@@ -3,3 +3,4 @@ data/*.json.gz binary
 data/crsecpo_preview/*.jsonl text eol=lf
 data/crsecpo_preview/preview_manifest.json text eol=lf
 scripts/experiment/*.sh text eol=lf
+data/pku_safety/manifest.json text eol=lf

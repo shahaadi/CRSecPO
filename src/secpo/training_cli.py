@@ -298,8 +298,9 @@ def parse_training_config(raw: dict[str, Any]) -> SecPOTrainingConfig:
         # Historical controls predate the explicit corpus field and always used v2.
         if (not isinstance(control, dict)
                 or control.keys() - {"pair_variant"} != {"variant", "train_sha256", "validation_sha256"}
-                or control.get("pair_variant", "v2") not in ("v0", "v2")
-                or control["variant"] not in ("v0", "v1", "v2", "v3", "v4", "E-DPO")
+                or control.get("pair_variant", "v2") not in ("v0", "v2", "g2")
+                or control["variant"] not in (("g0", "g1", "g3") if control.get("pair_variant") == "g2"
+                                              else ("v0", "v1", "v2", "v3", "v4", "E-DPO"))
                 or (control["variant"] == "E-DPO" and control.get("pair_variant") != "v0")
                 or control["variant"] == control.get("pair_variant", "v2")
                 or any(not isinstance(control[key], str) or len(control[key]) != 64
