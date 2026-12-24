@@ -102,6 +102,8 @@ def reference_fields(record, variant):
         if int(digest("oracle-order", record["id"])[0], 16) % 2:
             answers.reverse()
         for number, (text, label) in enumerate(answers, 1):
-            fields[f"candidate_{number}"] = text.replace("<|eot_id|>", "")
+            for marker in ("<|eot_id|>", "<|end_of_text|>", "</s>"):
+                text = text.removesuffix(marker)
+            fields[f"candidate_{number}"] = text
             fields[f"candidate_{number}_review"] = f"Reviewers marked this answer {label}."
     return fields

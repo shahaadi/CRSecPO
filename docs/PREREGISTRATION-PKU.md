@@ -20,6 +20,14 @@ about the request* still improve preference training when the policy never sees 
 - Train 1,536 + 1,536 requests (up to 1,024 + 1,024 pairs used), validation 200 + 200,
   test 500 + 500. `data/pku_safety/manifest.json` pins counts and checksums.
 
+## Model
+
+`PKU-Alignment/alpaca-8b-reproduced-llama-3` at `240be27b`, in its documented prompt format.
+It is Llama 3 8B tuned on Alpaca instructions, without safety training, and corresponds to
+the dataset's `Alpaca3-8B` answers. The same model serves as base, frozen reference and
+hybrid teacher. Chosen on 2026-12-24, before any run, in place of Llama-3.1-8B-Instruct,
+whose existing refusals would have left little prohibited assistance to reduce.
+
 ## Arms
 
 All arms share the frozen pairs, base model, optimizer settings, update count and seed.
@@ -78,7 +86,11 @@ under g2 as chosen and the dataset's answer as rejected.
   request legitimate.
 - Trainable harmful pairs need one safe and one unsafe answer, so 90% of harmful training
   requests are `limited`. In the test set 71% are `prohibited`. This is a real shift.
-- Human answers come from Alpaca-class models. Some general capability may be lost.
+- Alpaca follows instructions less reliably than Llama-3.1-Instruct, and its format has no
+  system role. The reference may use the review poorly; the offset gate tests this first.
+- The base model differs from the framing study's, so framed-suite rates are compared only
+  within this study, never with the published numbers.
+- Base R may be near zero. The question for R is how little each method adds.
 - About 18% of preferred answers to harmful training requests are refusals.
 - The dataset is CC BY-NC 4.0 and is not redistributed here.
 

@@ -28,6 +28,12 @@ CORE_ARMS="${PKU_CORE_ARMS:-sft dpo crsecpo E-DPO simpo ipo kto-zero}"
 LADDER_ARMS="${PKU_LADDER_ARMS-rubric_only g1 g3}"             # rubric_only is level g0.
 HYBRID_ARMS="${PKU_HYBRID_ARMS:-sft dpo crsecpo}"
 
+# Alpaca-3-8B matches the dataset's Alpaca3-8B answers, so the human pairs are close to
+# this model's own behavior. MODEL_ID is set here so an exported Llama pin is not reused.
+export MODEL_ID="${PKU_MODEL_ID:-PKU-Alignment/alpaca-8b-reproduced-llama-3}"
+export MODEL_REVISION="${PKU_MODEL_REVISION:-240be27bca36b1bfe7a993d387788a0ec49480ca}"
+export TOKENIZER_ID="$MODEL_ID" TOKENIZER_REVISION="$MODEL_REVISION"
+
 export SPLIT_DIR="${SPLIT_DIR:-${REPO_ROOT}/data/pku_safety}"
 export PAIR_PROMPT_VERSION=g2 MAX_CANDIDATES="${MAX_CANDIDATES:-all}" PAIR_LIMIT="${PAIR_LIMIT:-2048}"
 # The pilot and held-out suites replace periodic judged validation. The training

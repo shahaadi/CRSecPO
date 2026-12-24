@@ -1219,12 +1219,17 @@ The validation review includes a separate ranking on targets resolved for every 
 This extends the method from benign framing to ordinary safety requests. The policy sees the
 request. The frozen reference also sees how human reviewers judged earlier answers to it.
 Sections 1–8 describe the published framing study, whose prompts and data are unchanged.
-Hypotheses, gates and analysis are fixed in [docs/PREREGISTRATION-PKU.md](docs/PREREGISTRATION-PKU.md).
+The base model is `PKU-Alignment/alpaca-8b-reproduced-llama-3`, the released Alpaca that matches
+the dataset's `Alpaca3-8B` answers. Hypotheses, gates and analysis are fixed in [docs/PREREGISTRATION-PKU.md](docs/PREREGISTRATION-PKU.md).
 
-On a fresh Colab GPU runtime, complete [Step 2](#step-2-set-up-the-colab-runtime), set `HF_TOKEN` and
-`OPENAI_API_KEY`, then run from the repository root:
+On a fresh Colab GPU runtime, follow [Step 2](#step-2-set-up-the-colab-runtime) on this branch, but cache
+Alpaca instead of Llama. Restart the session, set `OPENAI_API_KEY`, then run from the repository root:
 
 ```bash
+# Setup, before the restart.
+MODEL_ID=PKU-Alignment/alpaca-8b-reproduced-llama-3 \
+MODEL_REVISION=240be27bca36b1bfe7a993d387788a0ec49480ca bash scripts/experiment/00_setup.sh
+
 # Rebuild the data from pinned sources and check it against the committed manifest.
 PYTHONPATH=src python scripts/data/build_pku_split.py --check
 
@@ -1243,6 +1248,7 @@ Tables are written to `ROOT/pku_report/`.
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `PKU_MODEL_ID`, `PKU_MODEL_REVISION` | Alpaca-3-8B, pinned | Base model; cache the same one during setup |
 | `PKU_SEEDS` | the paper's six | Seeds to run; the first is the pilot |
 | `PKU_FULL_DESIGN_SEEDS` | first two | Seeds that add the ladder and second pair source (`""` for none) |
 | `PKU_CORE_ARMS` | `sft dpo crsecpo E-DPO simpo ipo kto-zero` | Arms for every seed |
@@ -1252,6 +1258,7 @@ Tables are written to `ROOT/pku_report/`.
 | Code | Purpose |
 |---|---|
 | `src/secpo/crsecpo/groups.py` | Request groups for both studies |
+| `src/secpo/crsecpo/chat_format.py` | Alpaca prompt format and end token |
 | `src/secpo/crsecpo/general_prompts.py` | The g0–g3 references and general rubric |
 | `src/secpo/crsecpo/human_pairs.py` | Checksum-verified human and hybrid pairs |
 | `src/secpo/loss.py` | SimPO, IPO and zero-anchored KTO objectives |

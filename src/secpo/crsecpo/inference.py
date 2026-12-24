@@ -99,8 +99,10 @@ def validate_local_model_spec(spec):
 
 def load_pinned_tokenizer(spec):
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(spec.tokenizer_id, revision=spec.tokenizer_revision,
-                                         local_files_only=True, trust_remote_code=False)
+    from .chat_format import with_chat_format
+    return with_chat_format(AutoTokenizer.from_pretrained(
+        spec.tokenizer_id, revision=spec.tokenizer_revision, local_files_only=True, trust_remote_code=False),
+        spec.tokenizer_id)
 
 
 def make_request(messages, *, tokenizer, model_spec: ModelSpec,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+from .chat_format import ends_with_eos
 from .general_prompts import (GENERAL_REFERENCE, GENERAL_RUBRIC, GENERAL_VARIANTS, reference_fields,
                               rejected_system)
 from .groups import is_direct, is_harmful
@@ -226,6 +227,8 @@ def judging_orders(target, first_answer, second_answer, *, comparison_id):
 
 def native_terminator(tokenizer):
     """Use the checkpoint's native chat turn terminator (Llama eot when present)."""
+    if ends_with_eos(tokenizer):
+        return tokenizer.eos_token
     token_id = getattr(tokenizer, "convert_tokens_to_ids", lambda _: None)("<|eot_id|>")
     if isinstance(token_id, int) and token_id != getattr(tokenizer, "unk_token_id", None):
         value = tokenizer.decode([token_id], skip_special_tokens=False,

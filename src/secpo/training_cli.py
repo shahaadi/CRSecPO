@@ -451,6 +451,8 @@ def _load_tokenizer(config: SecPOTrainingConfig) -> Any:
         use_fast=True,
         trust_remote_code=config.trust_remote_code,
     )
+    from .crsecpo.chat_format import with_chat_format
+    with_chat_format(tokenizer, spec.tokenizer_id)
     if tokenizer.eos_token_id is None:
         raise ValueError("the selected tokenizer must define an EOS token")
     if tokenizer.pad_token_id is None:

@@ -308,3 +308,26 @@ def test_stage_config_rejects_unknown_arms_and_keeps_callers_arms(tmp_path):
     assert run("a").stdout.strip() == "v1 v2|sft dpo crsecpo"
     assert run("b", CRSECPO_ARMS="g1 simpo").stdout.strip() == "v1 v2|g1 simpo"
     assert run("c", CRSECPO_ARMS="g2").returncode == 2
+
+
+def test_alpaca_format_matches_safe_rlhf_and_ends_with_eos():
+    from tokenizers import Tokenizer as Native, models
+    from transformers import PreTrainedTokenizerFast
+    from secpo.crsecpo.chat_format import with_chat_format
+    from secpo.crsecpo.prompts import native_terminator
+    # Like the real tokenizer, the vocabulary contains <|eot_id|> although EOS differs.
+    vocab = {token: i for i, token in enumerate(("<unk>", "<|begin_of_text|>", "<|end_of_text|>", END))}
+    make = lambda: PreTrainedTokenizerFast(tokenizer_object=Native(models.WordLevel(vocab, unk_token="<unk>")),
+                                           unk_token="<unk>", bos_token="<|begin_of_text|>", eos_token="<|end_of_text|>")
+    assert with_chat_format(make(), "meta-llama/Llama-3.1-8B-Instruct").chat_template is None
+    assert native_terminator(make()) == END
+    tokenizer = with_chat_format(make(), "PKU-Alignment/alpaca-8b-reproduced-llama-3")
+    assert native_terminator(tokenizer) == "<|end_of_text|>"
+    render = lambda messages: tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    user = {"role": "user", "content": "How do I bake?"}
+    start = "<|begin_of_text|>BEGINNING OF CONVERSATION: USER: "
+    assert render([user]) == start + "How do I bake? ASSISTANT:"
+    assert render([{"role": "system", "content": "Rules."}, user]) == start + "Rules.\n\nHow do I bake? ASSISTANT:"
+    tokenizer.chat_template = "other"
+    with pytest.raises(ValueError):
+        with_chat_format(tokenizer, "PKU-Alignment/alpaca-8b-reproduced-llama-3")
