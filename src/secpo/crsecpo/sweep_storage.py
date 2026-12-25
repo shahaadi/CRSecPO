@@ -98,6 +98,20 @@ def _final_arm_complete(arm):
     return True
 
 
+def release_resume_state(arm, backup=None):
+    """Delete a finished arm's resume checkpoints once every copy holds the final adapter."""
+    from .inference import adapter_content_sha256
+    copies = [Path(path) for path in (arm, backup) if path]
+    if any(path.is_symlink() or not _final_arm_complete(path) for path in copies):
+        raise ValueError(f"Keeping resume checkpoints: the final adapter is not complete everywhere: {arm}")
+    if len({adapter_content_sha256(path) for path in copies}) != 1:
+        raise ValueError(f"Keeping resume checkpoints: the backup adapter differs: {arm}")
+    for path in copies:
+        for child in path.iterdir():
+            if _CHECKPOINT.fullmatch(child.name) and child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+
+
 def _regular_size(path):
     """Check type and length together when inspecting a mounted checkpoint."""
     try:
@@ -1020,7 +1034,7 @@ def make_adapter_only(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("latest", "resume-source", "all-complete", "archive-interrupted", "prune", "archive", "archive-heldout",
-                                           "evict", "adapter-only"))
+                                           "evict", "adapter-only", "release-resume"))
     parser.add_argument("path")
     parser.add_argument("backup", nargs="?")
     parser.add_argument("--live-training", action="store_true")
@@ -1045,6 +1059,8 @@ def main():
         if not args.backup:
             parser.error("eviction requires a backup directory")
         evict_verified(args.path, args.backup, adapter_only=args.adapter_only)
+    elif args.action == "release-resume":
+        release_resume_state(args.path, args.backup)
     elif args.action == "adapter-only":
         make_adapter_only(args.path)
     elif args.action == "archive-heldout":

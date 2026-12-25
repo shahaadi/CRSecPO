@@ -7,6 +7,7 @@ import os
 import socket
 from socketserver import StreamRequestHandler, UnixStreamServer
 import sys
+import time
 import traceback
 
 
@@ -43,7 +44,6 @@ def serve_repairs(requests, statuses):
 def _exit_with_parent(parent):
     """Release the interpreter even if its stage dies during a long judge call."""
     import signal
-    import time
 
     while os.getppid() == parent:
         time.sleep(1)
@@ -84,7 +84,15 @@ def serve(path):
 def submit(path, args, *, timeout=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
-        connection.connect(path)
+        # The socket file appears just before the server starts listening.
+        for attempt in range(20):
+            try:
+                connection.connect(path)
+                break
+            except ConnectionRefusedError:
+                if attempt == 19:
+                    raise
+                time.sleep(.05)
         connection.sendall(json.dumps(args).encode() + b"\n")
         try:
             connection.shutdown(socket.SHUT_WR)

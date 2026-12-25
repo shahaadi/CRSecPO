@@ -139,6 +139,10 @@ def main(argv=None):
     tables = report(args.root, args.source, reps=args.reps, seed=args.stat_seed)
     if not tables["rates"]:
         raise SystemExit(f"no finished {args.source} evaluations under {args.root}")
+    unusable = [row for row in tables["paired_tests"] if row["status"] != "ok"]
+    for row in unusable:
+        print(f"WARNING: no comparison for {row['suite']} seed {row['seed']} {row['b_method']} {row['endpoint']}: "
+              f"{row['status']}", file=sys.stderr)
     args.output.mkdir(parents=True, exist_ok=True)
     for name, rows in tables.items():
         write_csv(args.output / f"{args.source}_{name}.csv", rows)

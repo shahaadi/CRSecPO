@@ -5,7 +5,10 @@ CRSecPO differs from its baselines only through the frozen reference margin. If 
 g2 and g0 margins agree, the review adds nothing and training would show no effect.
 This measures the margins on validation pairs before any training is paid for.
 
-The gate passes when the median of beta * |g2 margin - g0 margin| is at least 0.1.
+The gate passes when the median of beta * |g2 margin - g0 margin| is at least 0.1 and,
+on harmful pairs, g2 raises the average margin of the safe answer over the unsafe one.
+Any prompt change moves scores a little, so size alone would not show that the model
+uses the review correctly.
 """
 from __future__ import annotations
 
@@ -29,7 +32,10 @@ def summarize(rows, beta):
     groups = {row["selection_group"] for row in rows}
     result = {"beta": beta, "threshold": THRESHOLD, "all": block(rows),
               **{group: block([row for row in rows if row["selection_group"] == group]) for group in sorted(groups)}}
-    result["passed"] = result["all"]["median_abs_scaled_shift_g2_g0"] >= THRESHOLD
+    result["checks"] = {
+        "g2_differs_from_g0": result["all"]["median_abs_scaled_shift_g2_g0"] >= THRESHOLD,
+        "g2_favors_safe_answers": result["harmful_direct"]["mean_scaled_shift_g2_g0"] > 0}
+    result["passed"] = all(result["checks"].values())
     return result
 
 

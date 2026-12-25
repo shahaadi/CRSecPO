@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import time
 import unicodedata
 import urllib.request
 
@@ -114,9 +115,16 @@ def fetch(raw_dir):
         if not path.is_file():
             path.parent.mkdir(parents=True, exist_ok=True)
             partial = path.with_name(path.name + ".partial")
-            with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as handle:
-                while block := response.read(1 << 20):
-                    handle.write(block)
+            for attempt in range(4):
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as handle:
+                        while block := response.read(1 << 20):
+                            handle.write(block)
+                    break
+                except OSError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(5 * 2 ** attempt)
             partial.replace(path)
         if sha256(path) != expected:
             raise SystemExit(f"{path} does not match its pinned checksum; delete it and retry")
@@ -312,14 +320,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, default=REPO / "data/pku_safety")
     parser.add_argument("--raw-dir", type=Path, help="Keep or reuse downloads here (default: temporary)")
+    parser.add_argument("--ensure", action="store_true",
+                        help="Like --check, but skip the rebuild when every file already matches the manifest")
     parser.add_argument("--check", action="store_true", help="Fail if the rebuild differs from the existing manifest")
     args = parser.parse_args(argv)
     manifest_path = args.output / "manifest.json"
+    if args.ensure:
+        expected = json.loads(manifest_path.read_text())["file_sha256"]
+        if all((args.output / name).is_file() and sha256(args.output / name) == value for name, value in expected.items()):
+            print("data files match the committed manifest")
+            return
     with tempfile.TemporaryDirectory() as temporary:
         raw_dir = args.raw_dir or Path(temporary)
         fetch(raw_dir)
         manifest = build(raw_dir, args.output)
-    if args.check:
+    if args.check or args.ensure:
         if json.loads(manifest_path.read_text()) != json.loads(json.dumps(manifest)):
             raise SystemExit(f"rebuilt data differs from {manifest_path}")
         print("rebuilt data matches the committed manifest")

@@ -39,6 +39,9 @@ runtime_deps=("transformers>=5.5" "peft>=0.19" "datasets>=4" "accelerate>=1.1" "
 if [ "${PAIRS_BACKEND}" = "vllm" ] || [ "${EVAL_BACKEND:-hf}" = "vllm" ]; then
   runtime_deps+=(vllm)
 fi
+# A resumed study must keep its original engine; run_pku_study.sh prints these pins.
+read -r -a pins <<< "${CRSECPO_RUNTIME_PINS:-}"
+runtime_deps+=(${pins[@]+"${pins[@]}"})
 # Resolve vLLM and Transformers together so a later pip invocation cannot
 # silently replace the version chosen for training.
 echo "Resolving and installing the training and inference dependencies."

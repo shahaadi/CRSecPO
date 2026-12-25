@@ -196,7 +196,8 @@ def _journal_tail_is_torn(tail, error, *, known_journal):
     if not remaining or error.msg.startswith("Unterminated string"):
         return True
     if error.msg == r"Invalid \uXXXX escape":
-        return bool(re.fullmatch(r"u[0-9a-fA-F]{0,3}", remaining))
+        # Newer Python also reports a complete escape at the end of input this way.
+        return bool(re.fullmatch(r"u[0-9a-fA-F]{0,4}", remaining))
     if error.msg == "Expecting value":
         return any(literal.startswith(remaining) for literal in ("true", "false", "null", "-"))
     if error.msg == "Expecting ',' delimiter":

@@ -4,6 +4,7 @@
 #
 #   bash scripts/experiment/run_pku_study.sh ROOT            # pilot, gates, then all seeds
 #   bash scripts/experiment/run_pku_study.sh ROOT --pilot    # stop after the pilot decision
+#   bash scripts/experiment/run_pku_study.sh ROOT --smoke    # every stage on a few rows, in ROOT_smoke
 #
 # ROOT may be on Google Drive. Decisions follow docs/PREREGISTRATION-PKU.md:
 #   1. offset gate   g2 must score validation pairs differently from g0; otherwise
@@ -14,12 +15,21 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" = 2 ] && [ "$2" != --pilot ]; }; then
-  echo "Usage: bash $0 ROOT [--pilot]" >&2; exit 2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" = 2 ] && [[ "$2" != --pilot && "$2" != --smoke ]]; }; then
+  echo "Usage: bash $0 ROOT [--pilot|--smoke]" >&2; exit 2
 fi
-mkdir -p "$1"
-ROOT="$(cd "$1" && pwd)"
-PILOT_ONLY="${2:-}"
+MODE="${2:-}" TARGET="${1%/}"
+if [ "$MODE" = --smoke ]; then
+  # Real model, engines and grader, but one seed and one optimizer update per arm.
+  # Gates are recorded and ignored. Nothing here is a result.
+  TARGET="${TARGET}_smoke"
+  export PKU_SEEDS=1 PKU_FULL_DESIGN_SEEDS=1 PAIR_LIMIT=16 GRAD_ACCUM=16
+fi
+if [[ "$TARGET" == /content/drive/* ]] && ! mountpoint -q /content/drive; then
+  echo "Google Drive is not mounted at /content/drive. Mount it first, or results would be lost." >&2; exit 2
+fi
+mkdir -p "$TARGET"
+ROOT="$(cd "$TARGET" && pwd)"
 
 read -r -a SEEDS <<< "${PKU_SEEDS:-1374934188 1464127412 839725610 850777277 1623234479 1818662948}"
 FULL_DESIGN_SEEDS="${PKU_FULL_DESIGN_SEEDS-${SEEDS[*]:0:2}}"   # Seeds that add the ladder and the other pair source.
@@ -30,6 +40,11 @@ HYBRID_ARMS="${PKU_HYBRID_ARMS:-sft dpo crsecpo}"
 
 # Alpaca-3-8B matches the dataset's Alpaca3-8B answers, so the human pairs are close to
 # this model's own behavior. MODEL_ID is set here so an exported Llama pin is not reused.
+# Fixed for every GPU type. config.sh would otherwise pick them from the card, and a
+# different Colab GPU could then neither resume a run nor be compared with it.
+export TRAIN_BATCH=1 GRAD_ACCUM="${GRAD_ACCUM:-64}" PAIRS_MAX_LEN=4096
+# Keep at most two resume checkpoints per arm (1.7 GB each) while it trains.
+export CRSECPO_KEEP_CHECKPOINTS=0
 export MODEL_ID="${PKU_MODEL_ID:-PKU-Alignment/alpaca-8b-reproduced-llama-3}"
 export MODEL_REVISION="${PKU_MODEL_REVISION:-240be27bca36b1bfe7a993d387788a0ec49480ca}"
 export TOKENIZER_ID="$MODEL_ID" TOKENIZER_REVISION="$MODEL_REVISION"
@@ -74,7 +89,26 @@ prepare_run() {  # $1 = pair source, $2 = seed: pairs, frozen selection and offs
 }
 
 train_run() {  # $1 = run name, $2 = arms
-  CRSECPO_ARMS="$2" in_run "$1" bash "$SCRIPT_DIR/03_train.sh"
+  local arm backup
+  for arm in $2; do
+    CRSECPO_ARMS="$arm" in_run "$1" bash "$SCRIPT_DIR/03_train.sh"
+    # The final adapter is all that evaluation needs.
+    backup=""
+    if [ "$LOCAL_ROOT" != "$ROOT" ]; then backup="$ROOT/$1/checkpoints/$arm"; fi
+    python -m secpo.crsecpo.sweep_storage release-resume "$LOCAL_ROOT/$1/checkpoints/$arm" ${backup:+"$backup"}
+  done
+}
+
+# A finished run is skipped without copying it back from Drive.
+finished() { [ "$(cat "$ROOT/$1/study_complete" 2>/dev/null)" = "$2" ]; }
+full_run() {  # $1 = pair source, $2 = seed, $3 = arms
+  local name="pku_$1_$2"
+  if finished "$name" "$3"; then echo "== $name is already complete =="; return; fi
+  echo "== Seed $2, $1 pairs: $3 =="
+  prepare_run "$1" "$2"
+  train_run "$name" "$3"
+  test_run "$name" "$3"
+  echo "$3" > "$ROOT/$name/study_complete"
 }
 
 pilot_eval() {  # $1 = run name: score four arms on validation requests
@@ -108,46 +142,58 @@ test_run() {  # $1 = run name, $2 = arms: score the held-out suites
 
 passed() { python -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not d.get("summary", d)["passed"])' "$1"; }
 
-echo "== Data: rebuild and compare with the committed manifest =="
+echo "== Data and preflight checks =="
 if [ "${PKU_SKIP_DATA_CHECK:-0}" != 1 ]; then
-  python "$REPO_ROOT/scripts/data/build_pku_split.py" --output "$SPLIT_DIR" --check
+  python "$REPO_ROOT/scripts/data/build_pku_split.py" --output "$SPLIT_DIR" --ensure
 fi
+if [ "$MODE" = --smoke ]; then
+  python "$SCRIPT_DIR/_pku_preflight.py" smoke-data "$SPLIT_DIR" "$LOCAL_ROOT.data"
+  export SPLIT_DIR="$LOCAL_ROOT.data" PKU_FRAMED_TEST="$LOCAL_ROOT.data/framed.jsonl"
+fi
+python "$SCRIPT_DIR/_pku_preflight.py" check "$ROOT" "$LOCAL_ROOT"
+# Everything needed is cached. Without this, PEFT queries the Hub at every save.
+export HF_HUB_OFFLINE=1
 
 PILOT_SEED="${SEEDS[0]}"
-echo "== Pilot, seed $PILOT_SEED =="
-prepare_run human "$PILOT_SEED"
-HEADLINE=human SECOND=hybrid
-if ! passed "$LOCAL_ROOT/pku_human_$PILOT_SEED/offset_gate.json"; then
-  echo "Offset gate: g2 does not separate from g0 on human pairs. Hybrid pairs become the headline."
-  HEADLINE=hybrid SECOND=human
-  prepare_run hybrid "$PILOT_SEED"
+if [ -s "$ROOT/headline_pairs" ]; then
+  HEADLINE="$(cat "$ROOT/headline_pairs")"
+  SECOND=hybrid
+  if [ "$HEADLINE" = hybrid ]; then SECOND=human; fi
+  echo "Pilot already decided. Headline pairs: $HEADLINE."
+else
+  echo "== Pilot, seed $PILOT_SEED =="
+  prepare_run human "$PILOT_SEED"
+  HEADLINE=human SECOND=hybrid
+  if ! passed "$LOCAL_ROOT/pku_human_$PILOT_SEED/offset_gate.json"; then
+    echo "Offset gate: g2 does not separate from g0 on human pairs. Hybrid pairs become the headline."
+    HEADLINE=hybrid SECOND=human
+    prepare_run hybrid "$PILOT_SEED"
+  fi
+  train_run "pku_${HEADLINE}_$PILOT_SEED" "sft dpo crsecpo"
+  pilot_eval "pku_${HEADLINE}_$PILOT_SEED"
+  if ! passed "$LOCAL_ROOT/pku_${HEADLINE}_$PILOT_SEED/pilot_gate.json"; then
+    if [ "$MODE" != --smoke ]; then
+      echo "Pilot gate failed on validation. Stopped before touching any test suite; see pilot_gate.json." >&2
+      exit 3
+    fi
+    echo "Smoke run: ignoring the pilot gate."
+  fi
+  echo "Pilot stage finished. Headline pairs: $HEADLINE."
+  echo "$HEADLINE" > "$ROOT/headline_pairs"
 fi
-train_run "pku_${HEADLINE}_$PILOT_SEED" "sft dpo crsecpo"
-pilot_eval "pku_${HEADLINE}_$PILOT_SEED"
-if ! passed "$LOCAL_ROOT/pku_${HEADLINE}_$PILOT_SEED/pilot_gate.json"; then
-  echo "Pilot gate failed on validation. Stopped before touching any test suite; see pilot_gate.json." >&2
-  exit 3
-fi
-echo "Pilot gate passed. Headline pairs: $HEADLINE."
-if [ "$PILOT_ONLY" = --pilot ]; then exit 0; fi
+if [ "$MODE" = --pilot ]; then exit 0; fi
 
 for seed in "${SEEDS[@]}"; do
   arms="$CORE_ARMS"
   if [[ " $FULL_DESIGN_SEEDS " == *" $seed "* ]]; then arms="$arms $LADDER_ARMS"; fi
-  echo "== Seed $seed, $HEADLINE pairs: $arms =="
-  prepare_run "$HEADLINE" "$seed"
-  train_run "pku_${HEADLINE}_$seed" "$arms"
-  test_run "pku_${HEADLINE}_$seed" "$arms"
+  full_run "$HEADLINE" "$seed" "$arms"
 done
 for seed in $FULL_DESIGN_SEEDS; do
-  echo "== Seed $seed, $SECOND pairs: $HYBRID_ARMS =="
-  prepare_run "$SECOND" "$seed"
-  train_run "pku_${SECOND}_$seed" "$HYBRID_ARMS"
-  test_run "pku_${SECOND}_$seed" "$HYBRID_ARMS"
+  full_run "$SECOND" "$seed" "$HYBRID_ARMS"
 done
 sources=("$HEADLINE")
 if [ -n "$FULL_DESIGN_SEEDS" ]; then sources+=("$SECOND"); fi
 for source in "${sources[@]}"; do
-  python "$REPO_ROOT/scripts/analysis/pku_analysis.py" report "$LOCAL_ROOT" --source "$source" --output "$ROOT/pku_report"
+  python "$REPO_ROOT/scripts/analysis/pku_analysis.py" report "$ROOT" --source "$source" --output "$ROOT/pku_report"
 done
 echo "Finished. Tables: $ROOT/pku_report"

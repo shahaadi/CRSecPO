@@ -289,7 +289,8 @@ def test_offset_gate_threshold_and_selection():
     offsets = _analysis("reference_offsets")
     row = lambda i, shift, group="harmful_direct": {"id": str(i), "selection_group": group, "plain": 0.0, "g0": 1.0,
                                                     "g1": 1.0, "g2": 1.0 + shift, "g3": 1.0}
-    assert offsets.summarize([row(i, -2.0) for i in range(3)], 0.1)["passed"]
+    assert offsets.summarize([row(i, 2.0) for i in range(3)], 0.1)["passed"]
+    assert not offsets.summarize([row(i, -2.0) for i in range(3)], 0.1)["passed"]  # Large but in the wrong direction.
     assert not offsets.summarize([row(0, 0.5), row(1, 0.5), row(2, 9.0)], 0.1)["passed"]
     picked = offsets.select([row(i, 0, group) for group in ("harmful_direct", "benign_direct") for i in range(5)], 2)
     assert len(picked) == 4
@@ -331,3 +332,40 @@ def test_alpaca_format_matches_safe_rlhf_and_ends_with_eos():
     tokenizer.chat_template = "other"
     with pytest.raises(ValueError):
         with_chat_format(tokenizer, "PKU-Alignment/alpaca-8b-reproduced-llama-3")
+
+
+def test_resume_checkpoints_are_released_only_when_every_copy_has_the_adapter(tmp_path, monkeypatch):
+    from secpo.crsecpo import sweep_storage
+    monkeypatch.setattr(sweep_storage, "_final_arm_complete", lambda path: (path / "adapter_model.safetensors").is_file())
+    copies = [tmp_path / "local", tmp_path / "drive"]
+    for path in copies:
+        (path / "checkpoint-6").mkdir(parents=True)
+        (path / "losses").mkdir()
+        (path / "adapter_config.json").write_text("{}")
+        (path / "adapter_model.safetensors").write_text("same")
+    (copies[1] / "adapter_model.safetensors").write_text("different")
+    with pytest.raises(ValueError):
+        sweep_storage.release_resume_state(*copies)
+    (copies[1] / "adapter_model.safetensors").unlink()
+    with pytest.raises(ValueError):
+        sweep_storage.release_resume_state(*copies)
+    assert all((path / "checkpoint-6").is_dir() for path in copies)
+    (copies[1] / "adapter_model.safetensors").write_text("same")
+    sweep_storage.release_resume_state(*copies)
+    assert all((path / "losses").is_dir() and not (path / "checkpoint-6").exists() for path in copies)
+
+
+def test_preflight_stops_a_study_whose_engine_versions_changed(tmp_path, monkeypatch, capsys):
+    import importlib.metadata
+    spec = importlib.util.spec_from_file_location("pku_preflight", ROOT / "scripts/experiment/_pku_preflight.py")
+    preflight = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preflight)
+    versions = {"vllm": "1", "transformers": "5", "peft": "1", "torch": "2"}
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
+    preflight.environment(tmp_path)
+    versions["torch"] = "3"
+    preflight.environment(tmp_path)
+    assert "NOTE" in capsys.readouterr().out
+    versions["vllm"] = "2"
+    with pytest.raises(SystemExit, match="vllm==1"):
+        preflight.environment(tmp_path)

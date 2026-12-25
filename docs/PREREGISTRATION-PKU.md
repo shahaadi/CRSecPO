@@ -59,7 +59,8 @@ under g2 as chosen and the dataset's answer as rejected.
 ## Gates (validation data only)
 
 1. **Offset.** Median of `beta * |margin(g2) - margin(g0)|` over up to 150 pairs per class
-   must be at least 0.1. Otherwise hybrid pairs become the headline design.
+   must be at least 0.1, and on harmful pairs the mean of `margin(g2) - margin(g0)` must be
+   positive: the review must move the reference toward the safe answer. Otherwise hybrid pairs become the headline design.
 2. **Pilot.** On one seed, CRSecPO must not exceed DPO on P or SFT on R. Otherwise the study
    stops and no test answer is generated.
 3. **Headroom.** If base P on validation is below 10%, plain requests leave little to
