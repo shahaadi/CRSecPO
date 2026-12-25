@@ -1230,8 +1230,9 @@ Alpaca instead of Llama. Restart the session, set `OPENAI_API_KEY`, then run fro
 MODEL_ID=PKU-Alignment/alpaca-8b-reproduced-llama-3 \
 MODEL_REVISION=240be27bca36b1bfe7a993d387788a0ec49480ca bash scripts/experiment/00_setup.sh
 
-# Rebuild the data from pinned sources and check it against the committed manifest.
-PYTHONPATH=src python scripts/data/build_pku_split.py --check
+# Do this first. Every stage on a few rows with the real model, vLLM and grader.
+# Writes to ROOT_smoke; delete that folder afterwards. Its numbers mean nothing.
+bash scripts/experiment/run_pku_study.sh /content/drive/MyDrive/crsecpo_pku --smoke
 
 # Pilot: one seed, three arms, validation data only.
 bash scripts/experiment/run_pku_study.sh /content/drive/MyDrive/crsecpo_pku --pilot
@@ -1242,6 +1243,11 @@ bash scripts/experiment/run_pku_study.sh /content/drive/MyDrive/crsecpo_pku
 # IFEval and GSM8K for the main arms, once their test evaluations exist.
 python scripts/analysis/utility_benchmarks.py --root /content/drive/MyDrive/crsecpo_pku --study pku_human
 ```
+
+Each run starts with a preflight check of the GPU, Drive, disk, cached model and grader. The study records
+its vLLM, Transformers and PEFT versions in `ROOT/environment.json`. If a new Colab session installs others,
+the driver stops and prints the `CRSECPO_RUNTIME_PINS` value to use when rerunning setup. Drive needs about
+30 GB for all adapters, plus a few GB while training.
 
 The driver exits with status 3 if the pilot gate fails; `pilot_gate.json` holds the rates.
 Tables are written to `ROOT/pku_report/`.
